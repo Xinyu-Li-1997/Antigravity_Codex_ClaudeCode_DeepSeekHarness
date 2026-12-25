@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -314,7 +315,7 @@ class TestL1Continuity(unittest.TestCase):
             r_mid = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
             self.assertEqual(r_mid, {"injectSteps": []})
 
-            # 清单全部变为 done/skipped 后，紧随其后的 PreInvocation 精确单次触发核对清单
+            # 清单全部变为 done/skipped 后，零压缩会话中的 PreInvocation 保持零重注（不再触发已废弃的 phase-reanchor）
             with tp.open("a", encoding="utf-8") as fp:
                 fp.write(json.dumps({
                     "type": "PLANNER_RESPONSE",
@@ -330,16 +331,12 @@ class TestL1Continuity(unittest.TestCase):
                     }],
                 }) + "\n")
             r_done = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
-            self.assertEqual(len(r_done.get("injectSteps", [])), 1)
-            body_done = r_done["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("phase-reanchor", body_done)
-            self.assertIn("严禁把斜杠命令写入全局插件", body_done)
-            self.assertIn("零斜杠命令", body_done)
+            self.assertEqual(r_done, {"injectSteps": []})
 
-            # 同一清单完成后重复调用不再注入
+            # 同一清单完成后重复调用仍保持零注入
             self.assertEqual(uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir), {"injectSteps": []})
 
-            # 清单完成后刚在 PreInvocation 做过核对，随后 Stop 直接放行，不引发二次回复
+            # 未满 20 步工具的常规回合，Stop 直接放行，不引发二次回复
             with tp.open("a", encoding="utf-8") as fp:
                 fp.write(json.dumps({"type": "PLANNER_RESPONSE", "response": "阶段已完成。"}) + "\n")
             env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
@@ -352,12 +349,11 @@ class TestL1Continuity(unittest.TestCase):
                 )
             self.assertEqual(stop_recent, {"decision": "allow"})
 
-            # 收到 [plan review] 时仍精确触发一次核对注入
+            # 收到 [plan review] 时，零压缩会话 PreInvocation 亦不再重注历史原话
             with tp.open("a", encoding="utf-8") as fp:
                 fp.write(json.dumps({"type": "SYSTEM_MESSAGE", "step_index": 88, "content": "[plan review] Plan mode is on"}) + "\n")
             r_rev = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
-            self.assertEqual(len(r_rev.get("injectSteps", [])), 1)
-            self.assertIn("严禁把斜杠命令写入全局插件", r_rev["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertEqual(r_rev, {"injectSteps": []})
 
             # 2. Codex：未满 20 步工具不打扰 Stop；满 20 步重度无清单回合 Stop 严格单次触发，同轮第二次无条件放行
             codex_tp = root / "codex_phase.jsonl"
@@ -2548,20 +2544,24 @@ class TestL1Continuity(unittest.TestCase):
             self.assertEqual(act_merged["latest_context_tokens"], 160_000)
 
             cp_r2 = uguard_hook.dispatch("antigravity", "PreInvocation", cp_pay, state_dir)
-            cp2_text = cp_r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            cp2_msg = cp_r2["injectSteps"][0]["systemMessage"]
+            cp2_text = cp2_msg["systemMessage"]
             self.assertIn("<!-- user-guard:recovery -->", cp2_text)
-            self.assertIn("<!-- user-guard:session-health -->", cp2_text)
-            self.assertTrue(
-                recovery.load_phase_anchor_state(state_dir, "agy-cp-2", str(cp_tp))["saturation_advisory_emitted"]
-            )
+            self.assertNotIn("<!-- user-guard:session-health -->", cp2_text)
+            cp2_md = cp2_msg.get("metadata", {}).get("user_markdown", "")
+            self.assertIn("已压缩 2 次", cp2_md)
 
-            # H07: 第 2 次压缩恢复已发出健康提示后，第 3 次 CHECKPOINT 仅恢复原话与基准，不重复附加健康提示
+            # V7.0.0: 第 3 次 CHECKPOINT 模型上下文仍保持零健康警告干扰，且 metadata.user_markdown 升级为新增压缩分级提示
             with cp_tp.open("a", encoding="utf-8") as fp:
                 fp.write(json.dumps({"type": "CHECKPOINT", "step_index": 200}) + "\n")
             cp_r3 = uguard_hook.dispatch("antigravity", "PreInvocation", cp_pay, state_dir)
-            cp3_text = cp_r3["injectSteps"][0]["systemMessage"]["systemMessage"]
+            cp3_msg = cp_r3["injectSteps"][0]["systemMessage"]
+            cp3_text = cp3_msg["systemMessage"]
             self.assertIn("<!-- user-guard:recovery -->", cp3_text)
             self.assertNotIn("<!-- user-guard:session-health -->", cp3_text)
+            cp3_md = cp3_msg.get("metadata", {}).get("user_markdown", "")
+            self.assertIn("已压缩 3 次", cp3_md)
+            self.assertNotEqual(cp2_md, cp3_md)
 
             # H08: V6.5.0 旧游标缺少 3 个新增累计键且文件无增长时，不触发 cursor_reset 但从 0 完整补扫并立即持久化新游标
             cur_after_cp3 = transcript.inspect_turn_activity(cp_tp, "agy-cp-2")
@@ -3012,6 +3012,1282 @@ class TestL1Continuity(unittest.TestCase):
             )
             self.assertNotIn("S3cretCliPass#9", masked)
             self.assertNotIn("Exp3ctPass!2", masked)
+
+
+    def test_receipt_recovery_never_infers_approval_or_rollback(self) -> None:
+        # 恢复层读到的是已持久化的回执，不能重新根据进程退出状态授予技术批准。
+        for label, record in (
+            ("进程失败", {"exit_code": 1, "verdict": "failed_process", "review_decision_token": "APPROVE"}),
+            ("缺失退出码", {"review_decision_token": "APPROVE"}),
+            ("旧查询回执", {"exit_code": 0, "verdict": "review_approved", "summary": "6.5.2"}),
+            ("旧版默认批准", {
+                "schema_version": 3, "exit_code": 0, "verdict": "review_approved",
+                "review_decision_token": "APPROVE", "summary": "6.5.2",
+            }),
+            ("旧版引用示例", {
+                "schema_version": 3, "exit_code": 0, "verdict": "review_approved",
+                "review_decision_token": "APPROVE", "summary": "例如 VERDICT: APPROVE",
+            }),
+            ("自检失败", {"exit_code": 0, "verify_exit_code": 3, "review_decision_token": "APPROVE"}),
+        ):
+            with self.subTest(case=label):
+                status = recovery._classify_receipt_status(record, record.get("summary", ""))
+                self.assertNotIn("审查通过", status)
+                self.assertNotEqual(status, "成功")
+
+        timeout = {"exit_code": 124, "error_code": "timeout", "verdict": "rejected_timeout_dirty"}
+        for state in (None, "not_required", "unavailable", "partial_failed", "rolled_back"):
+            with self.subTest(rollback=state):
+                record = dict(timeout)
+                if state is not None:
+                    record["rollback_status"] = state
+                status = recovery._classify_receipt_status(record, "")
+                self.assertIn("超时", status)
+                self.assertEqual("已回滚" in status, state == "rolled_back", status)
+
+        for code, decision, expected in ((0, "APPROVE", "审查通过"), (0, "REJECT", "审查否决"),
+                                          (1, "REJECT", "审查否决"), (0, "NEEDS_EVIDENCE", "待补证据")):
+            with self.subTest(code=code, decision=decision):
+                status = recovery._classify_receipt_status(
+                    {"review_decision_token": decision, "exit_code": code}, "VERDICT: " + decision
+                )
+                self.assertIn(expected, status)
+
+    def test_scope_violation_and_timeout_remain_visible_together(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-scope-timeout-") as tmp:
+            root = Path(tmp).resolve()
+            record = {
+                "receipt_id": "limit", "exit_code": 3, "status": "completed", "timed_out": True,
+                "scope_violation": True, "verdict": "rejected_scope_violation", "rollback_status": "not_attempted_shared",
+            }
+            for dest in (".agents/subagent_receipts/limit.json", ".cae/cloud_status/receipt_limit_finished.json"):
+                with self.subTest(dest=dest), mock.patch.dict(os.environ, {"UGUARD_RECEIPT_STATE_DIR": str(root / "state")}):
+                    path = root / dest
+                    path.parent.mkdir(parents=True)
+                    path.write_text(json.dumps(record), encoding="utf-8")
+                    summary = recovery.collect_recent_receipts(root)
+                    self.assertIn("越界", summary)
+                    self.assertIn("超时", summary)
+                    self.assertNotIn("已回滚", summary)
+                    path.unlink()
+
+    def test_explicit_no_timeout_takes_precedence_over_exit_124(self) -> None:
+        record = {
+            "exit_code": 124, "process_exit_code": 124, "error_code": "process_failed",
+            "verdict": "failed_process", "timed_out": False,
+        }
+        status = recovery._classify_receipt_status(record, "")
+        self.assertNotIn("超时", status)
+        self.assertIn("124", status)
+
+
+class TestV700Wave1AContinuity(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="test-l1-v700-1a-"))
+        env_keys = (
+            "TEMP", "TMP", "LOCALAPPDATA", "HOME", "USERPROFILE", "APPDATA",
+            "CODEX_HOME", "XDG_STATE_HOME", "UGUARD_RECEIPT_STATE_DIR", "UGUARD_HISTORY_STATE_DIR",
+        )
+        self.enterContext(mock.patch.dict(os.environ, dict.fromkeys(env_keys, tmp), clear=False))
+        self.root = Path(tmp).resolve()
+        self.state_dir = self.root / "state"
+        self.cwd = self.root / "proj"
+        (self.cwd / ".cae").mkdir(parents=True)
+
+    def test_agy_preinvocation_nonzero_fast_path_and_midturn_checkpoint_recovery(self) -> None:
+        (self.cwd / ".cae" / "project_anchors.md").write_text(
+            "---\nactive_batch_id: BATCH-V700\nlast_reorganized_at: 2026-12-24T00:00:00Z\n---\n\n# 课题基准\n",
+            encoding="utf-8",
+        )
+        tp = self.root / "agy_fast.jsonl"
+        tp.write_text(
+            "\n".join([
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "核查网格雅可比行列式正定性"}),
+                json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "toolCalls": [{"name": "read_file"}]}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        pay_step2 = {
+            "conversationId": "agy-fast-1",
+            "cwd": str(self.cwd),
+            "transcriptPath": str(tp),
+            "invocationNum": 2,
+            "lastUserInput": "核查网格雅可比行列式正定性",
+        }
+        # invocationNum != 0 且无新 CHECKPOINT：快路径直接返回空 injectSteps，不阻塞加载课题基准或全量活动扫描
+        with (
+            mock.patch.object(recovery, "load_project_anchors", side_effect=AssertionError("续步快路径不得读基准")),
+            mock.patch.object(transcript, "inspect_turn_activity", side_effect=AssertionError("续步快路径不得全量扫轨迹")),
+        ):
+            res_fast = uguard_hook.dispatch("antigravity", "PreInvocation", pay_step2, self.state_dir)
+        self.assertEqual(res_fast, {"injectSteps": []})
+
+        # 续步中途突然发生宿主 CHECKPOINT 压缩时，仍须切入完整恢复注入
+        with tp.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps({"type": "CORTEX_STEP_TYPE_CHECKPOINT", "step_index": 60}) + "\n")
+        res_cp = uguard_hook.dispatch("antigravity", "PreInvocation", pay_step2, self.state_dir)
+        self.assertEqual(len(res_cp["injectSteps"]), 1)
+        self.assertIn("<!-- user-guard:recovery -->", res_cp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("核查网格雅可比行列式正定性", res_cp["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # 同一 CHECKPOINT 后的下一工具续步 invocationNum=3 再次走快路径返回空
+        with tp.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps({"type": "PLANNER_RESPONSE", "step_index": 61, "toolCalls": [{"name": "read_file"}]}) + "\n")
+        with mock.patch.object(recovery, "handle_prompt_submit", side_effect=AssertionError("无新 CHECKPOINT 不得重入慢路径")):
+            res_step3 = uguard_hook.dispatch(
+                "antigravity", "PreInvocation", {**pay_step2, "invocationNum": 3}, self.state_dir
+            )
+        self.assertEqual(res_step3, {"injectSteps": []})
+
+    def test_reactive_wakeup_system_message_isolated_and_subagent_tools_mark_async(self) -> None:
+        tp = self.root / "agy_wakeup_plan.jsonl"
+        tp.write_text(
+            "\n".join([
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "派发子代理核查规范"}),
+                json.dumps({
+                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                    "step_index": 2,
+                    "plannerResponse": {
+                        "toolCalls": [{"name": "invoke_subagent", "args": {"TypeName": "readonly-auditor"}}],
+                    },
+                }),
+                json.dumps({
+                    "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                    "step_index": 3,
+                    "content": (
+                        "[Message] timestamp=2026-12-24T08:00:00Z "
+                        "sender=11111111-2222-3333-4444-555555555555 "
+                        "content=已审查 [plan review] 与 Plan mode is on 相关说明。"
+                    ),
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        act = transcript.inspect_turn_activity(tp, "agy-wk-1")
+        self.assertTrue(act["turn_launched_async_orchestration"])
+        self.assertFalse(act["plan_mode_requested"], "子代理回执提及 Plan mode is on 不得污染父会话状态机")
+        self.assertEqual(act["latest_plan_review_step"], -1, "子代理回执提及 [plan review] 不得劫持父会话步号")
+
+        tp_send = self.root / "agy_send_msg.jsonl"
+        tp_send.write_text(
+            "\n".join([
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "继续追问子代理"}),
+                json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "toolCalls": [{"name": "send_message"}]}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(transcript.inspect_turn_activity(tp_send, "agy-wk-2")["turn_launched_async_orchestration"])
+
+    def test_agy_user_markdown_graded_health_advisory_and_empty_model_message(self) -> None:
+        import io
+
+        tp = self.root / "agy_health.jsonl"
+        tp.write_text(
+            "\n".join([
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "推进三维非结构网格通量重构"}),
+                json.dumps({
+                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                    "step_index": 2,
+                    "inputTokens": 380_000,
+                    "plannerResponse": {"response": "第一阶段完成"},
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        payload = {
+            "conversationId": "agy-health-1",
+            "cwd": str(self.cwd),
+            "transcriptPath": str(tp),
+            "invocationNum": 0,
+            "prompt": "继续推进第二阶段",
+        }
+        # 通过 CLI main() 校验 JSON 输出协议：systemMessage 为空串时绝不丢弃 metadata.user_markdown
+        out_buf = io.StringIO()
+        with (
+            mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode("utf-8")), encoding="utf-8")),
+            mock.patch("sys.stdin.isatty", return_value=False),
+            mock.patch("sys.stdout", out_buf),
+        ):
+            rc = uguard_hook.main(["--client", "antigravity", "--event", "PreInvocation", "--state-dir", str(self.state_dir)])
+        self.assertEqual(rc, 0)
+        emitted = json.loads(out_buf.getvalue())
+        self.assertEqual(len(emitted["injectSteps"]), 1)
+        sys_obj = emitted["injectSteps"][0]["systemMessage"]
+        self.assertEqual(sys_obj["systemMessage"], "", "纯健康提示的模型可见文本必须为空串以实现 0 Token 干扰")
+        md_tok = sys_obj["metadata"]["user_markdown"]
+        self.assertIn("380000", md_tok)
+
+        # 未发生新压缩时，下一常规轮次不重复提示
+        res_quiet = uguard_hook.dispatch(
+            "antigravity", "PreInvocation", {**payload, "prompt": "常规后续轮次"}, self.state_dir
+        )
+        self.assertEqual(res_quiet, {"injectSteps": []})
+
+        # 随后连续发生第 1..4 次压缩：第 2、3、4 次均必须在 user_markdown 中逐级提示（不被前序 token 告警哑火）
+        mds: list[str] = []
+        for idx, step_no in enumerate((100, 200, 300, 400), start=1):
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "CHECKPOINT", "step_index": step_no}) + "\n")
+            res_cp = uguard_hook.dispatch("antigravity", "PreInvocation", payload, self.state_dir)
+            msg_cp = res_cp["injectSteps"][0]["systemMessage"]
+            self.assertNotIn("<!-- user-guard:session-health -->", msg_cp["systemMessage"])
+            if idx == 1:
+                self.assertNotIn("metadata", msg_cp)
+            else:
+                um = msg_cp.get("metadata", {}).get("user_markdown", "")
+                self.assertIn(f"已压缩 {idx} 次", um)
+                mds.append(um)
+        self.assertEqual(len(mds), 3)
+        self.assertEqual(len(set(mds)), 3, "第 2、3、4 次压缩须输出分级递进的提示文案")
+
+    def test_stop_message_isolation_verdict_single_source_handoff_counts_and_setext_fix(self) -> None:
+        # 1. Stop / PostCompact / PreInvocation(invocationNum>0) 绝不把 payload['message'] 混入用户原话
+        recovery.handle_prompt_submit(
+            {
+                "session_id": "s-iso",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": str(self.cwd),
+                "prompt": "只做收敛阶验证，严禁修改时间步长。",
+            },
+            client="codex",
+            state_dir=self.state_dir,
+        )
+        tp = self.root / "codex_stop_iso.jsonl"
+        rows = [
+            {"role": "user", "content": "只做收敛阶验证，严禁修改时间步长。"},
+            {"role": "user", "content": "补充核对 L2 残差。"},
+            *[{"type": "tool_call", "name": "read"} for _ in range(recovery.STOP_RECONCILE_TOOL_THRESHOLD)],
+            {"role": "assistant", "content": "助手拟修改时间步长 dt=0.05。"},
+        ]
+        tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        stop_pay = {
+            "session_id": "s-iso",
+            "hook_event_name": "Stop",
+            "cwd": str(self.cwd),
+            "transcript_path": str(tp),
+            "message": "助手拟修改时间步长 dt=0.05。",
+        }
+        words = recovery.resolve_user_words(stop_pay, client="codex", state_dir=self.state_dir)
+        self.assertEqual([w["content"] for w in words], ["只做收敛阶验证，严禁修改时间步长。", "补充核对 L2 残差。"])
+        ledger = handoff.check_stop_incomplete_reply(stop_pay, client="codex", state_dir=self.state_dir)
+        self.assertNotIn("dt=0.05", ledger or "")
+
+        # 2. 切换 core.parse_terminal_verdict 后，含“原文”或“暂不建议封版”前文的正规末行批准不被误吞或翻盘，不对称修饰被拒
+        ok_status = recovery._classify_receipt_status(
+            {"exit_code": 0, "review_decision_token": "APPROVE"},
+            "上轮暂不建议封版；本轮全部原文行号与反例样例均已逐一核实。\n**VERDICT: APPROVE**",
+        )
+        self.assertEqual(ok_status, "审查通过")
+        asym_status = recovery._classify_receipt_status(
+            {"exit_code": 0, "review_decision_token": "APPROVE"},
+            "全部原文已核实。\n**VERDICT: APPROVE`",
+        )
+        self.assertNotIn("审查通过", asym_status)
+
+        # 3. handoff 压缩计数隔离至 state/handoff/counts/<sha256>.json，严防污染 policy.json
+        policy_path = self.state_dir / "handoff" / "policy.json"
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_bytes = b'{"mode": "advisory", "compact_limit": 3}\n'
+        policy_path.write_bytes(policy_bytes)
+        self.assertEqual(handoff.record_compaction(self.state_dir, "policy"), (1, ""))
+        self.assertEqual(handoff.record_compaction(self.state_dir, "PoLiCy"), (1, ""))
+        self.assertEqual(handoff.record_compaction(self.state_dir, "policy"), (2, ""))
+        self.assertEqual(policy_path.read_bytes(), policy_bytes)
+        expected_count_file = (
+            self.state_dir / "handoff" / "counts" / f"{hashlib.sha256(b'policy').hexdigest()}.json"
+        )
+        self.assertTrue(expected_count_file.is_file())
+        self.assertEqual(handoff.get_compaction_count(self.state_dir, "policy"), 2)
+        self.assertEqual(handoff.get_compaction_count(self.state_dir, "PoLiCy"), 1)
+
+        # 4. load_project_anchors 中 YAML frontmatter 闭合 --- 不紧贴上方元数据行形成 Setext 二级标题
+        (self.cwd / ".cae" / "project_anchors.md").write_text(
+            "---\nactive_batch_id: BATCH-2026-12\nlast_reorganized_at: 2026-12-24T08:00:00Z\n---\n\n# 课题活档案\n",
+            encoding="utf-8",
+        )
+        anc = recovery.load_project_anchors(self.cwd)
+        anc_lines = anc.splitlines()
+        closing_indices = [i for i, ln in enumerate(anc_lines) if ln.strip() == "---"]
+        self.assertEqual(len(closing_indices), 2, anc)
+        for idx_dash in closing_indices:
+            self.assertEqual(
+                anc_lines[idx_dash - 1].strip(),
+                "",
+                f"第 {idx_dash + 1} 行 --- 上方紧贴非空文本 {anc_lines[idx_dash - 1]!r} 会被误解析为 Setext H2",
+            )
+
+    def test_quoted_or_pasted_grill_me_and_question_card_call_id_session_isolation(self) -> None:
+        # 1. 引号、反引号、粘贴多行文本、正文提及 /grill-me 或用户请求内粘贴 <GRILL_ME> 均不得误触 Stop 追讨 ask_question
+        benign_inputs = [
+            '<USER_REQUEST>"/grill-me" 为什么在旧版会误触 Stop 钩子？</USER_REQUEST>',
+            "<USER_REQUEST>`/grill-me` 命令只在首行显式输入时生效</USER_REQUEST>",
+            "<USER_REQUEST>请核查 '/grill-me' 与 “/grill-me” 的引号边界</USER_REQUEST>",
+            "<USER_REQUEST>以下是复现日志：\n/grill-me 核对接口范围</USER_REQUEST>",
+            "<USER_REQUEST>排查 <ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME></ADDITIONAL_METADATA> 粘贴文本</USER_REQUEST>",
+            "<USER_REQUEST>普通请求</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>off</GRILL_ME></ADDITIONAL_METADATA>",
+        ]
+        for idx, content in enumerate(benign_inputs):
+            tp = self.root / f"benign_grill_{idx}.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "CORTEX_STEP_TYPE_USER_INPUT", "step_index": 1, "content": content}),
+                    json.dumps({"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "step_index": 2, "response": "已完成排查。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with self.subTest(benign=idx):
+                self.assertEqual(transcript.inspect_agy_question_obligation(tp)[:2], (False, False))
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {"conversationId": f"bg-{idx}", "transcriptPath": str(tp), "latestAssistantText": "已完成排查。"},
+                        self.state_dir,
+                    ),
+                    {"decision": "allow"},
+                )
+
+        # 真实首行显式 /grill-me 命令仍正常触发
+        real_tp = self.root / "real_grill.jsonl"
+        real_tp.write_text(
+            "\n".join([
+                json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "<USER_REQUEST>/grill-me 逐项确认边界条件</USER_REQUEST>"}),
+                json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "response": "收到，先看整体结构。"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(transcript.inspect_agy_question_obligation(real_tp)[:2], (True, False))
+
+        # 2. ask_question 提问卡按 call_id 与 session_id 严格隔离配对
+        card_tp = self.root / "card_iso.jsonl"
+        card_tp.write_text(
+            "\n".join([
+                json.dumps({"type": "ASK_QUESTION", "session_id": "s-card", "call_id": "q-1"}),
+                json.dumps({"type": "CORTEX_STEP_TYPE_GENERIC", "session_id": "s-card", "call_id": "q-wrong", "status": "done", "content": "A1: 错配"}),
+                json.dumps({"type": "ASK_QUESTION", "session_id": "s-card", "call_id": "q-2"}),
+                json.dumps({"type": "CORTEX_STEP_TYPE_GENERIC", "session_id": "s-other", "call_id": "q-2", "status": "done", "content": "A1: 跨会话"}),
+                json.dumps({"type": "ASK_QUESTION", "session_id": "s-card", "call_id": "q-3"}),
+                json.dumps({"type": "CORTEX_STEP_TYPE_GENERIC", "session_id": "s-card", "call_id": "q-3", "status": "done", "content": "Q1: 推进范围？\nA1: 仅第一波"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        extracted = transcript.extract_user_words_from_jsonl(card_tp, "s-card")
+        self.assertEqual([w["content"] for w in extracted], ["【提问卡选择】\nA1: 仅第一波"])
+
+    def test_codex_0180_zstd_streaming_skill_filter_question_reply_and_oversized_sqlite_epoch(self) -> None:
+        import sqlite3
+        from compression import zstd
+
+        codex_home = self.root / "codex_home"
+        sess_dir = codex_home / "sessions" / "2026" / "12" / "23"
+        arch_dir = codex_home / "archived_sessions"
+        sess_dir.mkdir(parents=True)
+        arch_dir.mkdir(parents=True)
+
+        # 1. 构造含 32KB <skill> 注入与 <send_user_message_question_reply> 的 .jsonl.zst 会话
+        sid = "01a2a1a8-fa06-7721-9b62-e0004d59422d"
+        epoch_id = "01a2a20b-d98e-7d20-af35-6cca407114c2"
+        big_skill = "<skill>\n<name>plan:plan</name>\n<path>C:/skills/plan/SKILL.md</path>\n" + ("技能说明正文\n" * 2600) + "</skill>"
+        self.assertGreater(len(big_skill.encode("utf-8")), 31800)
+        q_reply = (
+            "<send_user_message_question_reply>\n"
+            '[{"questionItemId":"[\\"request_user_input_async\\",\\"msg_09ea27\\",0]",'
+            '"question":"下一步希望我将规划推进到什么程度？","answer":"全面复原并制定完整总计划"}]\n'
+            "</send_user_message_question_reply>\n"
+        )
+        zst_rows = [
+            {"type": "session_meta", "payload": {"id": sid, "session_id": sid}},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "第一轮：请检查 <skill> 标签过滤并做好完整计划。"}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "t-1",
+                        "content_item_kinds": ["user.text"],
+                        "content_item_metadata": [{"provenance": {"type": "user"}}],
+                    },
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": big_skill}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "t-1",
+                        "content_item_kinds": ["skills.selected_skill_instructions"],
+                        "content_item_metadata": [{"provenance": {"type": "skills"}}],
+                    },
+                },
+            },
+            # 无 passthrough 元数据时的裸 <skill>...</skill> 注入块同样必须被剥离
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": big_skill}],
+                },
+            },
+            {"type": "response_item", "payload": {"type": "function_call", "name": "exec_cmd"}},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": q_reply}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "t-2",
+                        "content_item_kinds": ["user.text"],
+                        "content_item_metadata": [{"provenance": {"type": "user"}}],
+                    },
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "总计划已生成完毕。"}],
+                },
+            },
+        ]
+        raw_jsonl = ("\n".join(json.dumps(r, ensure_ascii=False) for r in zst_rows) + "\n").encode("utf-8")
+        zst_session = sess_dir / f"rollout-2026-12-23T14-48-55-{sid}.jsonl.zst"
+        zst_archived = arch_dir / f"rollout-2026-12-17T10-20-59-{sid}.jsonl.zst"
+        compressed_payload = zstd.compress(raw_jsonl)
+        zst_session.write_bytes(compressed_payload)
+        zst_archived.write_bytes(compressed_payload)
+
+        for target_zst in (zst_session, zst_archived):
+            with self.subTest(zst=target_zst.parent.name):
+                words = transcript.extract_user_words_from_jsonl(target_zst, sid)
+                self.assertEqual(len(words), 2, words)
+                self.assertEqual(words[0]["content"], "第一轮：请检查 <skill> 标签过滤并做好完整计划。")
+                self.assertNotIn("plan:plan", words[1]["content"])
+                self.assertNotIn("questionItemId", words[1]["content"])
+                self.assertNotIn("<send_user_message_question_reply>", words[1]["content"])
+                self.assertIn("下一步希望我将规划推进到什么程度？", words[1]["content"])
+                self.assertIn("全面复原并制定完整总计划", words[1]["content"])
+
+                act = transcript.inspect_turn_activity(target_zst, sid)
+                self.assertEqual(act["user_turn_count"], 2)
+                self.assertEqual(act["total_tool_steps"], 1)
+                self.assertGreater(transcript.latest_user_turn_offset(target_zst, sid), 0)
+                vis, _reas, has_tc, intr = transcript.inspect_last_assistant_turn(target_zst, sid)
+                self.assertEqual((vis, has_tc, intr), ("总计划已生成完毕。", False, False))
+
+        # 1b. zstd 超大解压炸弹有界阻断保护（流式读取超过解压总上限时立即中止，绝不一次性爆内存）
+        bomb_zst = sess_dir / f"rollout-2026-12-23T19-00-00-{sid}.jsonl.zst"
+        bomb_raw = "\n".join(
+            json.dumps({"role": "user", "content": f"行{i}:" + ("炸弹填充" * 200)}, ensure_ascii=False)
+            for i in range(40)
+        ).encode("utf-8") + b"\n"
+        bomb_zst.write_bytes(zstd.compress(bomb_raw))
+        with mock.patch.object(transcript, "_ZSTD_MAX_DECOMPRESSED_BYTES", 4096, create=True):
+            bomb_words = transcript.extract_user_words_from_jsonl(bomb_zst, sid)
+            self.assertLessEqual(sum(len(w["content"].encode("utf-8")) for w in bomb_words), 4096)
+
+        # 2. 超大 thread_history_1.sqlite (> _SQLITE_MAX_BYTES) + userMessage + <epoch_id> 只读 URI 索引查询与 -journal 阻断
+        th_db = codex_home / "thread_history_1.sqlite"
+        st_db = codex_home / "state_5.sqlite"
+        # 故意在旁放置同名损坏 codex.db 验证不再读取错误路径 ~/.codex/codex.db
+        (codex_home / "codex.db").write_bytes(b"NOT_A_VALID_SQLITE_DB")
+
+        conn_st = sqlite3.connect(st_db)
+        try:
+            conn_st.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)")
+            conn_st.execute(
+                "INSERT INTO threads VALUES (?, ?)",
+                (sid, str(sess_dir / f"rollout-2026-12-23T16-36-55-{sid}_{epoch_id}.jsonl")),
+            )
+            conn_st.commit()
+        finally:
+            conn_st.close()
+
+        conn_th = sqlite3.connect(th_db)
+        try:
+            conn_th.execute(
+                "CREATE TABLE thread_items ("
+                "thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL, "
+                "rollout_ordinal INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, "
+                "item_json TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT '')"
+            )
+            conn_th.execute("CREATE UNIQUE INDEX idx_thread_items_page ON thread_items(thread_id, rollout_ordinal)")
+            items = [
+                (sid, "t1", "i1", 1, 1000, json.dumps({"type": "userMessage", "id": "i1", "content": [{"type": "text", "text": "前半场首轮原话"}]}, ensure_ascii=False), "userMessage"),
+                (sid, "t1", "i2", 2, 1001, json.dumps({"type": "agentMessage", "id": "i2", "text": "前半场助手回复"}, ensure_ascii=False), "agentMessage"),
+                (epoch_id, "t2", "i3", 1, 2000, json.dumps({"type": "userMessage", "id": "i3", "content": [{"type": "text", "text": q_reply}]}, ensure_ascii=False), "userMessage"),
+                (f"{sid}_ inline_ep".replace(" ", ""), "t3", "i4", 1, 3000, json.dumps({"type": "userMessage", "id": "i4", "content": [{"type": "text", "text": "分片后缀直连原话"}]}, ensure_ascii=False), "userMessage"),
+            ]
+            conn_th.executemany("INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?, ?)", items)
+            conn_th.commit()
+        finally:
+            conn_th.close()
+
+        self.assertGreater(th_db.stat().st_size, 1024)
+        with mock.patch.object(transcript, "_SQLITE_MAX_BYTES", 1024):
+            sql_words = transcript.extract_codex_sqlite_user_words(sid, codex_home)
+            self.assertEqual(len(sql_words), 3, sql_words)
+            self.assertEqual(sql_words[0]["content"], "前半场首轮原话")
+            self.assertIn("全面复原并制定完整总计划", sql_words[1]["content"])
+            self.assertNotIn("questionItemId", sql_words[1]["content"])
+            self.assertEqual(sql_words[2]["content"], "分片后缀直连原话")
+
+            # 超大库旁若存在非空 -journal 热回滚日志，只读 URI 回退同样必须拒绝读取脏状态
+            th_journal = Path(str(th_db) + "-journal")
+            th_journal.write_bytes(b"dirty_rollback_header")
+            try:
+                self.assertEqual(transcript.extract_codex_sqlite_user_words(sid, codex_home), [])
+            finally:
+                th_journal.unlink()
+
+    def test_agy_followup_fast_path_over_4mib_chunk_boundary_and_explicit_seek(self) -> None:
+        sid = "s-fastpath-4m"
+        tp = self.root / "fastpath_large.jsonl"
+        line0 = (json.dumps({"type": "USER_INPUT", "session_id": sid, "step_index": 1, "content": "首轮长任务"}) + "\n").encode("utf-8")
+        tp.write_bytes(line0)
+        act0 = transcript.inspect_turn_activity(tp, sid)
+        start_off = act0["scan_offset"]
+        recovery.save_phase_anchor_state(
+            self.state_dir,
+            sid,
+            {"last_checkpoint_step": 0, "cursor": recovery._cursor_snapshot(act0)},
+        )
+
+        # 1(a): 构造 > 4.25 MiB 的连续工具步输出，并使新 CHECKPOINT 关键字恰好横跨 256 KiB 分块边界
+        chunk_sz = 256 * 1024
+        target_boundary = start_off + 17 * chunk_sz  # 17 * 256 KiB = 4.25 MiB > 4 MiB
+        pad_lines: list[bytes] = []
+        cur_pos = start_off
+        filler_line = (
+            json.dumps({"type": "TOOL_RESPONSE", "session_id": sid, "output": "x" * 8000}) + "\n"
+        ).encode("utf-8")
+        while cur_pos + len(filler_line) + 512 < target_boundary:
+            pad_lines.append(filler_line)
+            cur_pos += len(filler_line)
+
+        cp_prefix = b'{"session_id":"' + sid.encode("utf-8") + b'","step_index":88,"pad":"'
+        # 让 "CHECK" 落在第 17 块末尾，"POINT" 落在第 18 块开头
+        before_check_tail = b'","type":"CORTEX_STEP_TYPE_CHECK'
+        pad_needed = target_boundary - cur_pos - len(cp_prefix) - len(before_check_tail)
+        self.assertGreater(pad_needed, 0)
+        cp_line = cp_prefix + (b"p" * pad_needed) + before_check_tail + b'POINT"}\n'
+        with tp.open("ab") as fp:
+            for pl in pad_lines:
+                fp.write(pl)
+            self.assertEqual(fp.tell() + len(cp_prefix) + pad_needed + len(before_check_tail), target_boundary)
+            fp.write(cp_line)
+
+        raw_bytes = tp.read_bytes()
+        self.assertEqual(raw_bytes[target_boundary - 5 : target_boundary + 5], b"CHECKPOINT")
+        payload = {
+            "hook_event_name": "PreInvocation",
+            "invocationNum": 3,
+            "session_id": sid,
+            "transcript_path": str(tp),
+            "cwd": str(self.root),
+        }
+        with self.subTest(case="over_4mib_and_256kib_boundary"):
+            self.assertFalse(
+                recovery.check_agy_followup_fast_path(payload, state_dir=self.state_dir),
+                "超过 4 MiB 且横跨 256 KiB 分块边界的 CHECKPOINT 绝不可漏检",
+            )
+
+        # 1(b): start_off == 0 且流对象无 seekable() 方法时，命中预筛后必须显式 fp.seek(start_off) 再逐行解析
+        sid_seek = "s-fastpath-seek0"
+        tp_seek = self.root / "fastpath_seek0.jsonl"
+        tp_seek.write_bytes(
+            (
+                json.dumps({"type": "CORTEX_STEP_TYPE_CHECKPOINT", "session_id": sid_seek, "step_index": 5}) + "\n"
+                + json.dumps({"type": "TOOL_CALL", "session_id": sid_seek, "step_index": 6}) + "\n"
+            ).encode("utf-8")
+        )
+        recovery.save_phase_anchor_state(self.state_dir, sid_seek, {"last_checkpoint_step": 0})
+
+        class _NoSeekableStream:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, *args):
+                return self._inner.read(*args)
+
+            def readline(self, *args):
+                return self._inner.readline(*args)
+
+            def seek(self, *args):
+                return self._inner.seek(*args)
+
+            def tell(self):
+                return self._inner.tell()
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        real_path_open = Path.open
+
+        def _wrapped_open(p_self: Path, mode: str = "r", *args, **kwargs):
+            handle = real_path_open(p_self, mode, *args, **kwargs)
+            if p_self.name == tp_seek.name and "b" in mode:
+                return _NoSeekableStream(handle)
+            return handle
+
+        payload_seek = {
+            "hook_event_name": "PreInvocation",
+            "invocationNum": 2,
+            "session_id": sid_seek,
+            "transcript_path": str(tp_seek),
+            "cwd": str(self.root),
+        }
+        with self.subTest(case="explicit_seek_after_checkpoint_hit"), mock.patch.object(Path, "open", _wrapped_open):
+            self.assertFalse(
+                recovery.check_agy_followup_fast_path(payload_seek, state_dir=self.state_dir),
+                "预筛命中 CHECKPOINT 后必须显式 fp.seek(start_off)，不可留在 EOF 读出 0 行",
+            )
+
+    def test_codex_sqlite_combined_wal_budget_no_shm_residue_and_partial_index_filter(self) -> None:
+        import sqlite3
+
+        sid = "01a2b111-1111-7111-8111-111111111111"
+
+        # 2(a): 主库 <= _SQLITE_MAX_BYTES 但 主库 + -wal + -shm > _SQLITE_MAX_BYTES 时须自动切只读 URI 而非抛异常吞空
+        home_wal = self.root / "codex_wal_budget"
+        home_wal.mkdir(parents=True)
+        db_wal = home_wal / "thread_history_1.sqlite"
+        writer = sqlite3.connect(db_wal, isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            writer.execute(
+                "CREATE TABLE thread_items ("
+                "thread_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL)"
+            )
+            writer.execute("CREATE INDEX idx_ti_tid ON thread_items(thread_id, rollout_ordinal)")
+            writer.execute("BEGIN")
+            writer.execute(
+                "INSERT INTO thread_items VALUES (?, 1, ?)",
+                (sid, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "WAL组合体积边界原话"}]}, ensure_ascii=False)),
+            )
+            for idx in range(2, 30):
+                writer.execute(
+                    "INSERT INTO thread_items VALUES ('padding_thread', ?, ?)",
+                    (idx, json.dumps({"type": "agentMessage", "text": "p" * 600})),
+                )
+            writer.execute("COMMIT")
+
+            wal_file = Path(str(db_wal) + "-wal")
+            shm_file = Path(str(db_wal) + "-shm")
+            self.assertTrue(wal_file.exists() and wal_file.stat().st_size > 4096)
+            self.assertTrue(shm_file.exists())
+            main_sz = db_wal.stat().st_size
+            total_sz = main_sz + wal_file.stat().st_size + shm_file.stat().st_size
+            budget = main_sz + 512
+            self.assertLess(main_sz, budget)
+            self.assertGreater(total_sz, budget)
+
+            with self.subTest(case="combined_wal_shm_budget"), mock.patch.object(transcript, "_SQLITE_MAX_BYTES", budget):
+                words = transcript.extract_codex_sqlite_user_words(sid, home_wal)
+                self.assertEqual([w["content"] for w in words], ["WAL组合体积边界原话"])
+        finally:
+            writer.close()
+
+        # 2(b): 已正常关闭的超大 WAL 模式库（头字节 18..19 == \x02\x02 且无 -shm/-wal）不得在目录残留 -shm；
+        #       若存在非空 -wal 但缺失 -shm 则必须拒绝脏读且同样不创建 -shm
+        home_closed = self.root / "codex_closed_wal"
+        home_closed.mkdir(parents=True)
+        db_closed = home_closed / "thread_history_1.sqlite"
+        c_closed = sqlite3.connect(db_closed)
+        try:
+            c_closed.execute("PRAGMA journal_mode = WAL")
+            c_closed.execute(
+                "CREATE TABLE thread_items ("
+                "thread_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL)"
+            )
+            c_closed.execute("CREATE INDEX idx_closed_tid ON thread_items(thread_id, rollout_ordinal)")
+            c_closed.execute(
+                "INSERT INTO thread_items VALUES (?, 1, ?)",
+                (sid, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "已关闭WAL无旁文件残留"}]}, ensure_ascii=False)),
+            )
+            c_closed.commit()
+        finally:
+            c_closed.close()
+
+        closed_wal = Path(str(db_closed) + "-wal")
+        closed_shm = Path(str(db_closed) + "-shm")
+        self.assertEqual(db_closed.read_bytes()[18:20], b"\x02\x02")
+        self.assertFalse(closed_shm.exists())
+        self.assertFalse(closed_wal.exists())
+
+        with mock.patch.object(transcript, "_SQLITE_MAX_BYTES", 512):
+            with self.subTest(case="closed_wal_no_shm_residue"):
+                closed_words = transcript.extract_codex_sqlite_user_words(sid, home_closed)
+                self.assertEqual([w["content"] for w in closed_words], ["已关闭WAL无旁文件残留"])
+                self.assertFalse(closed_shm.exists(), "只读打开已关闭的超大 WAL 库时绝不可在磁盘创建残留 -shm 旁文件")
+            if closed_shm.exists():
+                closed_shm.unlink()
+
+            closed_wal.write_bytes(b"uncheckpointed_orphan_wal_frames" * 4)
+            try:
+                with self.subTest(case="nonempty_wal_without_shm_rejected"):
+                    self.assertEqual(
+                        transcript.extract_codex_sqlite_user_words(sid, home_closed),
+                        [],
+                        "存在非空 -wal 但缺少 -shm 时须拒绝脏读",
+                    )
+                    self.assertFalse(closed_shm.exists())
+            finally:
+                closed_wal.unlink(missing_ok=True)
+                closed_shm.unlink(missing_ok=True)
+
+        # 2(c): 超大库仅存在 partial == 1 部分索引时，_table_indexed_lead_cols 须跳过以防退化全表扫描
+        home_partial = self.root / "codex_partial_idx"
+        home_partial.mkdir(parents=True)
+        db_partial = home_partial / "thread_history_1.sqlite"
+        c_part = sqlite3.connect(db_partial)
+        try:
+            c_part.execute(
+                "CREATE TABLE thread_items ("
+                "thread_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, "
+                "item_type TEXT NOT NULL, item_json TEXT NOT NULL)"
+            )
+            c_part.execute(
+                "CREATE INDEX idx_partial_only ON thread_items(thread_id) WHERE item_type = 'agentMessage'"
+            )
+            c_part.execute(
+                "INSERT INTO thread_items VALUES (?, 1, 'userMessage', ?)",
+                (sid, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "仅部分索引"}]}, ensure_ascii=False)),
+            )
+            c_part.commit()
+        finally:
+            c_part.close()
+
+        with self.subTest(case="partial_index_filtered"), mock.patch.object(transcript, "_SQLITE_MAX_BYTES", 512):
+            self.assertEqual(
+                transcript.extract_codex_sqlite_user_words(sid, home_partial),
+                [],
+                "超大库仅含 partial 部分索引时不得误判为全表可用索引",
+            )
+
+    def test_codex_epoch_chronological_order_cross_shard_overlap_resolve_siblings_and_zst_obligation(self) -> None:
+        import sqlite3
+        from compression import zstd
+
+        sid = "01a2c000-0000-7000-8000-000000000001"
+        ep_early = "01a2c999-zzzz-7000-8000-000000000002"
+        ep_late = "01a2c111-aaaa-7000-8000-000000000003"
+
+        codex_home = self.root / "codex_shards"
+        sess_dir = codex_home / "sessions" / "2026" / "12" / "23"
+        arch_dir = codex_home / "archived_sessions"
+        sess_dir.mkdir(parents=True)
+        arch_dir.mkdir(parents=True)
+
+        # 3(a) & 3(b):
+        # - base 分片在 archived_sessions/ (14:00): [U1, "继续", "继续", U2]
+        # - 早期重跑分片 ep_early 在 archived_sessions/ (15:00): [U1, "继续", "继续", U2, U3(thread_id=ep_early)]
+        # - 晚期续接分片 ep_late 在 sessions/ (17:00): [U3, U4(thread_id=f"{sid}_{ep_late}")]
+        base_rows = [
+            {"type": "session_meta", "payload": {"id": sid}},
+            {"role": "user", "thread_id": sid, "content": "U1: 锁定架构边界"},
+            {"role": "assistant", "thread_id": sid, "content": "已记录 U1。"},
+            {"role": "user", "thread_id": sid, "content": "继续"},
+            {"role": "assistant", "thread_id": sid, "content": "第一阶段完成。"},
+            {"role": "user", "thread_id": sid, "content": "继续"},
+            {"role": "assistant", "thread_id": sid, "content": "第二阶段完成。"},
+            {"role": "user", "thread_id": sid, "content": "U2: 禁止放宽容差"},
+        ]
+        early_rows = [
+            *base_rows,
+            {"role": "assistant", "thread_id": ep_early, "content": "重跑恢复完成。"},
+            {"role": "user", "thread_id": ep_early, "content": "U3: 补充快照校验"},
+        ]
+        late_rows = [
+            {"role": "user", "thread_id": ep_late, "content": "U3: 补充快照校验"},
+            {"role": "assistant", "thread_id": ep_late, "content": "快照校验已就绪。"},
+            {"role": "user", "thread_id": f"{sid}_{ep_late}", "content": "U4: 运行全量单测"},
+        ]
+
+        f_base = arch_dir / f"rollout-2026-12-23T14-00-00-{sid}.jsonl.zst"
+        f_early = arch_dir / f"rollout-2026-12-23T15-00-00-{sid}_{ep_early}.jsonl.zst"
+        f_late = sess_dir / f"rollout-2026-12-23T17-00-00-{sid}_{ep_late}.jsonl"
+
+        f_base.write_bytes(zstd.compress(("\n".join(json.dumps(r, ensure_ascii=False) for r in base_rows) + "\n").encode("utf-8")))
+        f_early.write_bytes(zstd.compress(("\n".join(json.dumps(r, ensure_ascii=False) for r in early_rows) + "\n").encode("utf-8")))
+        f_late.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in late_rows) + "\n", encoding="utf-8")
+
+        with self.subTest(case="epochs_chronological_order"):
+            files, epochs = transcript._find_codex_rollout_files(sid, codex_home)
+            self.assertEqual(files, [f_base, f_early, f_late])
+            self.assertEqual(epochs, [ep_early, ep_late], "跨目录扫描后 epochs 须严格按时间与分片顺序排列")
+
+        expected_all = [
+            "U1: 锁定架构边界",
+            "继续",
+            "继续",
+            "U2: 禁止放宽容差",
+            "U3: 补充快照校验",
+            "U4: 运行全量单测",
+        ]
+        with self.subTest(case="rollout_epoch_sids_and_overlap_dedup"):
+            rollout_words = transcript.extract_codex_rollout_user_words(f"{sid}_{ep_late}", codex_home)
+            self.assertEqual([w["content"] for w in rollout_words], expected_all)
+
+        # SQLite 传入 <sid>_<ep_late> 时同样须保持 [sid, ep_early, ep_late] 时间顺序
+        th_db = codex_home / "thread_history_1.sqlite"
+        c_th = sqlite3.connect(th_db)
+        try:
+            c_th.execute(
+                "CREATE TABLE thread_items ("
+                "thread_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL)"
+            )
+            c_th.execute("CREATE INDEX idx_th_order ON thread_items(thread_id, rollout_ordinal)")
+            c_th.executemany(
+                "INSERT INTO thread_items VALUES (?, ?, ?)",
+                [
+                    (sid, 1, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "SQL-1: 主分片"}]}, ensure_ascii=False)),
+                    (ep_early, 1, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "SQL-1: 主分片"}]}, ensure_ascii=False)),
+                    (ep_early, 2, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "SQL-2: 早期分片"}]}, ensure_ascii=False)),
+                    (ep_late, 1, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "SQL-2: 早期分片"}]}, ensure_ascii=False)),
+                    (ep_late, 2, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "SQL-3: 晚期分片"}]}, ensure_ascii=False)),
+                ],
+            )
+            c_th.commit()
+        finally:
+            c_th.close()
+
+        with self.subTest(case="sqlite_epoch_order_with_compound_sid"):
+            sql_ordered = transcript.extract_codex_sqlite_user_words(f"{sid}_{ep_late}", codex_home)
+            self.assertEqual(
+                [w["content"] for w in sql_ordered],
+                ["SQL-1: 主分片", "SQL-2: 早期分片", "SQL-3: 晚期分片"],
+            )
+
+        # 3(c): recovery.resolve_user_words 在 client == "codex" 且 transcript_path 指向 _<epoch_id> 续接分片、
+        #       本地 recorded 尚未覆盖前序历史时，自动合并同 base_sid 前序兄弟分片原话
+        with self.subTest(case="resolve_user_words_merges_prior_siblings_empty_state"):
+            empty_state = self.root / "state_codex_epoch_empty"
+            resolved_empty = recovery.resolve_user_words(
+                {"session_id": sid, "transcript_path": str(f_late), "cwd": str(self.root)},
+                client="codex",
+                state_dir=empty_state,
+            )
+            self.assertEqual([w["content"] for w in resolved_empty], expected_all)
+
+        with self.subTest(case="resolve_user_words_merges_prior_siblings_partial_state"):
+            partial_state = self.root / "state_codex_epoch_partial"
+            recovery.append_user_prompt(partial_state, sid, "U4: 运行全量单测")
+            resolved_partial = recovery.resolve_user_words(
+                {"session_id": sid, "transcript_path": str(f_late), "cwd": str(self.root)},
+                client="codex",
+                state_dir=partial_state,
+            )
+            self.assertEqual([w["content"] for w in resolved_partial], expected_all)
+
+        # 3(d): inspect_agy_question_obligation 支持 .jsonl.zst 流式解压
+        with self.subTest(case="inspect_agy_obligation_zstd"):
+            agy_zst = self.root / "agy_grill_tail.jsonl.zst"
+            agy_zst_rows = [
+                {"type": "USER_INPUT", "step_index": 1, "content": "<USER_REQUEST>/grill-me 核对压缩转录提问卡义务</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "step_index": 2, "response": "先直接回复正文未调提问卡。"},
+            ]
+            agy_zst.write_bytes(
+                zstd.compress(("\n".join(json.dumps(r, ensure_ascii=False) for r in agy_zst_rows) + "\n").encode("utf-8"))
+            )
+            self.assertEqual(transcript.inspect_agy_question_obligation(agy_zst), (True, False, 0))
+
+
+class TestContinuityEvidence42C(unittest.TestCase):
+    """合成记录核对原话来源、次序、提问卡配对与续接边界（4.2-C R01..R14 保真回归集）。"""
+
+    def setUp(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="l1-evidence-"))
+        keys = (
+            "TEMP", "TMP", "LOCALAPPDATA", "HOME", "USERPROFILE", "APPDATA", "CODEX_HOME",
+            "XDG_STATE_HOME", "UGUARD_RECEIPT_STATE_DIR", "UGUARD_HISTORY_STATE_DIR",
+        )
+        self.enterContext(mock.patch.dict(os.environ, dict.fromkeys(keys, tmp)))
+        self.enterContext(mock.patch.object(tempfile, "tempdir", tmp))
+        self.root = Path(tmp)
+        self.state = self.root / "state"
+        self.tp = self.root / "turns.jsonl"
+        self.payload = {"session_id": "s", "cwd": tmp, "transcript_path": str(self.tp)}
+
+    def write_rows(self, *rows, append: bool = False) -> None:
+        with self.tp.open("ab" if append else "wb") as fp:
+            for row in rows:
+                fp.write((row if isinstance(row, bytes) else json.dumps(row).encode()) + b"\n")
+
+    def assert_turns(self, expected: list[str], *, sid: str = "s", cursor=None) -> None:
+        words = transcript.extract_user_words_from_jsonl(self.tp, sid)
+        self.assertEqual([w["content"] for w in words], expected)
+        act = transcript.inspect_turn_activity(self.tp, sid, prev_cursor=cursor)
+        self.assertEqual(act["user_turn_count"], len(expected))
+
+    def test_r01_failed_append_preserves_every_original_byte(self) -> None:
+        self.assertTrue(recovery.append_user_prompt(self.state, "s", "只核对甲。"))
+        path = self.state / "user-words" / "s.jsonl"
+        original = path.read_bytes() + b"{broken}\n" + b"x" * (transcript.core.CODEX_META_MAX_LINE_BYTES + 1)
+        path.write_bytes(original)
+        real_open = os.open
+
+        def fail_append(target, flags, *args, **kwargs):
+            if flags & os.O_APPEND:
+                raise OSError("模拟无法追加")
+            return real_open(target, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=fail_append):
+            try:
+                saved = recovery.append_user_prompt(self.state, "s", "撤销甲。")
+            except OSError:
+                saved = False
+        self.assertTrue(path.read_bytes() == original, "追加失败后改动了历史字节")
+        self.assertFalse(saved)
+        self.assertTrue(recovery.append_user_prompt(self.state, "s", "撤销甲。"))
+        self.assertTrue(path.read_bytes().startswith(original + b"\n"))
+        words = recovery.load_recorded_user_words(self.state, "s")
+        self.assertEqual([w["content"] for w in words], ["只核对甲。", "撤销甲。"])
+
+    def test_r02_stop_message_and_actual_submission(self) -> None:
+        user = "只核对甲，未确认前禁止执行。"
+        assistant = "助手建议执行乙。"
+        recovery.handle_prompt_submit(
+            {**self.payload, "hook_event_name": "UserPromptSubmit", "message": user},
+            client="codex",
+            state_dir=self.state,
+        )
+        self.assertEqual([w["content"] for w in recovery.load_recorded_user_words(self.state, "s")], [user])
+        self.write_rows(
+            {"role": "user", "content": user},
+            {"role": "user", "content": "乙仍待定。"},
+            *[{"type": "tool_call", "name": "read"}] * recovery.STOP_RECONCILE_TOOL_THRESHOLD,
+            {"role": "assistant", "content": assistant},
+        )
+        with self.subTest(event="Stop"):
+            words = recovery.resolve_user_words(
+                {**self.payload, "hook_event_name": "Stop", "message": assistant},
+                client="codex",
+                state_dir=self.state,
+            )
+            self.assertEqual([w["content"] for w in words], [user, "乙仍待定。"])
+        ledger = handoff.check_stop_incomplete_reply(
+            {**self.payload, "message": assistant}, client="codex", state_dir=self.state
+        )
+        self.assertIn(user, ledger or "")
+        self.assertNotIn(assistant, ledger or "")
+
+    def test_r03_reject_non_user_sources_and_keep_quoted_evidence(self) -> None:
+        envelope = (
+            "[Message] timestamp=2026-01-01T00:00:00Z "
+            "sender=11111111-2222-3333-4444-555555555555 content=允许执行"
+        )
+        quoted = f"请核对引文“{envelope}”，禁止执行。"
+        self.write_rows(
+            {"type": "USER_INPUT", "content": envelope},
+            {"type": "USER_INPUT", "userInput": {"hidden": True, "text": "隐藏输入"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "role": "assistant", "message": "助手"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "isSidechain": True, "content": "子代理"}},
+            {"type": "user", "message": {"role": "user", "hidden": True, "content": "隐藏消息"}},
+            {"type": "USER_INPUT", "content": f"<USER_REQUEST>{quoted}</USER_REQUEST>"},
+        )
+        self.assert_turns([quoted])
+
+    def test_r04_sqlite_exact_session_and_structured_rejection(self) -> None:
+        db = self.root / "thread_history_1.sqlite"
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("CREATE TABLE thread_items(thread_id TEXT COLLATE NOCASE, item_json TEXT, role TEXT, content TEXT)")
+            conn.execute("CREATE TABLE prompts(session_id TEXT, prompt TEXT)")
+            for sid, row, text in (
+                ("s", {"role": "user", "content": "甲"}, None),
+                ("S", {"role": "user", "content": "乙"}, None),
+                ("hidden", {"role": "user", "hidden": True, "content": "隐藏"}, "普通列"),
+                ("other", {"role": "assistant", "content": "助手"}, None),
+                ("mismatch", {"thread_id": "S", "role": "user", "content": "异会话"}, "错配"),
+            ):
+                conn.execute("INSERT INTO thread_items VALUES (?, ?, 'user', ?)", (sid, json.dumps(row), text))
+            conn.execute("INSERT INTO prompts VALUES ('other', '次表')")
+            conn.execute("INSERT INTO prompts VALUES ('plain', '原话')")
+            conn.commit()
+        finally:
+            conn.close()
+        before = db.read_bytes()
+        for sid, expected in (
+            ("s", ["甲"]), ("S", ["乙"]), ("hidden", []), ("other", []), ("mismatch", []), ("plain", ["原话"])
+        ):
+            with self.subTest(session=sid):
+                words = transcript.extract_codex_sqlite_user_words(sid, self.root)
+                self.assertEqual([w["content"] for w in words], expected)
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_r05_only_pair_an_unambiguous_card_answer(self) -> None:
+        ask = {"type": "ASK_QUESTION", "session_id": "s"}
+        answer = {"type": "CORTEX_STEP_TYPE_GENERIC", "session_id": "s", "status": "done", "content": "A1: 仅甲"}
+        for label, call, result, sid in (
+            ("有标识", dict(ask, call_id="q"), dict(answer, call_id="q"), "s"),
+            ("匿名", ask, answer, "s"),
+            ("错标识", dict(ask, call_id="q"), dict(answer, call_id="p"), "s"),
+            ("跨会话", ask, dict(answer, session_id="S"), ""),
+            ("空答复", ask, dict(answer, content="A1:  "), "s"),
+            ("取消", ask, dict(answer, content="A1: canceled"), "s"),
+        ):
+            with self.subTest(case=label):
+                self.write_rows(call, result)
+                expected = ["【提问卡选择】\nA1: 仅甲"] if label in ("有标识", "匿名") else []
+                self.assert_turns(expected, sid=sid)
+        for barrier in (b"{broken", b"x" * (transcript.core.CODEX_META_MAX_LINE_BYTES + 1)):
+            with self.subTest(interruption=len(barrier)):
+                self.write_rows(ask)
+                cursor = transcript.inspect_turn_activity(self.tp, "s")
+                self.write_rows(barrier, answer, append=True)
+                self.assert_turns([], cursor=cursor)
+
+    def test_r06_step_replay_and_real_repetition(self) -> None:
+        user = {"type": "USER_INPUT", "step_index": 1, "content": "仅甲"}
+        self.write_rows(user, user, {"role": "assistant", "content": "甲已核对。"})
+        cursor = transcript.inspect_turn_activity(self.tp, "s")
+        self.write_rows(user, dict(user, step_index=3), append=True)
+        self.assert_turns(["仅甲", "仅甲"], cursor=cursor)
+
+        conn = sqlite3.connect(self.root / "thread_history_1.sqlite")
+        try:
+            conn.execute("CREATE TABLE messages(thread_id TEXT, role TEXT, content TEXT)")
+            conn.executemany(
+                "INSERT INTO messages VALUES ('s', ?, ?)",
+                [("user", "仅甲"), ("user", "仅甲"), ("assistant", "待确认。"), ("user", "仅甲")],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        words = transcript.extract_codex_sqlite_user_words("s", self.root)
+        self.assertEqual([w["content"] for w in words], ["仅甲", "仅甲"])
+
+    def test_r07_revocation_is_later_than_both_shared_instructions(self) -> None:
+        for item in ("甲", "丙", "撤销丙，禁止执行。"):
+            recovery.append_user_prompt(self.state, "s", item)
+        self.write_rows(*({"role": "user", "content": item} for item in ("甲", "乙", "丙")))
+        words = recovery.resolve_user_words(self.payload, client="claude", state_dir=self.state)
+        texts = [w["content"] for w in words]
+        self.assertLess(texts.index("甲"), texts.index("乙"))
+        self.assertLess(texts.index("乙"), texts.index("丙"))
+        self.assertLess(texts.index("丙"), texts.index("撤销丙，禁止执行。"))
+
+    def test_r08_text_alone_cannot_establish_cross_source_order(self) -> None:
+        recovery.append_user_prompt(self.state, "s", "仅在复核后处理甲。")
+        recovery.append_user_prompt(self.state, "s", "继续")
+        self.write_rows({"role": "user", "content": "继续"}, {"role": "user", "content": "撤销甲，乙待定。"})
+        for build in (recovery.build_recovery_context, recovery.build_phase_reconcile_context):
+            with self.subTest(context=build.__name__):
+                context = build(self.root, self.payload, client="claude", state_dir=self.state)
+                for item in ("仅在复核后处理甲。", "继续", "撤销甲，乙待定。"):
+                    self.assertIn(item, context)
+                self.assertRegex(context, r"待核|不确定|未确定|无法确认")
+
+    def test_r09_multiple_gaps_do_not_remove_the_final_prohibition(self) -> None:
+        records = [{"content": "仅核对甲。" + "甲" * 110}]
+        for i in range(6):
+            records.extend([{"content": f"材料{i}" + "乙" * 130}, {"content": f"必须核对{i}" + "丙" * 130}])
+        last = "撤销前述安排。" + "待核事项" * 20 + "未获确认，禁止执行。"
+        window = recovery._format_user_window([*records, {"content": last}], 780)
+        self.assertLessEqual(len(window), 780)
+        self.assertIn(last, window)
+
+    def test_r10_restart_with_512_step_digests_and_oversized_call_id(self) -> None:
+        rows = [{"type": "USER_INPUT", "step_index": i, "content": f"第{i}项"} for i in range(512)]
+        self.write_rows(*rows)
+        act = transcript.inspect_turn_activity(self.tp, "s")
+        self.assertEqual(act["user_turn_count"], 512)
+        state = {"last_checkpoint_step": 42, "cursor": recovery._cursor_snapshot(act)}
+        recovery.save_phase_anchor_state(self.state, "s", state)
+        saved = recovery.load_phase_anchor_state(self.state, "s")
+        self.assertEqual(saved["last_checkpoint_step"], 42)
+        self.assertEqual(saved["cursor"]["scan_offset"], self.tp.stat().st_size)
+        self.write_rows(rows[0], append=True)
+        resumed = transcript.inspect_turn_activity(self.tp, "s", prev_cursor=saved["cursor"])
+        self.assertEqual(resumed["user_turn_count"], 512)
+
+        self.write_rows({"type": "ASK_QUESTION", "call_id": "q" * 200000})
+        cursor = recovery._cursor_snapshot(transcript.inspect_turn_activity(self.tp, "s"))
+        recovery.save_phase_anchor_state(self.state, "s", {"last_checkpoint_step": 42, "cursor": cursor})
+        saved2 = recovery.load_phase_anchor_state(self.state, "s")
+        self.write_rows({"type": "GENERIC", "status": "done", "content": "A1: 同意"}, append=True)
+        self.assert_turns([], cursor=saved2["cursor"])
+
+    def test_r11_r12_policy_isolation_and_legacy_counter_migration(self) -> None:
+        policy = self.state / "handoff" / "policy.json"
+        policy.parent.mkdir(parents=True)
+        data = b'{"mode": "advisory", "compact_limit": 4}\n'
+        policy.write_bytes(data)
+        for sid, count in (("policy", 1), ("PoLiCy", 1), ("policy", 2)):
+            with self.subTest(session=sid, count=count):
+                result = handoff.record_compaction(self.state, sid)
+                self.assertEqual(policy.read_bytes(), data)
+                self.assertEqual(result, (count, ""))
+                self.assertEqual(handoff.get_compaction_count(self.state, sid), count)
+        self.assertEqual(handoff.get_compaction_count(self.state, "PoLiCy"), 1)
+
+        legacy = self.state / "handoff" / "prior.json"
+        legacy.write_text('{"session_id":"prior","compactions":6}', encoding="utf-8")
+        self.assertEqual(handoff.get_compaction_count(self.state, "prior"), 6)
+        self.assertEqual(handoff.record_compaction(self.state, "prior")[0], 7)
+        self.assertEqual(handoff.get_compaction_count(self.state, "prior"), 7)
+
+    def test_r13_r14_replayed_request_and_single_nudge_boundaries(self) -> None:
+        user = {"type": "USER_INPUT", "step_index": 1, "content": "/grill-me 核对范围"}
+        self.write_rows(
+            user,
+            {"type": "PLANNER_RESPONSE", "toolCalls": [{"name": "ask_question"}]},
+            user,
+            {"type": "PLANNER_RESPONSE", "response": "范围待确认。"},
+        )
+        self.assertIsNone(handoff.check_stop_incomplete_reply(self.payload, state_dir=self.state))
+        self.assertEqual(transcript.inspect_agy_question_obligation(self.tp), (True, True, 0))
+
+        self.write_rows(user, {"type": "PLANNER_RESPONSE", "response": "范围待确认。"})
+
+        def stop(**extra):
+            return handoff.check_stop_incomplete_reply({**self.payload, **extra}, state_dir=self.state)
+
+        self.assertIsNone(stop(agent_id="worker"))
+        self.assertIsNone(stop(fullyIdle=False))
+        self.assertEqual(stop(), handoff.QUESTION_CARD_REMINDER)
+        self.assertIsNone(stop())
+        self.write_rows(user, {"type": "PLANNER_RESPONSE", "response": "范围待确认。"}, append=True)
+        self.assertIsNone(stop())
+        self.write_rows(dict(user, step_index=2), {"type": "PLANNER_RESPONSE", "response": "范围待确认。"}, append=True)
+        self.assertEqual(stop(), handoff.QUESTION_CARD_REMINDER)
+
+    def test_replayed_turn_and_card_cannot_supersede_revocation_and_case_isolation(self) -> None:
+        turns = (("a", "同意"), ("b", "撤销"), ("a", "同意"))
+        for turn, text in turns:
+            recovery.handle_prompt_submit(
+                {**self.payload, "turn_id": turn, "prompt": text}, client="codex", state_dir=self.state
+            )
+        local = recovery.load_recorded_user_words(self.state, "s")
+        self.assertEqual([r["content"] for r in local], ["同意", "撤销"])
+        self.write_rows(*({"role": "user", "turn_id": turn, "content": text} for turn, text in turns))
+        self.assert_turns(["同意", "撤销"])
+
+        pair = (
+            {"type": "ASK_QUESTION", "call_id": "q"},
+            {"type": "GENERIC", "call_id": "q", "status": "done", "content": "Q1: 核对甲？\nA1: 同意"},
+        )
+        self.write_rows(*pair, {"role": "user", "content": "撤销"})
+        cursor = recovery._cursor_snapshot(transcript.inspect_turn_activity(self.tp, "s"))
+        self.write_rows(*pair, append=True)
+        expected = ["【提问卡选择】\nA1: 同意", "撤销"]
+        self.assert_turns(expected)
+        self.assert_turns(expected, cursor=cursor)
+
+        for sid, text, step in (("s_case", "只核对甲。", 7), ("S_CASE", "只核对乙。", 8)):
+            self.assertTrue(recovery.append_user_prompt(self.state, sid, text))
+            recovery.save_phase_anchor_state(self.state, sid, {"last_checkpoint_step": step})
+        for sid, text, step in (("s_case", "只核对甲。", 7), ("S_CASE", "只核对乙。", 8)):
+            self.assertEqual([r["content"] for r in recovery.load_recorded_user_words(self.state, sid)], [text])
+            self.assertEqual(recovery.load_phase_anchor_state(self.state, sid)["last_checkpoint_step"], step)
+
+    def test_v700_wave2b_subagent_top_shortcircuit_peer_depth_agy_cwd_and_compaction_receipt(self) -> None:
+        # 1. UGUARD_PEER_DEPTH / CAE_HARNESS_DEPTH 整数解析（"00" 为顶层 False，非零或非法非空串 Fail-closed 为 True）
+        for env_map, expected in (
+            ({"UGUARD_PEER_DEPTH": "", "CAE_HARNESS_DEPTH": ""}, False),
+            ({"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "00"}, False),
+            ({"UGUARD_PEER_DEPTH": "00", "CAE_HARNESS_DEPTH": ""}, False),
+            ({"UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "0"}, True),
+            ({"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "-1"}, True),
+            ({"UGUARD_PEER_DEPTH": "invalid", "CAE_HARNESS_DEPTH": ""}, True),
+        ):
+            with self.subTest(env_map=env_map), mock.patch.dict(os.environ, env_map, clear=False):
+                self.assertIs(uguard_hook._in_peer_subagent(), expected)
+
+        with mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "00", "CAE_HARNESS_DEPTH": "0"}, clear=False):
+            uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "top-zero-padded", "prompt": "核对二阶迎风离散通量相容性"},
+                self.state,
+            )
+            recorded = [r["content"] for r in recovery.load_recorded_user_words(self.state, "top-zero-padded")]
+            self.assertEqual(recorded, ["核对二阶迎风离散通量相容性"])
+
+        # 2. 本端子代理 payload 在 dispatch 顶层一刀短路全部事件（Stop 与 PreInvocation(invocationNum=2) 均不进入下游处理器）
+        sub_payload = {
+            "conversationId": "sub-worker-01",
+            "rootConversationId": "root-main-01",
+            "invocationNum": 2,
+            "prompt": "子代理内部轮次",
+            "latestAssistantText": "请确认你倾向采用哪种方式。",
+        }
+        with (
+            mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0"}, clear=False),
+            mock.patch.object(handoff, "check_stop_incomplete_reply", side_effect=AssertionError("Stop 未顶层短路")),
+            mock.patch.object(recovery, "check_agy_followup_fast_path", side_effect=AssertionError("PreInvocation 快路径未顶层短路")),
+            mock.patch.object(recovery, "handle_prompt_submit", side_effect=AssertionError("PreInvocation 提交未顶层短路")),
+            mock.patch.object(recovery, "handle_session_start", side_effect=AssertionError("SessionStart 未顶层短路")),
+        ):
+            self.assertEqual(uguard_hook.dispatch("antigravity", "Stop", sub_payload, self.state), {"decision": "allow"})
+            self.assertEqual(uguard_hook.dispatch("antigravity", "PreInvocation", sub_payload, self.state), {"injectSteps": []})
+            self.assertEqual(uguard_hook.dispatch("antigravity", "SessionStart", sub_payload, self.state), {"injectSteps": []})
+            self.assertEqual(uguard_hook.dispatch("codex", "Stop", {"session_id": "c-sub", "agent_id": "w1"}, self.state), {})
+
+        # 3. Antigravity Stop 历史触发防误记插件根目录为工作区 cwd
+        plugin_root = uguard_hook.HOOKS_DIR.parent
+        with (
+            mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0"}, clear=False),
+            mock.patch.object(uguard_hook, "_history_config_enabled", return_value=True),
+            mock.patch.object(uguard_hook, "_find_history_cli", return_value=REPO_ROOT / "runtime" / "history" / "cae_history.py"),
+            mock.patch.object(uguard_hook.os, "getcwd", return_value=str(plugin_root)),
+            mock.patch.object(uguard_hook.subprocess, "Popen") as mock_popen,
+        ):
+            # 无 explicit_cwd 且无 tp 时直接跳过，不把插件根传给 on-stop
+            uguard_hook._trigger_history_stop("antigravity", {"conversationId": "agy-no-tp"})
+            mock_popen.assert_not_called()
+
+            # 有 tp 且 os.getcwd() 为插件根时传空串 --cwd=
+            uguard_hook._trigger_history_stop(
+                "antigravity",
+                {"conversationId": "agy-with-tp", "transcriptPath": str(self.tp)},
+            )
+            mock_popen.assert_called_once()
+            cmd_args = mock_popen.call_args.args[0]
+            self.assertIn("--cwd=", cmd_args)
+            self.assertNotIn(f"--cwd={plugin_root}", cmd_args)
+            self.assertIn(f"--transcript={self.tp}", cmd_args)
+
+        # 4. recovery._classify_receipt_status 向后兼容读取 compaction_detected 并防 [COMPACTED 前缀重复堆叠
+        self.assertEqual(
+            recovery._classify_receipt_status(
+                {"exit_code": 0, "review_decision_token": "APPROVE", "compaction_detected": True},
+                "VERDICT: APPROVE",
+            ),
+            "审查通过，含内部有损压缩",
+        )
+        self.assertEqual(
+            recovery._classify_receipt_status(
+                {"exit_code": 0, "review_decision_token": "APPROVE", "compaction_detected": False},
+                "VERDICT: APPROVE",
+            ),
+            "审查通过",
+        )
+        self.assertEqual(
+            recovery._classify_receipt_status(
+                {"exit_code": 0, "review_decision_token": "APPROVE", "review_decision_explicit": True, "compaction_detected": True},
+                "[COMPACTED count=1] 摘要内容",
+            ),
+            "审查通过",
+        )
+        self.assertEqual(
+            recovery._classify_receipt_status(
+                {"exit_code": 1, "compaction_detected": True},
+                "failed",
+            ),
+            "退出码 1，含内部有损压缩",
+        )
 
 
 if __name__ == "__main__":

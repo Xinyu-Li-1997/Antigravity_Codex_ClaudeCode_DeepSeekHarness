@@ -282,7 +282,10 @@ def _candidate_binaries(canon: str) -> list[str]:
                 home / ".local/bin/agy.exe",
             ])
         elif canon == "codex":
-            preferred_first.append(home / ".local/share/codex-package/bin/codex.exe")
+            preferred_first.extend([
+                local_app / "Programs/OpenAI/Codex/bin/codex.exe",
+                home / ".local/share/codex-package/bin/codex.exe",
+            ])
             extra.extend([
                 roaming / "npm/codex.cmd",
                 home / ".local/bin/codex.exe",
@@ -1723,6 +1726,9 @@ def _load_models_for_client(
         levels: list[str] | None = None,
         active: bool = False,
         configured_effort: str = "",
+        context_window: int | None = None,
+        max_context_window: int | None = None,
+        effective_context_window_percent: int | None = None,
     ) -> None:
         s = (slug or "").strip()
         if not s:
@@ -1746,6 +1752,12 @@ def _load_models_for_client(
             row["active"] = True
         if configured_effort:
             row["configured_effort"] = configured_effort
+        if type(context_window) is int and context_window > 0:
+            row["context_window"] = context_window
+        if type(max_context_window) is int and max_context_window > 0:
+            row["max_context_window"] = max_context_window
+        if type(effective_context_window_percent) is int and 0 < effective_context_window_percent <= 100:
+            row["effective_context_window_percent"] = effective_context_window_percent
 
     for slug, meta in matrix.items():
         if model_supports_client(meta, canon) and meta.get("enabled", True):
@@ -1784,7 +1796,15 @@ def _load_models_for_client(
                                 str(lv.get("effort") if isinstance(lv, dict) else lv).lower()
                                 for lv in (item.get("supported_reasoning_levels") or item.get("supported_efforts") or [])
                             ]
-                            register(str(item["slug"]), "local_catalog", display=str(item.get("display_name") or ""), levels=effs)
+                            register(
+                                str(item["slug"]),
+                                "local_catalog",
+                                display=str(item.get("display_name") or ""),
+                                levels=effs,
+                                context_window=item.get("context_window"),
+                                max_context_window=item.get("max_context_window"),
+                                effective_context_window_percent=item.get("effective_context_window_percent"),
+                            )
             except (OSError, ValueError):
                 pass
         codex_cfg = read_codex_config_readonly(codex_home)

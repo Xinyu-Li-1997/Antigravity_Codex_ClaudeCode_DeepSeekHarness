@@ -576,6 +576,10 @@ private theorem int_add_le_add_right_aux (a : Int) (b : Int) (c : Int) (h : a �
     a + c ≤ b + c :=
   Int.add_le_add_right h c
 
+private theorem int_add_pos_lt_aux (a : Int) (m : Int) (h : 0 < m) :
+    a < a + m := by
+  omega
+
 private theorem int_mul_zero_left_aux (x : Int) : (0 : Int) * x = 0 :=
   Int.zero_mul x
 
@@ -622,7 +626,7 @@ private theorem int_nonneg_sq (x : Int) : (0 : Int) ≤ x * x :=
     Eq.mp (congrArg (fun t => (0 : Int) ≤ t) (Int.neg_mul_neg x x))
       (Int.mul_nonneg hNegPos hNegPos)
 
-/-- 多态载体：带零元、反对称偏序与单调加法的有序值域。 -/
+/-- 多态载体：带零元、反对称偏序、单调加法与正增量严格保序的有序值域。 -/
 structure OrderedValueDomain (V : Type u) where
   zero : V
   le : V → V → Prop
@@ -640,6 +644,7 @@ structure OrderedValueDomain (V : Type u) where
   add_assoc : ∀ (a : V) (b : V) (c : V), add (add a b) c = add a (add b c)
   add_le_add_left : ∀ (a : V) (b : V) (c : V), le a b → le (add c a) (add c b)
   add_le_add_right : ∀ (a : V) (b : V) (c : V), le a b → le (add a c) (add b c)
+  add_pos_lt : ∀ (a : V) (m : V), lt zero m → lt a (add a m)
 
 /-- 具体载体实例：整数有序值域（仅用于非空可满足性见证与有限算术反例）。 -/
 abbrev intOrderedValueDomain : OrderedValueDomain Int := {
@@ -659,6 +664,7 @@ abbrev intOrderedValueDomain : OrderedValueDomain Int := {
   add_assoc := Int.add_assoc
   add_le_add_left := int_add_le_add_left_aux
   add_le_add_right := int_add_le_add_right_aux
+  add_pos_lt := int_add_pos_lt_aux
 }
 
 /-- 非空见证：OrderedValueDomain 结构存在整数有序值域实例。 -/
@@ -4342,7 +4348,7 @@ theorem continuousDaePdeSystemSpec_nonempty :
     sol_iff_zero_res := fun _ => ⟨fun h => h, fun h => h⟩
   }⟩
 
-/-- 定理：连续 DAE/PDE 系统在存在相异零演化残差且零代数约束的解分支时，未附加适定性或逆稳定前提前的单解唯一性处于语义待定开放态。 -/
+/-- 定理（单系统内一阶特定解身份待定）：给定存在两相异零演化残差且零代数约束解分支的单个连续 DAE/PDE 系统，未附加分支选定条件前特定解点态身份 `u = u1` 在该系统解集上处于一阶语义待定开放态。 -/
 theorem dae_pde_zero_residual_uniqueness_undetermined
     (State : Type u) (GE : Type v) (GC : Type w)
     (AE : AdditiveCancelGroup GE) (AC : AdditiveCancelGroup GC)
@@ -4359,6 +4365,55 @@ theorem dae_pde_zero_residual_uniqueness_undetermined
    ⟨hSol2,
     cross_regime_unification_open_undetermined State S.isSolution (fun u => u = u1)
       u1 u2 hSol1 rfl hSol2 (fun hEq => hNe (Eq.symm hEq))⟩⟩
+
+/-- 连续 DAE/PDE 系统全局解唯一性谓词：系统存在合法零残差解且任意零残差解均归结为同一状态。 -/
+def HasUniqueSolution
+    (State : Type u) (GE : Type v) (GC : Type w)
+    (AE : AdditiveCancelGroup GE) (AC : AdditiveCancelGroup GC)
+    (S : ContinuousDaePdeSystemSpec State GE GC AE AC) : Prop :=
+  ∃ (u : State), S.isSolution u ∧ ∀ (v : State), S.isSolution v → v = u
+
+/-- 定理（系统类二阶解唯一性待定）：在同一连续 DAE/PDE 残差规格空间上，若同时存在唯一零残差解系统实例与至少含两相异零残差解的分岔系统实例，则在仅要求系统非空可解而未附加适定性或逆稳定前提的系统类上，全局解唯一性谓词 `HasUniqueSolution` 处于二阶语义待定开放态。 -/
+theorem dae_pde_system_class_uniqueness_undetermined
+    (State : Type u) (GE : Type v) (GC : Type w)
+    (AE : AdditiveCancelGroup GE) (AC : AdditiveCancelGroup GC)
+    (sUniq : ContinuousDaePdeSystemSpec State GE GC AE AC)
+    (uStar : State)
+    (hUniqZero : sUniq.evolRes uStar = AE.zero ∧ sUniq.algConstraint uStar = AC.zero)
+    (hOnlyZero : ∀ (v : State), sUniq.evolRes v = AE.zero → sUniq.algConstraint v = AC.zero → v = uStar)
+    (sBif : ContinuousDaePdeSystemSpec State GE GC AE AC)
+    (u1 : State) (u2 : State)
+    (hBif1 : sBif.evolRes u1 = AE.zero ∧ sBif.algConstraint u1 = AC.zero)
+    (hBif2 : sBif.evolRes u2 = AE.zero ∧ sBif.algConstraint u2 = AC.zero)
+    (hNe : u1 ≠ u2) :
+    HasUniqueSolution State GE GC AE AC sUniq ∧
+    ¬ HasUniqueSolution State GE GC AE AC sBif ∧
+    SemanticallyUndetermined
+      (ContinuousDaePdeSystemSpec State GE GC AE AC)
+      (fun (S : ContinuousDaePdeSystemSpec State GE GC AE AC) => ∃ (u : State), S.isSolution u)
+      (HasUniqueSolution State GE GC AE AC) :=
+  let hSolStar : sUniq.isSolution uStar := (sUniq.sol_iff_zero_res uStar).mpr hUniqZero
+  let hUniq : HasUniqueSolution State GE GC AE AC sUniq :=
+    ⟨uStar,
+     ⟨hSolStar,
+      fun (v : State) (hv : sUniq.isSolution v) =>
+        let hz := (sUniq.sol_iff_zero_res v).mp hv
+        hOnlyZero v hz.1 hz.2⟩⟩
+  let hSol1 : sBif.isSolution u1 := (sBif.sol_iff_zero_res u1).mpr hBif1
+  let hSol2 : sBif.isSolution u2 := (sBif.sol_iff_zero_res u2).mpr hBif2
+  let hNotUniq : ¬ HasUniqueSolution State GE GC AE AC sBif :=
+    fun (hU : HasUniqueSolution State GE GC AE AC sBif) =>
+      Exists.elim hU (fun (u0 : State) (hu0 : sBif.isSolution u0 ∧ ∀ (v : State), sBif.isSolution v → v = u0) =>
+        hNe (Eq.trans (hu0.2 u1 hSol1) (Eq.symm (hu0.2 u2 hSol2))))
+  ⟨hUniq,
+   ⟨hNotUniq,
+    cross_regime_unification_open_undetermined
+      (ContinuousDaePdeSystemSpec State GE GC AE AC)
+      (fun (S : ContinuousDaePdeSystemSpec State GE GC AE AC) => ∃ (u : State), S.isSolution u)
+      (HasUniqueSolution State GE GC AE AC)
+      sUniq sBif
+      ⟨uStar, hSolStar⟩ hUniq
+      ⟨u1, hSol1⟩ hNotUniq⟩⟩
 
 /-- 定理：连续 DAE/PDE 系统的演化残差与代数约束在对称自同态下等变且全空间解唯一时，唯一解必满足对称不变性（解不唯一时对称破缺仍可能出现）。 -/
 theorem equivariant_unique_solution_preserves_symmetry
@@ -4484,6 +4539,22 @@ theorem global_contraction_bounds_all_steps
     O.le_trans (C.errAt (k + 1)) (C.errAt k) (C.errAt 0)
       (C.step_noninc k)
       (global_contraction_bounds_all_steps V O C k)
+
+/-- 互斥爆炸定理：对同一演化误差轨线，正李雅普诺夫跨尺度正步进拉伸假设与全域无限时间步一致收缩假设不可同时成立。 -/
+theorem positive_lyapunov_and_global_contraction_inconsistent
+    (V : Type u) (O : OrderedValueDomain V)
+    (Hpos : PositiveLyapunovCrossScaleHyp V O)
+    (Hcon : GlobalUnboundedContractionHyp V O)
+    (hSameTraj : Hpos.errAt = Hcon.errAt) :
+    False :=
+  let hLtAdd : O.lt (Hpos.errAt 0) (O.add (Hpos.errAt 0) Hpos.stepMargin) :=
+    O.add_pos_lt (Hpos.errAt 0) Hpos.stepMargin Hpos.margin_pos
+  let hLtNext : O.lt (Hpos.errAt 0) (Hpos.errAt 1) :=
+    O.lt_of_lt_of_le (Hpos.errAt 0) (O.add (Hpos.errAt 0) Hpos.stepMargin) (Hpos.errAt 1)
+      hLtAdd (Hpos.step_growth 0)
+  let hCon01 : O.le (Hpos.errAt 1) (Hpos.errAt 0) :=
+    Eq.mp (congrArg (fun (f : Nat → V) => O.le (f 1) (f 0)) (Eq.symm hSameTraj)) (Hcon.step_noninc 0)
+  O.lt_not_le (Hpos.errAt 0) (Hpos.errAt 1) hLtNext hCon01
 
 /-- 有限精度非结合加法载体结构：将有限字长表示经单射嵌入可消去交换加法群，显式定义三元分组群差为结合余项。 -/
 structure ApproxNonAssocAddSpec (F : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
@@ -4932,46 +5003,44 @@ theorem unmeasured_bias_exceeding_halfwidth_escapes_confidence_interval
   ⟨hCiValid, ⟨hBiasPos, ⟨hUpperLtTrue, hEscape⟩⟩⟩
 
 -- =====================================================================
--- 高维数学基础扩展：局部预层重叠粘合与莱布尼茨导子、外微分幂零与广义斯托克斯配对、
+-- 高维数学基础扩展：局部层重叠粘合与莱布尼茨导子、外微分幂零与广义斯托克斯配对、
 -- 参数形变非退化边界拓扑度不变性、黎曼正定度规零锥排除、可加测度、滤子鞅塔律期望守恒、
 -- 光滑零二次变差与布朗正二次变差路径假设（及伊藤二阶漂移修正）、有限路径扩散反演待定及高维汇合定理
 -- =====================================================================
 
-/-- 局部预层重叠粘合结构：严格分离全局截面空间 Sec、局部坐标片截面空间 Patch 与共享重叠迹空间 Ov，刻画两相异局部片截面在重叠迹一致时的唯一全局粘合。 -/
-structure PresheafOverlapGluingSpec (Sec : Type u) (Patch : Type v) (Ov : Type w) where
-  s1 : Patch
-  s2 : Patch
+/-- 局部层重叠粘合规格（Sheaf Overlap Gluing Spec）：严格区分满足层粘合公理的层规格（Sheaf）与一般无需满足粘合公理的预层（Presheaf），分离全局截面空间 Sec、局部坐标片截面空间 Patch 与共享重叠迹空间 Ov，对任意局部相容截面族 s1、s2 在重叠迹一致时给出唯一全局粘合截面。 -/
+structure SheafOverlapGluingSpec (Sec : Type u) (Patch : Type v) (Ov : Type w) where
   restrict1 : Sec → Patch
   restrict2 : Sec → Patch
   ov1 : Patch → Ov
   ov2 : Patch → Ov
   glue : Patch → Patch → Sec
+  overlap_compat : ∀ (g : Sec), ov1 (restrict1 g) = ov2 (restrict2 g)
   glue_left : ∀ (a : Patch) (b : Patch), ov1 a = ov2 b → restrict1 (glue a b) = a
   glue_right : ∀ (a : Patch) (b : Patch), ov1 a = ov2 b → restrict2 (glue a b) = b
   glue_unique :
-    ∀ (g1 : Sec) (g2 : Sec),
-      restrict1 g1 = s1 → restrict2 g1 = s2 →
-      restrict1 g2 = s1 → restrict2 g2 = s2 →
+    ∀ (a : Patch) (b : Patch) (g1 : Sec) (g2 : Sec),
+      restrict1 g1 = a → restrict2 g1 = b →
+      restrict1 g2 = a → restrict2 g2 = b →
       g1 = g2
 
-/-- 非空见证：PresheafOverlapGluingSpec 在三节点区间 {0,1} ∪ {1,2} 上存在非重叠自由度相异（1 对 9）且于公共节点 5 处唯一粘合为 (1, 5, 9) 的非退化实例。 -/
-theorem presheafOverlapGluingSpec_nonempty :
-    Nonempty (PresheafOverlapGluingSpec (Int × Int × Int) (Int × Int) Int) :=
+/-- 非空见证：SheafOverlapGluingSpec 在三节点区间 {0,1} ∪ {1,2} 上存在满足全称层粘合公理的非退化实例。 -/
+theorem sheafOverlapGluingSpec_nonempty :
+    Nonempty (SheafOverlapGluingSpec (Int × Int × Int) (Int × Int) Int) :=
   ⟨{
-    s1 := (1, 5)
-    s2 := (5, 9)
     restrict1 := fun g => (g.1, g.2.1)
     restrict2 := fun g => (g.2.1, g.2.2)
     ov1 := fun p => p.2
     ov2 := fun p => p.1
     glue := fun a b => (a.1, (a.2, b.2))
+    overlap_compat := fun _ => rfl
     glue_left := fun a _ _ => by cases a; rfl
     glue_right := fun a b h => by
       cases a with | mk a1 a2 =>
       cases b with | mk b1 b2 =>
       dsimp at h ⊢
       rw [h]
-    glue_unique := fun g1 g2 h1L h1R h2L h2R => by
+    glue_unique := fun _ _ g1 g2 h1L h1R h2L h2R => by
       cases g1 with | mk x1 r1 =>
       cases r1 with | mk y1 z1 =>
       cases g2 with | mk x2 r2 =>
@@ -4983,20 +5052,21 @@ theorem presheafOverlapGluingSpec_nonempty :
       rw [hx, hy, hz]
   }⟩
 
-/-- 定理：两局部片截面在重叠区迹映射相等时，粘合全局截面在两局部片上精确还原原截面、在重叠区单值一致，且任意满足双片限制的全局截面唯一等于该粘合截面。 -/
-theorem presheaf_overlap_agreement_glues_unique_global_section
+/-- 定理：在满足层粘合公理的层规格下，对任意两局部片截面 s1、s2，当其在重叠区迹映射相等时，粘合全局截面在两局部片上精确还原原截面、在重叠区单值一致，且任意满足双片限制的全局截面唯一等于该粘合截面。 -/
+theorem sheaf_overlap_agreement_glues_unique_global_section
     (Sec : Type u) (Patch : Type v) (Ov : Type w)
-    (P : PresheafOverlapGluingSpec Sec Patch Ov)
-    (hAgree : P.ov1 P.s1 = P.ov2 P.s2) :
-    P.restrict1 (P.glue P.s1 P.s2) = P.s1 ∧
-    P.restrict2 (P.glue P.s1 P.s2) = P.s2 ∧
-    P.ov1 (P.restrict1 (P.glue P.s1 P.s2)) = P.ov2 (P.restrict2 (P.glue P.s1 P.s2)) ∧
-    (∀ (g : Sec), P.restrict1 g = P.s1 → P.restrict2 g = P.s2 → g = P.glue P.s1 P.s2) :=
-  let hL : P.restrict1 (P.glue P.s1 P.s2) = P.s1 := P.glue_left P.s1 P.s2 hAgree
-  let hR : P.restrict2 (P.glue P.s1 P.s2) = P.s2 := P.glue_right P.s1 P.s2 hAgree
-  let hOv : P.ov1 (P.restrict1 (P.glue P.s1 P.s2)) = P.ov2 (P.restrict2 (P.glue P.s1 P.s2)) :=
-    Eq.trans (congrArg P.ov1 hL) (Eq.trans hAgree (Eq.symm (congrArg P.ov2 hR)))
-  ⟨hL, ⟨hR, ⟨hOv, fun g hg1 hg2 => P.glue_unique g (P.glue P.s1 P.s2) hg1 hg2 hL hR⟩⟩⟩
+    (S : SheafOverlapGluingSpec Sec Patch Ov)
+    (s1 : Patch) (s2 : Patch)
+    (hAgree : S.ov1 s1 = S.ov2 s2) :
+    S.restrict1 (S.glue s1 s2) = s1 ∧
+    S.restrict2 (S.glue s1 s2) = s2 ∧
+    S.ov1 (S.restrict1 (S.glue s1 s2)) = S.ov2 (S.restrict2 (S.glue s1 s2)) ∧
+    (∀ (g : Sec), S.restrict1 g = s1 → S.restrict2 g = s2 → g = S.glue s1 s2) :=
+  let hL : S.restrict1 (S.glue s1 s2) = s1 := S.glue_left s1 s2 hAgree
+  let hR : S.restrict2 (S.glue s1 s2) = s2 := S.glue_right s1 s2 hAgree
+  let hOv : S.ov1 (S.restrict1 (S.glue s1 s2)) = S.ov2 (S.restrict2 (S.glue s1 s2)) :=
+    S.overlap_compat (S.glue s1 s2)
+  ⟨hL, ⟨hR, ⟨hOv, fun g hg1 hg2 => S.glue_unique s1 s2 g (S.glue s1 s2) hg1 hg2 hL hR⟩⟩⟩
 
 /-- 交换整环上的纯代数莱布尼茨导子结构：无需极限即可表达一阶无穷小切向量与自动微分乘法求导律。 -/
 structure LeibnizDerivationSpec (R : Type u) (D : IntegralDomain R) where
@@ -5712,27 +5782,28 @@ theorem rev_scale_separated_anisotropic_tensor_dissipation
     congrArg (sumList R OD.ord) hMapEq
   exact ⟨hRevRes.1, ⟨hRevRes.2.1, ⟨hRevRes.2.2.2.2, ⟨hPointwise, ⟨hSumEq, hIntNonneg⟩⟩⟩⟩⟩
 
-/-- 高维汇合耦合综合定理：在全局截面 Sec、局部坐标片 Patch 与共享交换群重叠迹 G 上，由全局 C^0 连续参考空间的零界面跃度导出两局部片截面重叠迹相容，粘合出还原双片并匹配左右参考迹的唯一全局截面。再将共享内界面跃度盒链 cIface 的回环边界通量耦合至粘合截面双侧重叠迹差，经广义斯托克斯对偶导出共享内界面跃度盒外微分积分归零，同步保持恰当形式边界归零、分片间断检出与最细层偏移分解。 -/
-theorem presheaf_stokes_c0_single_valued_synthesis
+/-- 高维汇合耦合综合定理：在全局截面 Sec、局部坐标片 Patch 与共享交换群重叠迹 G 上，对满足层粘合公理的层规格 S 及任意局部截面对 s1、s2，由全局 C^0 连续参考空间的零界面跃度导出两局部片截面重叠迹相容，粘合出还原双片并匹配左右参考迹的唯一全局截面。再将共享内界面跃度盒链 cIface 的回环边界通量耦合至粘合截面双侧重叠迹差，经广义斯托克斯对偶导出共享内界面跃度盒外微分积分归零，同步保持恰当形式边界归零、分片间断检出与最细层偏移分解。 -/
+theorem sheaf_stokes_c0_single_valued_synthesis
     (Form0 : Type u0) (Form1 : Type u1) (Form2 : Type u2)
     (Chain1 : Type u3) (Chain2 : Type u4)
     (Sec : Type u5) (Patch : Type u6)
     (G : Type u7) (A : AdditiveCancelGroup G) (V : Type u8) (O : OrderedValueDomain V)
-    (P : PresheafOverlapGluingSpec Sec Patch G)
+    (S : SheafOverlapGluingSpec Sec Patch G)
+    (s1 : Patch) (s2 : Patch)
     (E : ExteriorStokesDualitySpec Form0 Form1 Form2 Chain1 Chain2 G A)
     (f : Form0) (w : Form1) (cIface : Chain2)
     (R : ContinuousC0ProjectedReferenceSpec G A V O)
-    (hLeftLink : P.ov1 P.s1 = R.refLeft)
-    (hRightLink : P.ov2 P.s2 = R.refRight)
+    (hLeftLink : S.ov1 s1 = R.refLeft)
+    (hRightLink : S.ov2 s2 = R.refRight)
     (hStokesFluxLink : E.pair1 w (E.bdry2 cIface) =
-      A.add (P.ov1 (P.restrict1 (P.glue P.s1 P.s2))) (A.neg (P.ov2 (P.restrict2 (P.glue P.s1 P.s2)))))
+      A.add (S.ov1 (S.restrict1 (S.glue s1 s2))) (A.neg (S.ov2 (S.restrict2 (S.glue s1 s2)))))
     (uLevel : G) (uFinest : G) (uPlus : G) (uMinus : G)
     (hJump : A.add uPlus (A.neg uMinus) ≠ A.zero) :
-    P.restrict1 (P.glue P.s1 P.s2) = P.s1 ∧
-    P.restrict2 (P.glue P.s1 P.s2) = P.s2 ∧
-    P.ov1 (P.restrict1 (P.glue P.s1 P.s2)) = R.refLeft ∧
-    P.ov2 (P.restrict2 (P.glue P.s1 P.s2)) = R.refRight ∧
-    (∀ (g : Sec), P.restrict1 g = P.s1 → P.restrict2 g = P.s2 → g = P.glue P.s1 P.s2) ∧
+    S.restrict1 (S.glue s1 s2) = s1 ∧
+    S.restrict2 (S.glue s1 s2) = s2 ∧
+    S.ov1 (S.restrict1 (S.glue s1 s2)) = R.refLeft ∧
+    S.ov2 (S.restrict2 (S.glue s1 s2)) = R.refRight ∧
+    (∀ (g : Sec), S.restrict1 g = s1 → S.restrict2 g = s2 → g = S.glue s1 s2) ∧
     E.pair1 (E.d0 f) (E.bdry2 cIface) = A.zero ∧
     E.pair2 (E.d1 w) cIface = E.pair1 w (E.bdry2 cIface) ∧
     E.pair2 (E.d1 w) cIface = A.zero ∧
@@ -5744,18 +5815,18 @@ theorem presheaf_stokes_c0_single_valued_synthesis
       A.add (A.add uLevel (A.neg uFinest)) (A.neg (A.add R.uRef (A.neg uFinest))) :=
   let hC0 := continuous_c0_reference_exposes_jump_and_decomposes_finest_shift G A V O R uLevel uFinest uPlus uMinus hJump
   let hRefEq : R.refLeft = R.refRight := group_eq_of_add_neg_zero G A R.refLeft R.refRight hC0.1
-  let hAgree : P.ov1 P.s1 = P.ov2 P.s2 :=
+  let hAgree : S.ov1 s1 = S.ov2 s2 :=
     Eq.trans hLeftLink (Eq.trans hRefEq (Eq.symm hRightLink))
-  let hGlue := presheaf_overlap_agreement_glues_unique_global_section Sec Patch G P hAgree
-  let hOvL : P.ov1 (P.restrict1 (P.glue P.s1 P.s2)) = R.refLeft :=
-    Eq.trans (congrArg P.ov1 hGlue.1) hLeftLink
-  let hOvR : P.ov2 (P.restrict2 (P.glue P.s1 P.s2)) = R.refRight :=
-    Eq.trans (congrArg P.ov2 hGlue.2.1) hRightLink
+  let hGlue := sheaf_overlap_agreement_glues_unique_global_section Sec Patch G S s1 s2 hAgree
+  let hOvL : S.ov1 (S.restrict1 (S.glue s1 s2)) = R.refLeft :=
+    Eq.trans (congrArg S.ov1 hGlue.1) hLeftLink
+  let hOvR : S.ov2 (S.restrict2 (S.glue s1 s2)) = R.refRight :=
+    Eq.trans (congrArg S.ov2 hGlue.2.1) hRightLink
   let hStokes := exterior_nilpotent_stokes_exact_boundary_vanishes Form0 Form1 Form2 Chain1 Chain2 G A E f w cIface
   let hIfaceJumpZero :
-      A.add (P.ov1 (P.restrict1 (P.glue P.s1 P.s2))) (A.neg (P.ov2 (P.restrict2 (P.glue P.s1 P.s2)))) = A.zero :=
+      A.add (S.ov1 (S.restrict1 (S.glue s1 s2))) (A.neg (S.ov2 (S.restrict2 (S.glue s1 s2)))) = A.zero :=
     Eq.trans
-      (congrArg (fun t => A.add t (A.neg (P.ov2 (P.restrict2 (P.glue P.s1 P.s2))))) hOvL)
+      (congrArg (fun t => A.add t (A.neg (S.ov2 (S.restrict2 (S.glue s1 s2))))) hOvL)
       (Eq.trans
         (congrArg (fun t => A.add R.refLeft (A.neg t)) hOvR)
         hC0.1)
@@ -6920,7 +6991,7 @@ private theorem intensivePot_eq_of_supporting_euler
     oid_pos_mul_cancel_left R OD dE (D.intensivePot t) (D.intensivePot s) hdEPos
       (Eq.trans (Ring.mul_comm dE (D.intensivePot t)) (Eq.trans hMulEq (Ring.mul_comm (D.intensivePot s) dE)))
 
-/-- 非空见证：HomogeneousConcaveEntropyDualSpec 在三维纯相可微锥上存在四斜率分片线性严格凹齐次熵 S(V,M,U) = min(6U, V+5U, 5V+3U, 14V) 实例。 -/
+/-- 非空见证：HomogeneousConcaveEntropyDualSpec 在三维纯相可微锥上存在四斜率分片线性凹齐次熵 S(V,M,U) = min(6U, V+5U, 5V+3U, 14V) 实例。 -/
 theorem homogeneousConcaveEntropyDualSpec_nonempty :
     Nonempty (HomogeneousConcaveEntropyDualSpec (Int × Int × Int) Int intOrderedIntegralDomain) :=
   ⟨statThermoTripleDual⟩

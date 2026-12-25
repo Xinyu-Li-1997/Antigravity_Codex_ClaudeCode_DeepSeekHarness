@@ -160,6 +160,9 @@ def redact(text: str, identifiers=()) -> str:
 
 _STOP_ID_LENGTH = 256
 _STOP_ID_COUNT = 8
+STOP_CWD_LIMIT = 8192
+AGY_BRAIN_PLAN_FILES = ("implementation_plan.md", "task.md", "walkthrough.md")
+_AGY_TRANSCRIPTS = ("transcript.jsonl", "transcript_full.jsonl")
 
 
 def stop_mask_key(path):
@@ -167,6 +170,21 @@ def stop_mask_key(path):
     # 与 Codex 无头回退身份一致，归档移动不应解除遮蔽。
     source = p.name if p.name.startswith("rollout-") else str(p.absolute())
     return digest(os.path.normcase(source))
+
+
+def stop_directories(path: Path, cfg: dict) -> tuple[str, ...]:
+    """仅用原件路径核对 Stop 登记，原件移走后仍能复查同一会话的转录与规划附件。"""
+    saved = cfg.get("_stop_cwds")
+    if not saved:
+        return ()
+    paths = [path]
+    name = path.name.casefold()
+    if name in _AGY_TRANSCRIPTS and ".system_generated" in path.parts:
+        paths.extend(path.with_name(n) for n in _AGY_TRANSCRIPTS if n != name)
+    elif name in AGY_BRAIN_PLAN_FILES and path.parent.parent.name.casefold() == "brain":
+        generated = path.parent / ".system_generated"
+        paths.extend(folder / n for folder in (generated / "logs", generated) for n in _AGY_TRANSCRIPTS)
+    return tuple(dict.fromkeys(cwd for p in paths if (cwd := saved.get(stop_mask_key(p)))))
 
 
 def _mask_checksum(entries):
@@ -233,23 +251,48 @@ def mask_stop_ids(text, path, cfg, identifier=""):
     return redact(text, sorted(found, key=len, reverse=True)) if found else text
 
 
-def load_stop_cwds(path) -> dict[str, str]:
+def _stop_cwds_checksum(entries: dict[str, str], excluded_evicted: bool = False) -> str:
+    if excluded_evicted:
+        return fingerprint(
+            json.dumps(
+                {"entries": entries, "excluded_evicted": True},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("ascii")
+        )
+    return _mask_checksum(entries)
+
+
+def load_stop_cwds_state(path) -> tuple[dict[str, str], bool]:
     target = safe_path(path)
     if not os.path.lexists(core.win_fs_path(target)):
-        return {}
-    try:
-        payload = read_json(target)
-    except (OSError, ValueError):
-        return {}
+        return {}, False
+    # 这张表同时提供目录排除依据，损坏时按空表补扫可能泄露原已排除的会话。
+    payload = read_json(target)
     entries = payload.get("entries")
+    raw_evicted = payload.get("excluded_evicted", False)
     if (
         payload.get("schema") != 1
+        or type(raw_evicted) is not bool
         or not isinstance(entries, dict)
-        or not all(isinstance(k, str) and _HEX.fullmatch(k) and isinstance(v, str) and v for k, v in entries.items())
-        or payload.get("sha256") != _mask_checksum(entries)
+        or not all(_HEX.fullmatch(k) and isinstance(v, str) and "\x00" not in v
+                   and Path(v).is_absolute() for k, v in entries.items())
+        or payload.get("sha256") != _stop_cwds_checksum(entries, raw_evicted)
     ):
-        return {}
-    return dict(entries)
+        raise ValueError("invalid_stop_cwds")
+    return entries, raw_evicted
+
+
+def load_stop_cwds(path) -> dict[str, str]:
+    return load_stop_cwds_state(path)[0]
+
+
+def is_excluded_cwd(cwd_str: str, exclusions) -> bool:
+    return bool(exclusions) and any(
+        path_is_relative_to(cwd_str, blocked)
+        for blocked in exclusions
+        if isinstance(blocked, str) and blocked.strip()
+    )
 
 
 def record_stop_cwd(path, cfg: dict, cwd_str: str) -> None:
@@ -258,14 +301,76 @@ def record_stop_cwd(path, cfg: dict, cwd_str: str) -> None:
     norm_cwd = os.path.normpath(str(cwd_str))
     if not Path(norm_cwd).is_absolute():
         return
+    map_path = cfg["_cwd_map_path"]
+    excluded_evicted = bool(cfg.get("_stop_cwds_excluded_evicted", False))
+    if not excluded_evicted and "_stop_cwds_excluded_evicted" not in cfg:
+        with contextlib.suppress(OSError, ValueError, RecursionError):
+            _, disk_evicted = load_stop_cwds_state(map_path)
+            if disk_evicted:
+                excluded_evicted = True
+                cfg["_stop_cwds_excluded_evicted"] = True
     cwds = cfg.setdefault("_stop_cwds", {})
+    exclusions = (
+        cfg["exclude"]
+        if "exclude" in cfg and isinstance(cfg.get("exclude"), (list, tuple, set, frozenset))
+        else None
+    )
+    is_excl = is_excluded_cwd(norm_cwd, exclusions) if exclusions is not None else False
+
+    def _persist() -> None:
+        payload: dict = {
+            "schema": 1,
+            "entries": cwds,
+            "sha256": _stop_cwds_checksum(cwds, excluded_evicted),
+        }
+        if excluded_evicted:
+            payload["excluded_evicted"] = True
+        save(map_path, payload)
+
     key = stop_mask_key(path)
-    if cwds.get(key) == norm_cwd:
+    if key in cwds:
+        same_val = cwds.get(key) == norm_cwd
+        is_tail = next(reversed(cwds)) == key
+        if not is_tail or not same_val:
+            cwds.pop(key, None)
+            cwds[key] = norm_cwd
+        if not same_val or (not is_tail and (is_excl or len(cwds) >= STOP_CWD_LIMIT)):
+            _persist()
         return
-    if len(cwds) >= 8192 and key not in cwds:
-        cwds.pop(next(iter(cwds)))
+    if len(cwds) >= STOP_CWD_LIMIT:
+        if exclusions is None:
+            # 未提供排除规则时不可盲目淘汰旧记录。
+            raise ValueError("stop_cwds_full")
+        pending_keys = cfg.get("_pending_stop_keys") or ()
+        need = len(cwds) - STOP_CWD_LIMIT + 1
+        archived_normal = [
+            k for k, v in cwds.items()
+            if not is_excluded_cwd(v, exclusions) and k not in pending_keys
+        ]
+        pending_normal = [
+            k for k, v in cwds.items()
+            if not is_excluded_cwd(v, exclusions) and k in pending_keys
+        ]
+        evict_candidates = archived_normal + pending_normal
+        if len(evict_candidates) >= need:
+            for k in evict_candidates[:need]:
+                cwds.pop(k, None)
+        else:
+            for k in evict_candidates:
+                cwds.pop(k, None)
+            if is_excl:
+                rem = len(cwds) - STOP_CWD_LIMIT + 1
+                if rem > 0:
+                    for k in list(cwds.keys())[:rem]:
+                        cwds.pop(k, None)
+                    excluded_evicted = True
+                    cfg["_stop_cwds_excluded_evicted"] = True
+            else:
+                if evict_candidates:
+                    _persist()
+                return
     cwds[key] = norm_cwd
-    save(cfg["_cwd_map_path"], {"schema": 1, "entries": cwds, "sha256": _mask_checksum(cwds)})
+    _persist()
 
 
 def scrub(obj):
@@ -778,7 +883,7 @@ def _scratch_source(paths):
     return any(is_antigravity_scratch(Path(os.path.normpath(p))) for p in paths)
 
 
-def _permitted_origins(packet, exclude, blocked_dsh_home):
+def _permitted_origins(packet, exclude, blocked_dsh_home, cfg=None):
     """入队与交付共用同一判据。当前正文相同不能补足旧件缺失的来源证据。"""
     raw, files = _pending_origins(packet)
     if (_scratch_source(files)
@@ -789,6 +894,10 @@ def _permitted_origins(packet, exclude, blocked_dsh_home):
         return None
     origins = [Path(os.path.normpath(value)) for value in raw]
     if any(path_is_relative_to(p, x) for p in origins for x in exclude):
+        return None
+    # 离线入队后才可能收到 Stop，交付不能只依赖本轮枚举出的原件。
+    if exclude and cfg and any(path_is_relative_to(cwd, x)
+                               for p in origins for cwd in stop_directories(p, cfg) for x in exclude):
         return None
     dsh_files = set()
     if packet["item"]["client"] == "dsh":
@@ -848,11 +957,17 @@ def queue(
     data = text.encode("utf8")
     if len(data) > MAX_DOCUMENT:
         raise ValueError("document_oversize")
-    info = {k: v for k, v in item.items() if k != "_sources"}
+    info = {k: v for k, v in item.items() if k not in ("_sources", "_source_files")}
     info.update(path=make_path(item), sha256=fingerprint(data))
     origins = item.get("_sources", [])
-    packet = {"item": info, "body": text, "origins": origins, "source_files": origins[:1], "origins_format": 2}
-    if _permitted_origins(packet, exclude, blocked_dsh_home) is None:
+    raw_source_files = item.get("_source_files")
+    source_files = (
+        list(raw_source_files)
+        if isinstance(raw_source_files, (list, tuple)) and raw_source_files
+        else origins[:1]
+    )
+    packet = {"item": info, "body": text, "origins": origins, "source_files": source_files, "origins_format": 2}
+    if _permitted_origins(packet, exclude, blocked_dsh_home, cfg) is None:
         raise ValueError("excluded_source")
     if not dry:
         # 不同来源或工作目录需要独立核对。旧式文件名仍由 flush 遍历，原件不改写。
@@ -861,7 +976,7 @@ def queue(
         old = read_json(target, max_bytes=MAX_PENDING_PACKET) if core.win_fs_path(target).exists() else None
         if old is not None:
             if (old["body"] != text or old["item"] != info or old.get("origins_format") != 2
-                    or _pending_origins(old) != (origins, origins[:1])):
+                    or _pending_origins(old) != (origins, source_files)):
                 raise ValueError("damaged_pending")
             if "append_base_bytes" in old:
                 packet["append_base_bytes"] = old["append_base_bytes"]
@@ -1184,10 +1299,17 @@ def flush(state, cfg, issues, *, selected=None, verified_sql=None, verified_sour
                 rel = make_path(row)
                 if selected is not None and rel not in selected:
                     continue
-                origins = _permitted_origins(packet, cfg["exclude"], blocked_dsh_home)
+                origins = _permitted_origins(packet, cfg["exclude"], blocked_dsh_home, cfg)
                 if origins is None or any(p in cfg.get("_denied_sources", ()) for p in origins):
                     issues.append("pending_excluded")
                     continue
+                if cfg.get("_require_origin") and row["client"] in (
+                    "antigravity", "codex", "claude", "dsh", "generic", "交接",
+                ):
+                    raw_origins, files = _pending_origins(packet)
+                    if not any(p not in files and Path(p).is_absolute() for p in raw_origins):
+                        issues.append("pending_excluded")
+                        continue
                 if cfg.get("_stop_masks") and any(
                         mask_stop_ids(packet["body"], p, cfg) != packet["body"]
                         for p in _pending_origins(packet)[1]):
@@ -1203,8 +1325,8 @@ def flush(state, cfg, issues, *, selected=None, verified_sql=None, verified_sour
                     issues.append("pending_excluded")
                     continue
                 if (verified_sql is not None and row["client"] == "codex"
-                        and any(p.name in {"thread_history_1.sqlite", "codex.db", "state_5.sqlite"}
-                                for p in origins) and verified_sql.get(rel) != row["sha256"]):
+                        and any(is_codex_sqlite_name(p.name) for p in origins)
+                        and verified_sql.get(rel) != row["sha256"]):
                     # 不发布不能按当前权限复核的旧正文。若它逐字包含在已验明的新记录内，
                     # 可在新记录交付并回读后完成该暂存项的核对。
                     if rel in verified_sql:
@@ -1722,40 +1844,87 @@ def classify_index_failure(exc: BaseException) -> str:
     return "index_update_failed"
 
 
+_CODEX_SQLITE_NAME_RE = re.compile(r"^(?:thread_history_\d+\.sqlite|state_\d+\.sqlite|codex\.db)$", re.I)
+
+
+def is_codex_sqlite_name(name: str) -> bool:
+    return bool(isinstance(name, str) and _CODEX_SQLITE_NAME_RE.match(name))
+
+
 @contextlib.contextmanager
 def open_external_sqlite(
     db_path: Path,
     *,
-    max_bytes: int = SQL_MAX_SNAPSHOT,
+    max_bytes: int | None = None,
     workspace_dir: Path | None = None,
     state: Path | None = None,
     cfg: dict | None = None,
     side: str | None = None,
     scheduled: bool = False,
     in_memory_if_clean: bool = False,
+    allow_oversize_readonly: bool = False,
+    meta_out: dict | None = None,
     warnings_out: list[str] | None = None,
 ) -> Iterator[sqlite3.Connection]:
-    """经 L0 只读快照原语打开外部客户端 SQLite 会话源，拒绝活动回滚日志并校验空间预算与库完整性。"""
+    """经 L0 只读快照原语（或超阈值零写入只读 URI）打开外部客户端 SQLite 会话源，拒绝活动回滚日志。"""
+    eff_max = SQL_MAX_SNAPSHOT if max_bytes is None else max_bytes
     target = safe_path(db_path)
     journal = safe_path(target.with_name(target.name + "-journal"))
     fs_journal = core.win_fs_path(journal)
-    if os.path.lexists(fs_journal):
-        jst = regular(journal)
-        if jst.st_size:
-            raise ValueError("sqlite_pending_journal")
+    core._check_sqlite_journal(journal, allow_zero_nlink=False)
     src_stat = regular(target)
     total_src = src_stat.st_size
     wal_cand = target.with_name(target.name + "-wal")
     shm_cand = target.with_name(target.name + "-shm")
     wal_bytes = 0
+    has_shm = False
     for extra_cand, is_wal in ((wal_cand, True), (shm_cand, False)):
         if os.path.lexists(core.win_fs_path(extra_cand)):
             sz = regular(extra_cand).st_size
             total_src += sz
             if is_wal:
                 wal_bytes = sz
-    if total_src > max_bytes:
-        raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {db_path}")
+            else:
+                has_shm = True
+    if total_src > eff_max:
+        if not allow_oversize_readonly:
+            raise ValueError(f"SQLite 文件超出体积上限 ({eff_max} 字节): {db_path}")
+        if meta_out is not None:
+            meta_out["oversize"] = True
+        if wal_bytes > 0 and not has_shm:
+            raise ValueError("sqlite_busy")
+        if in_memory_if_clean and wal_bytes > 0:
+            raise ValueError("sqlite_preview_requires_snapshot")
+        rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        rfd = os.open(core.win_fs_path(target), rflags)
+        try:
+            if not os.path.samestat(src_stat, os.fstat(rfd)):
+                raise ValueError("sqlite_source_changed")
+            hdr = os.read(rfd, 20)
+        finally:
+            os.close(rfd)
+        is_wal_hdr = len(hdr) >= 20 and 2 in hdr[18:20]
+        use_immutable = (is_wal_hdr and not has_shm) or wal_bytes == 0
+        uri = target.as_uri() + ("?mode=ro&immutable=1" if use_immutable else "?mode=ro")
+        ro_conn: sqlite3.Connection | None = None
+        try:
+            ro_conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+            ro_conn.execute("PRAGMA busy_timeout=1000")
+            ro_conn.execute("PRAGMA trusted_schema=OFF")
+            ro_conn.execute("PRAGMA query_only=ON")
+            ro_conn.execute("PRAGMA temp_store=MEMORY")
+            ro_conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_DOCUMENT)
+            ro_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            core._check_sqlite_journal(journal, allow_zero_nlink=False)
+            yield ro_conn
+            core._check_sqlite_journal(journal, allow_zero_nlink=False)
+        finally:
+            if ro_conn is not None:
+                with contextlib.suppress(sqlite3.Error, OSError):
+                    ro_conn.close()
+        return
+    if meta_out is not None:
+        meta_out["oversize"] = False
     if in_memory_if_clean:
         # 预演不创建临时目录。SQLite 的内存反序列化不能合并 WAL，不能忽略未回写的提交。
         if wal_bytes or not hasattr(sqlite3.Connection, "deserialize"):
@@ -1763,7 +1932,7 @@ def open_external_sqlite(
         wal_before = core._sqlite_stat_sig(wal_cand, optional=True)
         if wal_before and wal_before[2]:
             raise ValueError("sqlite_preview_requires_snapshot")
-        raw_db = core.read_bounded_bytes(target, min(src_stat.st_size, max_bytes))
+        raw_db = core.read_bounded_bytes(target, min(src_stat.st_size, eff_max))
         if (core._sqlite_stat_sig(wal_cand, optional=True) != wal_before
                 or core._sqlite_stat_sig(target, optional=False) != (src_stat.st_ino, src_stat.st_mtime_ns, src_stat.st_size)
                 or os.path.lexists(fs_journal)):
@@ -1793,8 +1962,7 @@ def open_external_sqlite(
         )
     # 复制期间源文件变化的重试由 L0 统一处理，避免两层重试反复复制整个数据库。
     with core.readonly_sqlite_snapshot(target, max_bytes=total_src, workspace_dir=workspace_dir) as conn:
-        if os.path.lexists(fs_journal) and regular(journal).st_size:
-            raise ValueError("sqlite_pending_journal")
+        core._check_sqlite_journal(journal, allow_zero_nlink=False)
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_DOCUMENT)
         if conn.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
             raise ValueError("sqlite_integrity")

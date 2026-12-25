@@ -34,7 +34,18 @@ core.ensure_utf8_stdio()
 
 
 def _in_peer_subagent() -> bool:
-    return any(os.environ.get(k, "").strip() not in ("", "0") for k in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH"))
+    for k in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH"):
+        raw = os.environ.get(k, "").strip()
+        if not raw:
+            continue
+        if "_" in raw:
+            return True
+        try:
+            if int(raw, 10) != 0:
+                return True
+        except ValueError:
+            return True
+    return False
 
 
 def _default_state_dir(client: str, explicit: str) -> Path:
@@ -105,8 +116,22 @@ def _trigger_history_stop(client: str, payload: dict[str, Any]) -> None:
     cli = _find_history_cli()
     if cli is None:
         return
-    tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript") or "")
-    cwd = str(payload.get("cwd") or payload.get("workspace") or os.getcwd())
+    tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript") or "").strip()
+    explicit_cwd = str(payload.get("cwd") or payload.get("workspace") or "").strip()
+    if explicit_cwd:
+        cwd = explicit_cwd
+    else:
+        cur_cwd = os.getcwd()
+        is_plugin_cwd = False
+        if client == "antigravity":
+            with contextlib.suppress(OSError):
+                is_plugin_cwd = Path(cur_cwd).resolve() == HOOKS_DIR.parent.resolve()
+        if is_plugin_cwd:
+            if not tp:
+                return
+            cwd = ""
+        else:
+            cwd = cur_cwd
     sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "")
     cmd = [
         sys.executable, "-I", "-B", "-X", "utf8", str(cli),
@@ -167,19 +192,30 @@ def _read_stdin_payload() -> dict[str, Any]:
     return obj if isinstance(obj, dict) else {}
 
 
+def _parse_invocation_num(payload: dict[str, Any]) -> int:
+    raw = payload.get("invocationNum", 0)
+    if isinstance(raw, bool):
+        return 1
+    try:
+        return int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) -> dict[str, Any]:
-    if _in_peer_subagent():
+    if _in_peer_subagent() or transcript.is_subagent_payload(payload) or transcript._declared_session(payload) is None:
         return _agy_noop_response(event) if client == "antigravity" else {}
     if event == "SessionStart":
         return recovery.handle_session_start(payload, client=client, state_dir=state_dir)
     if event in ("UserPromptSubmit", "PreInvocation"):
+        if client == "antigravity" and event == "PreInvocation" and _parse_invocation_num(payload) != 0:
+            if recovery.check_agy_followup_fast_path(payload, state_dir):
+                return {"injectSteps": []}
         return recovery.handle_prompt_submit(payload, client=client, state_dir=state_dir)
     if event == "PostCompact":
-        if transcript.is_subagent_payload(payload):
-            return {}
-        sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
+        sid = recovery._extract_session_id(payload)
         _count, notice = handoff.record_compaction(state_dir, sid)
-        if client == "codex" and not recovery.resolve_user_words(payload, client=client, state_dir=state_dir):
+        if client == "codex" and not recovery.resolve_user_words(payload, client=client, state_dir=state_dir, submitted=""):
             msg = "【user-guard】Codex 压缩后未检索到可恢复的用户原话，请核对近期指令。"
             return {"systemMessage": f"{msg}\n{notice}".strip()}
         return {"systemMessage": notice} if notice else {}

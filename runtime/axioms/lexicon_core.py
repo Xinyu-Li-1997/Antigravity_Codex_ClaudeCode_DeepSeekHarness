@@ -471,25 +471,104 @@ def _is_logic_root_node(node: dict[str, Any]) -> bool:
     return isinstance(facets, list) and facets == [LOGIC_ROOT_FACET]
 
 
-def find_mutex_conflicts(
-    hyp_cids: set[str] | list[str],
+DEFAULT_DOMAIN_SCOPE = "global"
+
+
+def normalize_domain_scope(raw: Any, *, default: str = DEFAULT_DOMAIN_SCOPE) -> str | None:
+    """规范化可选物理子区域作用域标识符（缺省为 'global'，空串或非字符串返回 None）。"""
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned if cleaned else None
+
+
+def analyze_scoped_mutex_conflicts(
+    scoped_hyps: dict[str, set[str]],
     grammar: dict[str, Any],
-) -> list[dict[str, str]]:
-    """检查给定假设集合是否命中 grammar_core.json 中的互斥冲突对（触发爆炸原理）。"""
-    hset = set(hyp_cids)
-    hits: list[dict[str, str]] = []
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按物理实例作用域集合判定互斥前提冲突与合法分域隔离对。
+
+    同一子区域共现，或任一方处于无限定全域 'global' 时触发爆炸原理阻断；
+    仅当互斥双方均显式限定于互不重叠的非 'global' 子区域时允许合法分域建模。
+    """
+    norm_map: dict[str, set[str]] = {}
+    for raw_cid, raw_scopes in (scoped_hyps or {}).items():
+        cid = str(raw_cid or "").strip()
+        if not cid:
+            continue
+        sset = {str(s).strip() for s in (raw_scopes or set()) if isinstance(s, str) and str(s).strip()}
+        if sset:
+            norm_map[cid] = sset
+
+    conflicts: list[dict[str, Any]] = []
+    isolated_pairs: list[dict[str, Any]] = []
     for item in grammar.get("mutex_hypotheses") or []:
         if not isinstance(item, dict):
             continue
         ca = str(item.get("cid_a") or "").strip()
         cb = str(item.get("cid_b") or "").strip()
-        if ca and cb and ca in hset and cb in hset:
-            hits.append({
+        if not (ca and cb and ca in norm_map and cb in norm_map):
+            continue
+        sa = norm_map[ca]
+        sb = norm_map[cb]
+        reason_zh = str(item.get("reason_zh") or "").strip()
+        overlap = sorted(sa & sb)
+        global_covered = (DEFAULT_DOMAIN_SCOPE in sa) or (DEFAULT_DOMAIN_SCOPE in sb)
+        if global_covered or overlap:
+            eff_overlap = overlap if overlap else [DEFAULT_DOMAIN_SCOPE]
+            conflicts.append({
                 "cid_a": ca,
                 "cid_b": cb,
-                "reason_zh": str(item.get("reason_zh") or "").strip(),
+                "scopes_a": sorted(sa),
+                "scopes_b": sorted(sb),
+                "overlap_scopes": eff_overlap,
+                "reason_zh": reason_zh,
             })
-    return hits
+        else:
+            isolated_pairs.append({
+                "cid_a": ca,
+                "cid_b": cb,
+                "scopes_a": sorted(sa),
+                "scopes_b": sorted(sb),
+                "reason_zh": reason_zh,
+                "isolation_note_zh": (
+                    f"分域隔离合法共存：{ca} 限定于子区域 {', '.join(sorted(sa))}，"
+                    f"{cb} 限定于互不重叠子区域 {', '.join(sorted(sb))}，未作用于同一物理实例"
+                ),
+            })
+    return conflicts, isolated_pairs
+
+
+def find_mutex_conflicts(
+    hyp_cids: set[str] | list[str],
+    grammar: dict[str, Any],
+    *,
+    domain_scopes: dict[str, set[str] | list[str] | str] | None = None,
+) -> list[dict[str, Any]]:
+    """检查给定假设集合是否命中 grammar_core.json 中的互斥冲突对（缺省针对同一全域实例 'global'）。"""
+    scoped: dict[str, set[str]] = {}
+    for raw_h in hyp_cids:
+        h = str(raw_h or "").strip()
+        if not h:
+            continue
+        if domain_scopes is not None and h in domain_scopes:
+            raw_sc = domain_scopes[h]
+            if isinstance(raw_sc, str):
+                sc_set = {raw_sc.strip() or DEFAULT_DOMAIN_SCOPE}
+            else:
+                sc_set = {str(s).strip() for s in raw_sc if str(s).strip()} or {DEFAULT_DOMAIN_SCOPE}
+            scoped[h] = sc_set
+        else:
+            scoped[h] = {DEFAULT_DOMAIN_SCOPE}
+    conflicts, _ = analyze_scoped_mutex_conflicts(scoped, grammar)
+    if domain_scopes is None:
+        return [
+            {"cid_a": c["cid_a"], "cid_b": c["cid_b"], "reason_zh": c["reason_zh"]}
+            for c in conflicts
+        ]
+    return conflicts
 
 
 def expand_hypothesis_cone(
@@ -1649,6 +1728,18 @@ def analyze_pair_paths(
         ok_paths: list[dict[str, Any]] = []
         bad_paths: list[dict[str, Any]] = []
         if src == dst:
+            p_hyps = set(expand_hypothesis_cone([src], closure, by_cid))
+            p_conf = find_mutex_conflicts(p_hyps, grammar)
+            rec = {
+                "nodes": [src],
+                "depths": [int((closure.get(src) or {}).get("topo_depth", 0))],
+                "hypotheses": sorted(p_hyps),
+                "conflicts": p_conf,
+            }
+            if p_conf:
+                bad_paths.append(rec)
+            else:
+                ok_paths.append(rec)
             return ok_paths, bad_paths
         dst_depth = int((closure.get(dst) or {}).get("topo_depth", 0))
         dst_up = _logic_up(dst) | {dst}
@@ -1678,7 +1769,7 @@ def analyze_pair_paths(
         return ok_paths, bad_paths
 
     consistent_paths, conflicting_paths = _enum_logic_paths(start_cid, end_cid)
-    reverse_ok_paths, _ = _enum_logic_paths(end_cid, start_cid)
+    reverse_ok_paths = [] if start_cid == end_cid else _enum_logic_paths(end_cid, start_cid)[0]
 
     # 基于逻辑上游前提锥 logic_up(x) = logic_upstream(x) ∪ {x} 匹配认识论断口（对称）与已证非蕴涵（严格有向 from -> to）
     start_up = _logic_up(start_cid) | {start_cid}
@@ -1721,12 +1812,8 @@ def analyze_pair_paths(
         status = "PROVEN_NON_ENTAILMENT"
     elif consistent_paths:
         status = "CONSISTENT_MULTI_PATH"
-    elif related_gaps:
-        status = "EPISTEMIC_INCOMPLETENESS_GAP"
-    elif related_non_ent:
-        status = "PROVEN_NON_ENTAILMENT"
     else:
-        status = "INDEPENDENT_UNCONNECTED"
+        status = "UNPROVEN_NO_GRAPH_PATH"
 
     return {
         "ok": True,
@@ -1737,7 +1824,14 @@ def analyze_pair_paths(
         "conflicting_paths": conflicting_paths,
         "reverse_paths": reverse_ok_paths,
         "joint_conflicts": joint_conflicts,
+        "direct_epistemic_gaps": direct_gaps,
+        "related_gaps": related_gaps,
         "epistemic_gaps": related_gaps,
+        "direct_non_entailments": direct_non_ent,
+        "related_non_entailments": related_non_ent,
         "proven_non_entailments": related_non_ent,
         "reverse_non_entailments": reverse_non_ent,
     }
+
+
+query_relation = analyze_pair_paths

@@ -4797,6 +4797,347 @@ os._exit(91)
                 self.assertEqual(self._run_cli(["search", "FULL_ONLY_8"])[1]["count"], 1)
                 self.assertEqual(self._run_cli(["search", "COMPACT_ONLY"])[1]["count"], 0)
 
+    def test_agy_deferred_stop_keeps_project_for_transcript_and_plan(self) -> None:
+        """快速采集超限时，常规补扫仍须沿用本次 Stop 的课题目录。"""
+        with self._library(count=0) as (state, cloud, home, project):
+            sid = "agy-deferred-project"
+            brain = home / ".gemini/antigravity/brain" / sid
+            logs = brain / ".system_generated/logs"
+            logs.mkdir(parents=True)
+            compact = logs / "transcript.jsonl"
+            full = logs / "transcript_full.jsonl"
+            compact.write_text(json.dumps({"type": "USER_INPUT", "content": "COMPACT_ONLY"}) + "\n", encoding="utf-8")
+            full.write_text("".join(json.dumps({
+                "type": "USER_INPUT", "step_index": i, "created_at": f"2026-12-20T12:00:{i:02d}Z",
+                "content": f"<USER_REQUEST>外推误差核查 FULL_STEP_{i}</USER_REQUEST>",
+            }) + "\n" for i in range(10)), encoding="utf-8")
+            (brain / "task.md").write_text("仅用于补扫核对 PLAN_DEFERRED", encoding="utf-8")
+            with mock.patch.object(core, "CODEX_META_MAX_LINE_BYTES", 1024):
+                self.assertTrue(history_core._is_valid_agy_full_transcript(full))
+                self.assertGreater(full.stat().st_size, 1024)
+                rc, stop = self._run_cli(["on-stop", "--client", "antigravity", f"--cwd={project}",
+                                          f"--session-id={sid}", f"--transcript={compact}"])
+            self.assertEqual((rc, stop["status"], stop["written"]), (0, "partial", 0), stop)
+            self.assertIn("deferred_to_sync", stop["issues"])
+            rc, result = self._run_cli(["sync"])
+            self.assertEqual((rc, result["status"], result["written"]), (0, "ok", 2), result)
+            cfg = history_core._config(state)
+            docs = history_store.load_ledger(cfg, history_store.owner(cfg))["docs"]
+            self.assertEqual(len(docs), 2)
+            expected = "p-" + history_store.digest("alias", "p")
+            for client, marker in (("antigravity", "FULL_STEP_9"), ("交接", "PLAN_DEFERRED")):
+                with self.subTest(client=client):
+                    rel, = (k for k, row in docs.items() if row["client"] == client)
+                    body = (cloud / rel).read_text(encoding="utf-8")
+                    self.assertIn(marker, body)
+                    self.assertNotIn("COMPACT_ONLY", body)
+                    self.assertEqual(Path(rel).parts[:2], ("项目", expected))
+            rc, again = self._run_cli(["sync"])
+            self.assertEqual((rc, again["status"], again["written"]), (0, "ok", 0), again)
+
+    def test_agy_later_exclusion_blocks_saved_stop_directory_and_plan(self) -> None:
+        """排除曾登记的 Stop 目录后，不能将新增正文改投未归类目录。"""
+        with self._library(count=0) as (state, cloud, home, project):
+            sid = "agy-now-excluded"
+            brain = home / ".gemini/antigravity/brain" / sid
+            full = brain / ".system_generated/logs/transcript_full.jsonl"
+            full.parent.mkdir(parents=True)
+            first = {"type": "USER_INPUT", "created_at": "2026-12-20T12:00:00Z", "content": "PUBLIC_BEFORE_EXCLUDE"}
+            full.write_text(json.dumps(first) + "\n", encoding="utf-8")
+            rc, stop = self._run_cli(["on-stop", "--client", "antigravity", f"--cwd={project}",
+                                      f"--session-id={sid}", f"--transcript={full}"])
+            self.assertEqual((rc, stop["written"]), (0, 1), stop)
+            self.assertEqual(self._run_cli(["sync"])[1]["status"], "ok")
+
+            def archive_bytes():
+                return {p.relative_to(cloud): p.read_bytes() for p in cloud.rglob("*.md") if p != cloud / "README.md"}
+
+            old = archive_bytes()
+            self.assertEqual(len(old), 1)
+            self.assertIn(b"PUBLIC_BEFORE_EXCLUDE", next(iter(old.values())))
+            with full.open("a", encoding="utf-8") as out:
+                out.write(json.dumps({**first, "step_index": 1, "content": "EXCLUDED_NEW_TURN"}) + "\n")
+            (brain / "implementation_plan.md").write_text("EXCLUDED_NEW_PLAN", encoding="utf-8")
+            rc, result = self._run_cli(["init", "--dest", str(cloud.parent), "--device", "lab",
+                                        "--exclude", str(project)])
+            self.assertEqual(rc, 0, result)
+            self.assertIn(str(project), history_core._config(state)["exclude"])
+            for op in ("sync", "backfill"):
+                with self.subTest(operation=op):
+                    rc, result = self._run_cli([op])
+                    self.assertEqual(rc, 0, result)
+                    self.assertEqual(archive_bytes(), old)
+                    self.assertEqual(self._run_cli(["search", "EXCLUDED_NEW_TURN"])[1]["count"], 0)
+                    self.assertEqual(self._run_cli(["search", "EXCLUDED_NEW_PLAN"])[1]["count"], 0)
+
+    def test_agy_duplicate_user_step_preserves_card_reply_and_later_repeat(self) -> None:
+        """同一步重发不得打断提问配对，后续同文指令仍须保留。"""
+        user = {"type": "USER_INPUT", "step_index": 1, "content": "<USER_REQUEST>撤销</USER_REQUEST>"}
+        ask = {"type": "PLANNER_RESPONSE", "step_index": 2,
+               "tool_calls": [{"name": "ask_question", "id": "q1", "args": {}}]}
+        answer = {"type": "GENERIC", "step_index": 3, "name": "ask_question", "status": "DONE",
+                  "tool_call_id": "q1", "content": "Q1: 指定范围\nA1: 仅撤销上次修改"}
+        for call_id in ("q1", "q2"):
+            with self.subTest(call_id=call_id):
+                rows = [user, ask, dict(user), {**answer, "tool_call_id": call_id}, {**user, "step_index": 4}]
+                events = list(history_core.parse(rows, {}, []))
+                expected = ["撤销", "撤销"]
+                if call_id == "q1":
+                    expected.insert(1, "【提问卡选择】\nA1: 仅撤销上次修改")
+                self.assertEqual([text for role, text, *_ in events if role == "user"], expected)
+
+    def test_agy_hidden_finish_arguments_never_enter_visible_reply(self) -> None:
+        """仅可见的工作流交付可以并入助手正文，嵌套隐藏标记也应生效。"""
+        shown = {"name": "finish", "args": {"summary": "可见结论"}}
+        hidden = {"name": "finish", "args": {"summary": "内部草案"}}
+        for call in ({**hidden, "hidden": True},
+                     {**hidden, "metadata": {"visibility": "private"}},
+                     {"function": {**hidden, "isHidden": True}}):
+            with self.subTest(call=call):
+                row = {"type": "PLANNER_RESPONSE", "plannerResponse": {"toolCalls": [call, shown]}}
+                events = list(history_core.parse([row], {}, []))
+                self.assertEqual([text for role, text, *_ in events if role == "assistant"], ["可见结论"])
+
+    def test_history_receipt_keeps_terminal_facts_separate(self) -> None:
+        """交接摘要保留各项终态证据，未确认型号不得由请求型号替代。"""
+        with self._library(count=0) as (_, cloud, _, project):
+            folder = project / ".agents/subagent_receipts"
+            folder.mkdir(parents=True)
+            receipt = {
+                "schema_version": 3, "status": "completed", "timestamp": "2026-12-20T12:00:00Z",
+                "receipt_id": "abcd1234", "target": "codex", "preset": "work",
+                "summary": "运行超时，保留现场", "actual_model": "requested-model", "confirmed_model": None,
+                "exit_code": 124, "process_exit_code": -15, "verify_exit_code": 3, "error_code": "timeout",
+                "verdict": "rejected_timeout_dirty", "rollback_status": "partial_failed",
+            }
+            stem = "20261220_120000_codex_abcd1234"
+            running = {"status": "running", "receipt_id": "abcd1234", "summary": "仍在运行"}
+            (folder / (stem + ".running.json")).write_text(json.dumps(running), encoding="utf-8")
+            (folder / (stem + ".final.json")).write_text(json.dumps(receipt), encoding="utf-8")
+            check = {**receipt, "receipt_id": "abcd5678", "summary": "仅查询版本", "preset": "review",
+                     "verdict": "review_unresolved", "rollback_status": "not_required", "error_code": None,
+                     "exit_code": 0, "process_exit_code": 0, "verify_exit_code": None, "confirmed_model": "observed-model"}
+            (folder / "20261220_120001_codex_abcd5678.json").write_text(json.dumps(check), encoding="utf-8")
+            legacy = {"receipt_id": "abcd9101", "summary": "旧版普通查询", "exit_code": 0}
+            (folder / "20261220_120002_codex_abcd9101.json").write_text(json.dumps(legacy), encoding="utf-8")
+            rc, result = self._run_cli(["sync"])
+            self.assertEqual((rc, result["status"]), (0, "ok"), result)
+            texts = [p.read_text(encoding="utf-8") for p in cloud.rglob("*.md") if "回执" in p.parts]
+            timed_out, = (text for text in texts if receipt["summary"] in text)
+            unresolved, = (text for text in texts if check["summary"] in text)
+            previous, = (text for text in texts if legacy["summary"] in text)
+            self.assertIn("退出码 0", previous)
+            for invented in ("review_approved", "审查通过", "已回滚", "自检退出码 `0`"):
+                self.assertNotIn(invented, previous)
+            for value in ("rejected_timeout_dirty", "partial_failed", "-15", "自检退出码 `3`", "退出码 124",
+                          "请求模型 `requested-model`"):
+                with self.subTest(value=value):
+                    self.assertIn(value, timed_out)
+            self.assertNotIn("已回滚", timed_out)
+            self.assertNotIn("observed-model", timed_out)
+            self.assertIn("review_unresolved", unresolved)
+            self.assertNotIn("review_approved", unresolved)
+            self.assertIn("observed-model", unresolved)
+            with self.subTest(field="actual_model"):
+                self.assertIn("requested-model", unresolved)
+            with self.subTest(field="status"):
+                self.assertNotIn(running["summary"], "\n".join(texts))
+                self.assertEqual(len(texts), 3)
+
+    def _agy_sample(self, home: Path, *, full: bool = True, text: str = "核对残差") -> Path:
+        """转录无工作目录字段，仅能从 Stop 获知课题归属。"""
+        logs = home / ".gemini/antigravity/brain/agy-sample/.system_generated/logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        source = logs / ("transcript_full.jsonl" if full else "transcript.jsonl")
+        row = {"type": "USER_INPUT", "created_at": "2026-12-20T12:00:00Z", "content": text}
+        source.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        return source
+
+    def test_agy_cache_rechecks_attachment_without_transcript_edit(self) -> None:
+        with self._library(count=0) as (_, cloud, home, _):
+            source = self._agy_sample(home)
+            initial = source.stat()
+            plan = source.parents[2] / "task.md"
+            plan.write_text("原方案", encoding="utf-8")
+            rc, first = self._run_cli(["sync"])
+            self.assertEqual((rc, first["status"], first["written"]), (0, "ok", 2), first)
+            with mock.patch.object(history_core, "_session", wraps=history_core._session) as parse:
+                rc, again = self._run_cli(["sync"])
+                self.assertEqual((rc, again["status"], again["written"]), (0, "ok", 0), again)
+                self.assertNotIn("invalid_source_cache", again["observations"])
+                parse.assert_not_called()
+            plan.write_text("修订方案及反例", encoding="utf-8")
+            rc, updated = self._run_cli(["sync"])
+            self.assertEqual((rc, updated["status"], updated["written"]), (0, "ok", 1), updated)
+            self.assertEqual(source.stat().st_mtime_ns, initial.st_mtime_ns)
+            self.assertTrue(any("修订方案及反例" in p.read_text(encoding="utf-8") for p in cloud.rglob("*.md")))
+
+    def test_agy_cache_rechecks_stop_binding_without_transcript_edit(self) -> None:
+        with self._library(count=0) as (state, cloud, home, project):
+            source = self._agy_sample(home)
+            initial = source.stat()
+            rc, first = self._run_cli(["sync"])
+            self.assertEqual((rc, first["status"], first["written"]), (0, "ok", 1), first)
+            self.assertTrue(any((cloud / "独立对话").rglob("*.md")))
+            # 仅更新 Stop 的目录依据，避免钩子直接交付掩盖补扫沿用旧缓存的问题。
+            table = state / "redactions/stop-cwds.json"
+            history_store.record_stop_cwd(source, {"_cwd_map_path": table}, str(project))
+            rc, rebound = self._run_cli(["sync"])
+            self.assertEqual((rc, rebound["status"]), (0, "ok"), rebound)
+            self.assertEqual(source.stat().st_mtime_ns, initial.st_mtime_ns)
+            root = cloud / "项目" / ("p-" + history_store.digest("alias", "p"))
+            docs = [p.read_text(encoding="utf-8") for p in root.rglob("*.md")]
+            self.assertEqual(len(docs), 1)
+            self.assertTrue(any("核对残差" in body for body in docs))
+
+    def test_agy_excluded_first_stop_survives_transcript_format_switch(self) -> None:
+        for full_first in (False, True):
+            with self.subTest(full_first=full_first), self._library(count=0) as (_, cloud, home, project):
+                rc, init = self._run_cli(["init", "--dest", str(cloud.parent), "--device", "lab",
+                                          "--exclude", str(project)])
+                self.assertEqual((rc, init["status"]), (0, "ok"), init)
+                old = self._agy_sample(home, full=full_first, text="排除原文")
+                rc, stop = self._run_cli(["on-stop", "--client", "antigravity", f"--cwd={project}",
+                                          "--session-id=agy-sample", f"--transcript={old}"])
+                self.assertEqual((rc, stop["written"]), (0, 0), stop)
+                new = self._agy_sample(home, full=not full_first, text="排除后续正文")
+                if full_first:
+                    old.unlink()  # 仅剩精简转录，强制补扫切换来源。
+                (new.parents[2] / "task.md").write_text("排除附件", encoding="utf-8")
+                rc, sync = self._run_cli(["sync"])
+                self.assertEqual((rc, sync["written"], sync["pending"]), (0, 0, 0), sync)
+                self.assertFalse(any(p != cloud / "README.md" for p in cloud.rglob("*.md")))
+
+    def test_agy_damaged_or_full_stop_table_preserves_evidence_and_exclusions(self) -> None:
+        for reason in ("invalid_stop_cwds", "stop_cwds_full"):
+            with self.subTest(reason=reason), self._library(count=0) as (state, cloud, home, project):
+                table = state / "redactions/stop-cwds.json"
+                full = reason == "stop_cwds_full"
+                entries = {history_store.stop_mask_key(project / str(i)): str(project)
+                           for i in range(8192 if full else 1)}
+                checksum = history_store._mask_checksum(entries) if full else "0" * 64
+                history_store.save(table, {"schema": 1, "entries": entries, "sha256": checksum})
+                before = table.read_bytes()
+                if full:
+                    cfg = {"_cwd_map_path": table, "_stop_cwds": entries.copy()}
+                    with self.assertRaisesRegex(ValueError, "stop_cwds_full"):
+                        history_store.record_stop_cwd(project / "new", cfg, str(project))
+                    self.assertEqual(cfg["_stop_cwds"], entries)
+                self._agy_sample(home, text="不得补投")
+                rc, result = self._run_cli(["init", "--dest", str(cloud.parent), "--device", "lab",
+                                            "--exclude", str(project)])
+                self.assertEqual((rc, result["status"], result["written"]), (0, "partial", 0), result)
+                self.assertIn(reason, result["issues"])
+                self.assertFalse(result["archive"]["confirmed"])
+                self.assertEqual(table.read_bytes(), before)
+                self.assertFalse(any(p != cloud / "README.md" for p in cloud.rglob("*.md")))
+
+    def test_history_legacy_approval_needs_explicit_terminal_decision_and_success(self) -> None:
+        with self._library(count=0) as (_, cloud, _, project):
+            folder = project / "state/receipts"
+            folder.mkdir(parents=True)
+            cases = (
+                ("仅查询版本", 0, False),
+                ("VERDICT: APPROVE\n以上为引用", 0, False),
+                ("核查完毕\nVERDICT: APPROVE", 1, False),
+                ("核查完毕\nVERDICT: APPROVE", 0, True),
+            )
+            for i, (summary, code, _) in enumerate(cases):
+                doc = {"receipt_id": f"old-{i}", "summary": f"旧记录{i}\n{summary}", "exit_code": code,
+                       "verdict": "review_approved", "review_decision_token": "APPROVE"}
+                (folder / f"old-{i}.final.json").write_text(json.dumps(doc), encoding="utf-8")
+                (folder / f"old-{i}.json").write_text(json.dumps({**doc, "summary": "早期占位"}), encoding="utf-8")
+            rc, result = self._run_cli(["sync"])
+            texts = [p.read_text(encoding="utf-8") for p in cloud.rglob("*.md") if "回执" in p.parts]
+            with self.subTest(terminal_count=True):
+                self.assertEqual((rc, result["status"], result["written"]), (0, "ok", len(cases)), result)
+                self.assertEqual(len(texts), len(cases))
+            for i, (_, _, approved) in enumerate(cases):
+                with self.subTest(index=i):
+                    body, = (s for s in texts if f"旧记录{i}" in s)
+                    self.assertEqual("review_approved" in body, approved)
+                    self.assertEqual("review_unresolved" in body, not approved)
+
+    def test_agy_nested_finish_records_keep_visible_summary_only(self) -> None:
+        args = {"summary": "可见结论", "details": [{"hidden": True, "text": "隐藏草案"}],
+                "report": {"visibility": "private", "content": "内部记录"}, "thinking": "过程草稿"}
+        row = {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "finish", "args": json.dumps(args)}]}
+        body = "\n".join(text for role, text, *_ in history_core.parse([row], {}, []) if role == "assistant")
+        self.assertIn("可见结论", body)
+        for hidden in ("隐藏草案", "内部记录", "过程草稿"):
+            self.assertNotIn(hidden, body)
+
+    def test_agy_pending_exclusion_survives_missing_transcript_and_plan(self) -> None:
+        """离线暂存先于 Stop 的目录证据，恢复在线时仍应复查转录和附件。"""
+        for full in (False, True):
+            with self.subTest(full=full), self._library(count=0) as (state, cloud, home, project):
+                rc, init = self._run_cli(["init", "--dest", str(cloud.parent), "--device", "lab",
+                                          "--exclude", str(project)])
+                self.assertEqual((rc, init["status"]), (0, "ok"), init)
+                source = self._agy_sample(home, full=full, text="EXCLUDED_OFFLINE_TURN")
+                plan = source.parents[2] / "task.md"
+                plan.write_text("EXCLUDED_OFFLINE_PLAN", encoding="utf-8")
+                with mock.patch.object(history_store, "check_destination", return_value=False):
+                    rc, queued = self._run_cli(["sync"])
+                    self.assertEqual((rc, queued["status"], queued["pending"]), (0, "offline", 2), queued)
+                    packets = {p: p.read_bytes() for p in (state / "pending").glob("*.json")}
+                    self.assertEqual({json.loads(b)["item"]["client"] for b in packets.values()}, {"交接", "antigravity"})
+                    rc, stop = self._run_cli(["on-stop", "--client", "antigravity", f"--cwd={project}",
+                                              "--session-id=agy-sample", f"--transcript={source}"])
+                    self.assertEqual((rc, stop["written"]), (0, 0), stop)
+                    saved = history_store.load_stop_cwds(state / "redactions/stop-cwds.json")
+                    self.assertEqual(saved[history_store.stop_mask_key(source)], str(project))
+                    source.unlink()
+                    plan.unlink()
+                rc, result = self._run_cli(["sync"])
+                self.assertEqual((rc, result["status"], result["written"], result["pending"]),
+                                 (0, "partial", 0, 2), result)
+                self.assertEqual(result["issues"].get("pending_excluded"), 2, result)
+                self.assertFalse(result["archive"]["confirmed"])
+                self.assertEqual({p: p.read_bytes() for p in (state / "pending").glob("*.json")}, packets)
+                self.assertFalse(any(p != cloud / "README.md" for p in cloud.rglob("*.md")))
+                for token in ("EXCLUDED_OFFLINE_TURN", "EXCLUDED_OFFLINE_PLAN"):
+                    self.assertEqual(self._run_cli(["search", token])[1]["count"], 0)
+
+    def test_codex_stop_binding_keeps_sql_dedup_and_suppressed_after_source_loss(self) -> None:
+        """不改缓存策略，移走已通过 Stop 绑定的转录后，数据库不补投旧发言或已遮蔽回显。"""
+        with self._library(count=0) as (state, cloud, home, project):
+            sid = "12345678-1111-4222-8333-123456789012"
+            stamp = "2026-12-20T12:00:00Z"
+            source = home / ".codex/sessions" / f"rollout-2026-12-20T12-00-00-{sid}.jsonl"
+            source.parent.mkdir(parents=True)
+            text, echo = "ONE_VISIBLE_TURN", "OMITTED_USER_ECHO"
+            rows = [
+                {"type": "session_meta", "payload": {"id": sid, "cwd": str(project)}},
+                {"type": "event_msg", "payload": {"type": "user_message", "turn_id": "t1", "message": echo}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "turn_id": "t1",
+                                                       "content": [{"type": "input_text", "text": text}]}},
+            ]
+            source.write_text("".join(json.dumps({**r, "timestamp": stamp}) + "\n" for r in rows), encoding="utf-8")
+            with closing(sqlite3.connect(home / ".codex/thread_history_1.sqlite")) as db:
+                db.execute("CREATE TABLE messages(thread_id TEXT, role TEXT, content TEXT, timestamp TEXT)")
+                db.executemany("INSERT INTO messages VALUES (?, 'user', ?, ?)", [(sid, s, stamp) for s in (text, echo)])
+                db.commit()
+            rc, stop = self._run_cli(["on-stop", "--client", "codex", f"--cwd={project}",
+                                      f"--session-id={sid}", f"--transcript={source}"])
+            self.assertEqual((rc, stop["written"]), (0, 1), stop)
+            saved = history_store.load_stop_cwds(state / "redactions/stop-cwds.json")
+            self.assertEqual(saved[history_store.stop_mask_key(source)], str(project))
+            rc, first = self._run_cli(["sync"])
+            self.assertEqual((rc, first["status"], first["written"]), (0, "ok", 0), first)
+            cache = state / "sources.json"
+            key = history_store.digest("codex", os.path.normcase(str(source.absolute())))
+            proof = json.loads(cache.read_bytes())[key]["sql_seen"]
+            self.assertEqual(proof["counts"], {history_store.digest("user", text): 1})
+            self.assertEqual(proof["suppressed"], [history_store.digest("user", echo)])
+            source.unlink()
+            rc, after = self._run_cli(["sync"])
+            self.assertEqual((rc, after["status"], after["written"]), (0, "ok", 0), after)
+            self.assertEqual(json.loads(cache.read_bytes())[key]["sql_seen"], proof)
+            self.assertFalse(list(cloud.rglob("*sql-*.md")))
+            self.assertEqual(self._run_cli(["search", text])[1]["count"], 1)
+            self.assertEqual(self._run_cli(["search", echo])[1]["count"], 0)
+
     def test_snapshot_member_validation_precedes_cleanup(self) -> None:
         with self._library() as (state, _, home, _):
             src = home / "source.db"
@@ -6939,6 +7280,968 @@ else:
                 self.assertIn("离散守恒格式改造计划", exported_texts)
                 self.assertIn("alpha-", exported_paths_str)
                 self.assertIn("beta-", exported_paths_str)
+
+
+class TestWave1BHistoryClosures(unittest.TestCase):
+    """V7.0.0 第 1B 波：Codex 同 sid 分片合并、<skill>/提问答复清洗、STOP_CWD_LIMIT 淘汰保护、超大 SQLite 只读补录与 VERDICT 单源切换测试。"""
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cae_history.main(argv)
+        return code, json.loads(buf.getvalue())
+
+    def _iso_env(self, base: Path, state_dir: Path, fake_home: Path) -> dict[str, str]:
+        tmp_dir = base / "isolated_tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        return {
+            "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+            "UGUARD_HISTORY_HOST_MOUNT": "",
+            "HOME": str(fake_home),
+            "USERPROFILE": str(fake_home),
+            "LOCALAPPDATA": str(fake_home / "AppData" / "Local"),
+            "APPDATA": str(fake_home / "AppData" / "Roaming"),
+            "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+            "XDG_STATE_HOME": str(fake_home / ".local" / "state"),
+            "XDG_CONFIG_HOME": str(fake_home / ".config"),
+            "CODEX_HOME": str(fake_home / ".codex"),
+            "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+            "DSH_HOME": str(fake_home / ".dsh"),
+            "OPENCODE_DATA_DIR": str(fake_home / ".local" / "share" / "opencode"),
+            "OPENCODE_CONFIG_DIR": str(fake_home / ".config" / "opencode"),
+            "TEMP": str(tmp_dir),
+            "TMP": str(tmp_dir),
+            "TMPDIR": str(tmp_dir),
+        }
+
+    def test_v700_1b_01_codex_same_sid_shards_merge_without_false_revision_and_preserve_real_tamper(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-1b-shards-") as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "cloud_dest"
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_dir = base / "proj_cfd"
+            sess_dir = fake_home / ".codex" / "sessions" / "2026" / "12" / "23"
+            arch_dir = fake_home / ".codex" / "archived_sessions"
+            for d in (dest, sess_dir, arch_dir, fake_home / ".claude", fake_home / ".dsh", proj_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 1. 明文 .jsonl 同 sid 重跑双分片（前半场 + _<epoch_id> 后半场）
+            sid_plain = "01a2a1a8-1111-7721-9b62-e0004d59422d"
+            ep_plain = "01a2a20b-2222-7d20-af35-6cca407114c2"
+            shard_a = sess_dir / f"rollout-2026-12-23T14-48-55-{sid_plain}.jsonl"
+            shard_b = sess_dir / f"rollout-2026-12-23T16-36-55-{sid_plain}_{ep_plain}.jsonl"
+            shard_a_rows = [
+                {
+                    "timestamp": "2026-12-23T06:49:42Z",
+                    "ordinal": 0,
+                    "type": "session_meta",
+                    "payload": {"id": sid_plain, "session_id": sid_plain, "cwd": str(proj_dir)},
+                },
+                {
+                    "timestamp": "2026-12-23T06:50:00Z",
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "前半场总计划审定 SHARD_PLAIN_A1"}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-23T06:55:00Z",
+                    "ordinal": 2,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "前半场总计划已定稿。"}],
+                    },
+                },
+            ]
+            shard_b_rows = [
+                {
+                    "timestamp": "2026-12-23T08:36:55Z",
+                    "ordinal": 100,
+                    "type": "session_meta",
+                    "payload": {
+                        "id": sid_plain,
+                        "session_id": sid_plain,
+                        "cwd": str(proj_dir),
+                        "history_base": {"thread_id": sid_plain, "end_ordinal_exclusive": 100},
+                    },
+                },
+                {
+                    "timestamp": "2026-12-23T08:37:00Z",
+                    "ordinal": 101,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "后半场实施与验收对话 SHARD_PLAIN_B2"}],
+                    },
+                },
+                {
+                    "timestamp": "2026-12-23T08:59:00Z",
+                    "ordinal": 102,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "后半场验收全部通过。"}],
+                    },
+                },
+            ]
+            shard_a.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in shard_a_rows), encoding="utf-8")
+            shard_b.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in shard_b_rows), encoding="utf-8")
+
+            # 2. 压缩 .jsonl.zst 跨 archived_sessions/ 与 sessions/ 同 sid 重跑双分片（含重叠事件去重）
+            sid_zst = "01a1c238-3333-7021-adce-593ce12aa8a7"
+            ep_zst = "01a1c260-4444-7173-9085-f65e9aaadccc"
+            zst_a = arch_dir / f"rollout-2026-12-23T09-00-00-{sid_zst}.jsonl.zst"
+            zst_b = sess_dir / f"rollout-2026-12-23T10-00-00-{sid_zst}_{ep_zst}.jsonl.zst"
+            shared_turn = {
+                "timestamp": "2026-12-23T09:01:00Z",
+                "ordinal": 1,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "压缩分片前半场提问 SHARD_ZST_A1"}],
+                },
+            }
+            zst_a.write_bytes(
+                zstd.compress(
+                    (
+                        "\n".join(
+                            json.dumps(r, ensure_ascii=False)
+                            for r in (
+                                {
+                                    "timestamp": "2026-12-23T09:00:00Z",
+                                    "ordinal": 0,
+                                    "type": "session_meta",
+                                    "payload": {"id": sid_zst, "session_id": sid_zst, "cwd": str(proj_dir)},
+                                },
+                                shared_turn,
+                            )
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            )
+            zst_b.write_bytes(
+                zstd.compress(
+                    (
+                        "\n".join(
+                            json.dumps(r, ensure_ascii=False)
+                            for r in (
+                                {
+                                    "timestamp": "2026-12-23T10:00:00Z",
+                                    "ordinal": 50,
+                                    "type": "session_meta",
+                                    "payload": {
+                                        "id": sid_zst,
+                                        "session_id": sid_zst,
+                                        "cwd": str(proj_dir),
+                                        "history_base": {"thread_id": sid_zst, "end_ordinal_exclusive": 50},
+                                    },
+                                },
+                                shared_turn,
+                                {
+                                    "timestamp": "2026-12-23T10:05:00Z",
+                                    "ordinal": 51,
+                                    "type": "response_item",
+                                    "payload": {
+                                        "type": "message",
+                                        "role": "user",
+                                        "content": [{"type": "input_text", "text": "压缩分片后半场续接提问 SHARD_ZST_B2"}],
+                                    },
+                                },
+                            )
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            )
+
+            # 3. 独立派生子分支会话（新 session_meta.id + forked_from_id + history_base）须独立归档，不误并入父会话触发 mixed_session
+            sid_forked = "01a29e40-5555-7273-a8d0-115c6e9c8901"
+            forked_file = sess_dir / f"rollout-2026-12-23T11-00-00-{sid_forked}.jsonl"
+            forked_file.write_text(
+                "".join(
+                    json.dumps(r, ensure_ascii=False) + "\n"
+                    for r in (
+                        {
+                            "timestamp": "2026-12-23T11:00:00Z",
+                            "ordinal": 2,
+                            "type": "session_meta",
+                            "payload": {
+                                "id": sid_forked,
+                                "session_id": sid_forked,
+                                "forked_from_id": sid_plain,
+                                "cwd": str(proj_dir),
+                                "history_base": {"thread_id": sid_plain, "end_ordinal_exclusive": 2},
+                            },
+                        },
+                        {
+                            "timestamp": "2026-12-23T11:01:00Z",
+                            "ordinal": 3,
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "独立派生分支对话 FORKED_INDEP_TURN"}],
+                            },
+                        },
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            # state_5.sqlite threads 与 thread_history_1.sqlite epoch_id 同步存在时不得补投重复 sql-*.md
+            with closing(sqlite3.connect(fake_home / ".codex" / "state_5.sqlite")) as sdb:
+                sdb.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT)")
+                sdb.execute("INSERT INTO threads VALUES (?, ?, ?)", (sid_plain, str(shard_b), str(proj_dir)))
+                sdb.execute("INSERT INTO threads VALUES (?, ?, ?)", (sid_zst, str(zst_b), str(proj_dir)))
+                sdb.execute("INSERT INTO threads VALUES (?, ?, ?)", (sid_forked, str(forked_file), str(proj_dir)))
+                sdb.commit()
+            with closing(sqlite3.connect(fake_home / ".codex" / "thread_history_1.sqlite")) as hdb:
+                hdb.execute("CREATE TABLE thread_items (thread_id TEXT, rollout_ordinal INTEGER, item_type TEXT, item_json TEXT)")
+                hdb.execute(
+                    "INSERT INTO thread_items VALUES (?, 101, 'userMessage', ?)",
+                    (ep_plain, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "后半场实施与验收对话 SHARD_PLAIN_B2"}]})),
+                )
+                hdb.commit()
+
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc, res = self._run_cli(["init", "--dest", str(dest), "--device", "shardbox", "--project", f"cfd={proj_dir}"])
+                self.assertEqual((rc, res["status"], res["issues"]), (0, "ok", {}), res)
+
+                cloud_lib = dest / history_store.LIBRARY
+                self.assertEqual(list(cloud_lib.rglob("历史修订/*.md")), [], "同 sid 重跑分片严禁误标 revision=True 打入历史修订")
+                self.assertEqual(list(cloud_lib.rglob("*sql-*.md")), [], "已合并的 epoch_id 分片不得由 SQLite 重复补投")
+
+                for tok_a, tok_b in (("SHARD_PLAIN_A1", "SHARD_PLAIN_B2"), ("SHARD_ZST_A1", "SHARD_ZST_B2")):
+                    rc_a, sr_a = self._run_cli(["search", tok_a])
+                    rc_b, sr_b = self._run_cli(["search", tok_b])
+                    self.assertEqual((rc_a, sr_a["count"]), (0, 1), sr_a)
+                    self.assertEqual((rc_b, sr_b["count"]), (0, 1), sr_b)
+                    self.assertEqual(sr_a["items"][0]["path"], sr_b["items"][0]["path"])
+                    merged_body = (cloud_lib / sr_a["items"][0]["path"]).read_text(encoding="utf-8")
+                    self.assertEqual(merged_body.count(tok_a), 1)
+                    self.assertEqual(merged_body.count(tok_b), 1)
+                    self.assertLess(merged_body.index(tok_a), merged_body.index(tok_b))
+                    self.assertNotIn("FORKED_INDEP_TURN", merged_body)
+
+                rc_fk, sr_fk = self._run_cli(["search", "FORKED_INDEP_TURN"])
+                self.assertEqual((rc_fk, sr_fk["count"]), (0, 1), sr_fk)
+
+                rc_sn, res_sn = self._run_cli(["since", "--after", "2026-12-23", "--project", "cfd", "--with-user-turns"])
+                self.assertEqual((rc_sn, res_sn["count"]), (0, 3), res_sn)
+                self.assertEqual(sorted(it["user_turn_count"] for it in res_sn["items"]), [1, 2, 2])
+
+                # 真实防篡改保护：实质改写已归档的前半场历史文字（非续接追加）时，旧正文仍须备份至 历史修订/
+                tampered_a_rows = copy_rows = json.loads(json.dumps(shard_a_rows))
+                copy_rows[1]["payload"]["content"][0]["text"] = "前半场被篡改回退文本 SHARD_TAMPERED_A1"
+                shard_a.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in tampered_a_rows), encoding="utf-8")
+                rc_t, res_t = self._run_cli(["sync"])
+                self.assertEqual((rc_t, res_t["status"]), (0, "ok"), res_t)
+                rev_docs = list(cloud_lib.rglob("历史修订/*.md"))
+                self.assertEqual(len(rev_docs), 1, "实质篡改既有历史内容时仍须保留历史修订备份")
+                self.assertIn("SHARD_PLAIN_A1", rev_docs[0].read_text(encoding="utf-8"))
+                self.assertEqual(self._run_cli(["search", "SHARD_TAMPERED_A1"])[1]["count"], 1)
+                self.assertEqual(self._run_cli(["search", "SHARD_PLAIN_B2"])[1]["count"], 1)
+
+    def test_v700_1b_02_codex_skill_injection_filtered_inline_kept_and_question_reply_cleaned(self) -> None:
+        skill_blob = (
+            "<skill>\n<name>plan:plan</name>\n"
+            "<path>C:\\Users\\demo\\.codex\\plugins\\cache\\openai-bundled\\plan\\0.45.2\\skills\\plan\\SKILL.md</path>\n"
+            + ("SKILL_INJECTED_NOISE_LINE\n" * 1300)
+            + "</skill>"
+        )
+        self.assertGreater(len(skill_blob.encode("utf-8")), 31800)
+        inline_user = "请核查行内讨论 <skill> 标签与 <skill>inline_demo</skill> 的原话绝不被误删。"
+        reply_envelope = (
+            "<send_user_message_question_reply>\n"
+            '[{"questionItemId":"[\\"request_user_input_async\\",\\"msg_09ea278b802e\\",0]",'
+            '"question":"下一步希望我将规划推进到什么程度？","answer":"全面复原并制定完整总计划"}]\n'
+            "</send_user_message_question_reply>\n"
+        )
+        rows = [
+            {"type": "session_meta", "payload": {"id": "sid-skill-reply"}},
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-23T06:49:42Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": inline_user}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "t1",
+                        "content_item_kinds": ["user.text"],
+                        "content_item_metadata": [{"provenance": {"type": "user"}}],
+                    },
+                },
+            },
+            # 1) 仅含 content_item_kinds (无 content_item_metadata) 的注入块
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-23T06:49:43Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": skill_blob}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "t1",
+                        "content_item_kinds": ["skills.selected_skill_instructions"],
+                    },
+                },
+            },
+            # 2) 无元数据包装的独立行首 <skill>...</skill> 注入块（如旧记录或 SQLite userMessage）
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-23T06:49:44Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": skill_blob}],
+                },
+            },
+            # 3) Codex 0.180.0 <send_user_message_question_reply> JSON 信封
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-23T07:03:48Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": reply_envelope}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": "t2",
+                        "content_item_kinds": ["user.text"],
+                        "content_item_metadata": [{"provenance": {"type": "user"}}],
+                    },
+                },
+            },
+        ]
+        issues: list[str] = []
+        events = list(history_core.parse(rows, {}, issues))
+        user_texts = [body for role, body, *_ in events if role == "user"]
+        self.assertEqual(
+            user_texts,
+            [
+                inline_user,
+                "Q1: 下一步希望我将规划推进到什么程度？\nA1: 全面复原并制定完整总计划",
+            ],
+        )
+        joined = "\n".join(user_texts)
+        self.assertNotIn("SKILL_INJECTED_NOISE_LINE", joined)
+        self.assertNotIn("send_user_message_question_reply", joined)
+        self.assertNotIn("questionItemId", joined)
+        self.assertNotIn("msg_09ea278b802e", joined)
+
+    def test_v700_1b_03_stop_cwd_limit_preserves_excluded_and_fifo_evicts_normal_without_halt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-1b-stopcwd-") as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "cloud_dest"
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_ok = base / "proj_ok"
+            proj_excl = base / "proj_secret"
+            for d in (dest, fake_home / ".codex", fake_home / ".claude", fake_home / ".dsh", proj_ok, proj_excl):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 构造一条位于磁盘上但无内联 cwd 的已排除 Antigravity 会话（仅靠 stop-cwds.json 首条最早记录保护）
+            excl_brain_0 = fake_home / ".gemini" / "antigravity" / "brain" / "agy-excl-oldest-0" / ".system_generated" / "logs"
+            excl_brain_0.mkdir(parents=True)
+            excl_tp_0 = excl_brain_0 / "transcript_full.jsonl"
+            excl_tp_0.write_text(
+                json.dumps({"type": "USER_INPUT", "created_at": "2026-12-20T08:00:00Z", "content": "SECRET_OLDEST_EXCL_0"}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 将 10 条排除会话放在 FIFO 最前端（最早登记），后跟 8182 条普通会话填满 STOP_CWD_LIMIT=8192
+            entries: dict[str, str] = {}
+            excl_keys: list[str] = []
+            first_excl_key = history_store.stop_mask_key(excl_tp_0)
+            entries[first_excl_key] = str(proj_excl)
+            excl_keys.append(first_excl_key)
+            for idx in range(1, 10):
+                k = history_store.stop_mask_key(proj_excl / f"excl_{idx}.jsonl")
+                entries[k] = str(proj_excl)
+                excl_keys.append(k)
+            normal_keys: list[str] = []
+            for idx in range(history_store.STOP_CWD_LIMIT - len(excl_keys)):
+                k = history_store.stop_mask_key(proj_ok / f"norm_{idx}.jsonl")
+                entries[k] = str(proj_ok)
+                normal_keys.append(k)
+            self.assertEqual(len(entries), history_store.STOP_CWD_LIMIT)
+
+            table = state_dir / "redactions" / "stop-cwds.json"
+            history_store.save(table, {"schema": 1, "entries": entries, "sha256": history_store._mask_checksum(entries)})
+
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_init, res_init = self._run_cli([
+                    "init", "--dest", str(dest), "--device", "cwdbox",
+                    "--project", f"okp={proj_ok}", "--exclude", str(proj_excl),
+                ])
+                self.assertEqual((rc_init, res_init["status"]), (0, "ok"), res_init)
+                self.assertNotIn("stop_cwds_full", res_init["issues"])
+
+                # init 完成后产生第 8193、8194 个新会话并触发 on-stop
+                new_ok_logs = fake_home / ".gemini" / "antigravity" / "brain" / "agy-new-ok-8193" / ".system_generated" / "logs"
+                new_excl_logs = fake_home / ".gemini" / "antigravity" / "brain" / "agy-new-excl-8194" / ".system_generated" / "logs"
+                new_ok_logs.mkdir(parents=True)
+                new_excl_logs.mkdir(parents=True)
+                new_ok_tp = new_ok_logs / "transcript_full.jsonl"
+                new_excl_tp = new_excl_logs / "transcript_full.jsonl"
+                new_ok_tp.write_text(
+                    json.dumps({"type": "USER_INPUT", "created_at": "2026-12-23T10:00:00Z", "content": "NORMAL_AFTER_8192_OK"}) + "\n",
+                    encoding="utf-8",
+                )
+                new_excl_tp.write_text(
+                    json.dumps({"type": "USER_INPUT", "created_at": "2026-12-23T10:05:00Z", "content": "SECRET_NEW_EXCL_8194"}) + "\n",
+                    encoding="utf-8",
+                )
+
+                rc_s1, stop_ok = self._run_cli([
+                    "on-stop", "--client", "antigravity", f"--cwd={proj_ok}",
+                    "--session-id=agy-new-ok-8193", f"--transcript={new_ok_tp}",
+                ])
+                self.assertEqual((rc_s1, stop_ok["status"], stop_ok["issues"]), (0, "ok", {}), stop_ok)
+
+                rc_s2, stop_ex = self._run_cli([
+                    "on-stop", "--client", "antigravity", f"--cwd={proj_excl}",
+                    "--session-id=agy-new-excl-8194", f"--transcript={new_excl_tp}",
+                ])
+                self.assertEqual((rc_s2, stop_ex["status"], stop_ex["written"]), (0, "ok", 0), stop_ex)
+
+                saved = history_store.load_stop_cwds(table)
+                self.assertEqual(len(saved), history_store.STOP_CWD_LIMIT)
+                # 全部 10 条旧排除记录 + 1 条新排除记录 100% 保留；仅最早 2 条普通记录按 FIFO 淘汰
+                for ek in excl_keys:
+                    self.assertEqual(saved.get(ek), os.path.normpath(str(proj_excl)))
+                self.assertEqual(saved.get(history_store.stop_mask_key(new_excl_tp)), os.path.normpath(str(proj_excl)))
+                self.assertEqual(saved.get(history_store.stop_mask_key(new_ok_tp)), os.path.normpath(str(proj_ok)))
+                self.assertNotIn(normal_keys[0], saved)
+                self.assertNotIn(normal_keys[1], saved)
+                self.assertIn(normal_keys[2], saved)
+
+                rc_sy, res_sy = self._run_cli(["sync"])
+                self.assertEqual((rc_sy, res_sy["status"], res_sy["issues"]), (0, "ok", {}), res_sy)
+                self.assertEqual(self._run_cli(["search", "NORMAL_AFTER_8192_OK"])[1]["count"], 1)
+                self.assertEqual(self._run_cli(["search", "SECRET_OLDEST_EXCL_0"])[1]["count"], 0)
+                self.assertEqual(self._run_cli(["search", "SECRET_NEW_EXCL_8194"])[1]["count"], 0)
+
+                # 极端边界：8192 条全部为排除记录时，普通会话不挤占排除记录且不抛异常停摆；新增排除记录按 FIFO 有序裁剪最老 1 条
+                all_excl_table = state_dir / "redactions" / "stop-cwds-all-excl.json"
+                all_excl = {
+                    history_store.stop_mask_key(proj_excl / f"all_ex_{i}.jsonl"): os.path.normpath(str(proj_excl))
+                    for i in range(history_store.STOP_CWD_LIMIT)
+                }
+                oldest_all_excl_key = next(iter(all_excl))
+                all_excl_cfg = {
+                    "_cwd_map_path": all_excl_table,
+                    "_stop_cwds": all_excl,
+                    "exclude": [str(proj_excl)],
+                }
+                history_store.record_stop_cwd(proj_ok / "norm_blocked.jsonl", all_excl_cfg, str(proj_ok))
+                self.assertIn(oldest_all_excl_key, all_excl_cfg["_stop_cwds"])
+                self.assertEqual(len(all_excl_cfg["_stop_cwds"]), history_store.STOP_CWD_LIMIT)
+                history_store.record_stop_cwd(proj_excl / "all_ex_8193.jsonl", all_excl_cfg, str(proj_excl))
+                self.assertEqual(len(all_excl_cfg["_stop_cwds"]), history_store.STOP_CWD_LIMIT)
+                self.assertNotIn(oldest_all_excl_key, all_excl_cfg["_stop_cwds"])
+                self.assertIn(
+                    history_store.stop_mask_key(proj_excl / "all_ex_8193.jsonl"),
+                    all_excl_cfg["_stop_cwds"],
+                )
+
+    def test_v700_1b_04_oversize_codex_sqlite_readonly_uri_backfill_and_journal_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-1b-bigsql-") as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "cloud_dest"
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_ok = base / "proj_ok"
+            proj_excl = base / "proj_excl"
+            codex_dir = fake_home / ".codex"
+            (codex_dir / "sqlite").mkdir(parents=True, exist_ok=True)
+            for d in (dest, fake_home / ".claude", fake_home / ".dsh", proj_ok, proj_excl):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 子目录 sqlite/codex.db 不存消息表，不得被误当作消息库触发 unsupported_sqlite
+            with closing(sqlite3.connect(codex_dir / "sqlite" / "codex.db")) as catalog_db:
+                catalog_db.execute("CREATE TABLE local_thread_catalog (thread_id TEXT PRIMARY KEY)")
+                catalog_db.commit()
+
+            sid_parent = "01a2a1a8-8888-7721-9b62-e0004d59422d"
+            ep_child = "01a2a20b-9999-7d20-af35-6cca407114c2"
+            sid_excl = "01a2a999-0000-7000-8000-excluded0001"
+            with closing(sqlite3.connect(codex_dir / "state_5.sqlite")) as sdb:
+                sdb.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT)")
+                sdb.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?)",
+                    (sid_parent, str(codex_dir / "sessions" / f"rollout-2026-12-23T16-36-55-{sid_parent}_{ep_child}.jsonl"), str(proj_ok)),
+                )
+                sdb.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?)",
+                    (sid_excl, str(codex_dir / "sessions" / f"rollout-2026-12-23T17-00-00-{sid_excl}.jsonl"), str(proj_excl)),
+                )
+                sdb.commit()
+
+            th_db = codex_dir / "thread_history_1.sqlite"
+            with closing(sqlite3.connect(th_db)) as hdb:
+                hdb.execute(
+                    "CREATE TABLE thread_items ("
+                    "thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, "
+                    "created_at_ms INTEGER, item_type TEXT, item_json TEXT)"
+                )
+                hdb.execute("CREATE UNIQUE INDEX idx_thread_items_page ON thread_items(thread_id, rollout_ordinal)")
+                hdb.execute(
+                    "INSERT INTO thread_items VALUES (?, 't1', 'i1', 1, 1798015017000, 'userMessage', ?)",
+                    (
+                        ep_child,
+                        json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "超大库只读游标补录 OVERSIZE_SQL_USER_TOK"}]}),
+                    ),
+                )
+                hdb.execute(
+                    "INSERT INTO thread_items VALUES (?, 't1', 'i2', 2, 1798015020000, 'agentMessage', ?)",
+                    (
+                        ep_child,
+                        json.dumps({"type": "agentMessage", "text": "超大库助手回复 OVERSIZE_SQL_AGENT_TOK"}),
+                    ),
+                )
+                hdb.execute(
+                    "INSERT INTO thread_items VALUES (?, 't2', 'i3', 1, 1798016000000, 'userMessage', ?)",
+                    (
+                        sid_excl,
+                        json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "EXCLUDED_SQL_NEVER_LEAK"}]}),
+                    ),
+                )
+                # 填充额外数据确保数据库文件超过模拟快照阈值 4096 字节
+                hdb.execute("CREATE TABLE _pad (blob_text TEXT)")
+                hdb.execute("INSERT INTO _pad VALUES (?)", ("P" * 16384,))
+                hdb.commit()
+            th_size = th_db.stat().st_size
+            self.assertGreater(th_size, 8192)
+
+            env = self._iso_env(base, state_dir, fake_home)
+            orig_snap = core.readonly_sqlite_snapshot
+            snap_targets: list[str] = []
+
+            @contextmanager
+            def _spy_snap(db_path: Path, *args, **kwargs):
+                snap_targets.append(Path(db_path).name)
+                with orig_snap(db_path, *args, **kwargs) as c:
+                    yield c
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(Path, "home", return_value=fake_home),
+                mock.patch.object(history_store, "SQL_MAX_SNAPSHOT", 4096),
+                mock.patch.dict(getattr(history_store.open_external_sqlite, "__wrapped__", history_store.open_external_sqlite).__kwdefaults__ or {}, {"max_bytes": 4096}),
+                mock.patch.object(core, "readonly_sqlite_snapshot", side_effect=_spy_snap),
+            ):
+                rc, res = self._run_cli([
+                    "init", "--dest", str(dest), "--device", "bigsqlbox",
+                    "--project", f"okp={proj_ok}", "--exclude", str(proj_excl),
+                ])
+                self.assertEqual((rc, res["status"], res["issues"]), (0, "ok", {}), res)
+                self.assertNotIn("thread_history_1.sqlite", snap_targets, "超阈值库须走只读 URI 游标而非整库快照复制")
+                for ext in ("-wal", "-shm", "-journal"):
+                    self.assertFalse(th_db.with_name(th_db.name + ext).exists())
+
+                sr_u = self._run_cli(["search", "OVERSIZE_SQL_USER_TOK"])[1]
+                sr_a = self._run_cli(["search", "OVERSIZE_SQL_AGENT_TOK"])[1]
+                self.assertEqual(sr_u["count"], 1, sr_u)
+                self.assertEqual(sr_a["count"], 1, sr_a)
+                self.assertIn("okp-", sr_u["items"][0]["project"])
+                self.assertEqual(self._run_cli(["search", "EXCLUDED_SQL_NEVER_LEAK"])[1]["count"], 0)
+
+                # 旁侧出现非空 -journal 热回滚日志时，必须拒绝读取并给出精确诊断 sqlite_pending_journal
+                journal_file = th_db.with_name("thread_history_1.sqlite-journal")
+                journal_file.write_bytes(b"active-uncommitted-rollback-journal")
+                try:
+                    rc_j, res_j = self._run_cli(["sync"])
+                    self.assertEqual((rc_j, res_j["status"]), (0, "partial"), res_j)
+                    self.assertIn("sqlite_pending_journal", res_j["issues"], res_j)
+                    self.assertEqual(journal_file.read_bytes(), b"active-uncommitted-rollback-journal")
+                finally:
+                    journal_file.unlink()
+
+    def test_v700_1b_05_terminal_verdict_single_source_delegation_and_interference_immunity(self) -> None:
+        cases = [
+            (
+                "sym_bold_with_interference",
+                "上轮结论：暂不建议封版，未通过审查。\n本轮复核：全部原文行号与反例样例均已逐一核实无误。\n**VERDICT: APPROVE**\n\n",
+                True,
+            ),
+            (
+                "sym_code_with_yuanwen",
+                "已回源核对原文第 120 行与测试样例。\n`VERDICT: APPROVE`",
+                True,
+            ),
+            (
+                "non_terminal_trailing_line",
+                "VERDICT: APPROVE\n注：尚待补充实机证据",
+                False,
+            ),
+            (
+                "asymmetric_markdown",
+                "核查完毕\n**VERDICT: APPROVE",
+                False,
+            ),
+            (
+                "terminal_reject_overrides_stale_approve_token",
+                "发现边界漏检\nVERDICT: REJECT",
+                False,
+            ),
+        ]
+        with mock.patch.object(core, "parse_terminal_verdict", wraps=core.parse_terminal_verdict) as spy_verdict:
+            for tag, text, expected_approved in cases:
+                with self.subTest(tag=tag):
+                    doc = {
+                        "receipt_id": f"rcpt-{tag}",
+                        "summary": text,
+                        "exit_code": 0,
+                        "process_exit_code": 0,
+                        "verdict": "review_approved",
+                        "review_decision_token": "APPROVE",
+                    }
+                    facts = history_core._receipt_facts(doc)
+                    joined = "　".join(facts)
+                    if expected_approved:
+                        self.assertIn("结论 `review_approved`", joined)
+                        self.assertIn("审查意见 `APPROVE`", joined)
+                    else:
+                        self.assertIn("结论 `review_unresolved`", joined)
+                        self.assertNotIn("审查意见 `APPROVE`", joined)
+            self.assertGreaterEqual(spy_verdict.call_count, len(cases))
+
+    def test_v700_1b_06_codex_epoch_header_sid_intermediate_shard_onstop_and_parallel_tools(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-1b-ephdr-") as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "cloud_dest"
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_dir = base / "proj_ep"
+            sess_dir = fake_home / ".codex" / "sessions" / "2026" / "12" / "23"
+            for d in (dest, sess_dir, fake_home / ".claude", fake_home / ".dsh", proj_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "epbox", "--project", f"ep={proj_dir}"])
+                self.assertEqual((rc0, res0["status"]), (0, "ok"), res0)
+
+                sid_s = "01a30001-1111-7000-8000-000000000001"
+                ep_1 = "01a30001-2222-7000-8000-0000000000e1"
+                ep_2 = "01a30001-3333-7000-8000-0000000000e2"
+                f0 = sess_dir / f"rollout-2026-12-23T12-00-00-{sid_s}.jsonl"
+                f1 = sess_dir / f"rollout-2026-12-23T13-00-00-{sid_s}_{ep_1}.jsonl"
+                f2 = sess_dir / f"rollout-2026-12-23T14-00-00-{sid_s}_{ep_2}.jsonl"
+
+                parallel_tools_t0 = [
+                    {
+                        "timestamp": "2026-12-23T12:00:02Z",
+                        "ordinal": 2,
+                        "type": "response_item",
+                        "payload": {"type": "function_call", "name": "exec_command", "call_id": "call_p1", "arguments": "{}"},
+                    },
+                    {
+                        "timestamp": "2026-12-23T12:00:02Z",
+                        "ordinal": 3,
+                        "type": "response_item",
+                        "payload": {"type": "function_call", "name": "exec_command", "call_id": "call_p2", "arguments": "{}"},
+                    },
+                ]
+                f0_rows = [
+                    {
+                        "timestamp": "2026-12-23T12:00:00Z",
+                        "ordinal": 0,
+                        "type": "session_meta",
+                        "payload": {"id": sid_s, "session_id": sid_s, "cwd": str(proj_dir)},
+                    },
+                    {
+                        "timestamp": "2026-12-23T12:00:01Z",
+                        "ordinal": 1,
+                        "type": "response_item",
+                        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "主分片起点 SHARD_E0_TURN"}]},
+                    },
+                    *parallel_tools_t0,
+                ]
+                # 中间分片 E1 首行 payload.id 写为 ep_1（且 state_5.sqlite 不含 E1），事件声明为 f"{sid_s}_{ep_1}"
+                f1_rows = [
+                    {
+                        "timestamp": "2026-12-23T13:00:00Z",
+                        "ordinal": 10,
+                        "type": "session_meta",
+                        "payload": {"id": ep_1, "session_id": ep_1, "cwd": str(proj_dir)},
+                    },
+                    f0_rows[1],
+                    *parallel_tools_t0,
+                    {
+                        "timestamp": "2026-12-23T13:01:00Z",
+                        "ordinal": 14,
+                        "session_id": f"{sid_s}_{ep_1}",
+                        "type": "response_item",
+                        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "中间分片发言 SHARD_E1_MID_TURN"}]},
+                    },
+                ]
+                # 最新分片 E2 首行 payload.id 写为 ep_2，内部含同时间戳的两次并行 read_file 工具调用
+                f2_rows = [
+                    {
+                        "timestamp": "2026-12-23T14:00:00Z",
+                        "ordinal": 20,
+                        "type": "session_meta",
+                        "payload": {"id": ep_2, "session_id": ep_2, "cwd": str(proj_dir)},
+                    },
+                    {
+                        "timestamp": "2026-12-23T14:01:00Z",
+                        "ordinal": 21,
+                        "type": "response_item",
+                        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "末尾分片发言 SHARD_E2_TAIL_TURN"}]},
+                    },
+                    {
+                        "timestamp": "2026-12-23T14:01:05Z",
+                        "ordinal": 22,
+                        "type": "response_item",
+                        "payload": {"type": "function_call", "name": "read_file", "call_id": "call_r1", "arguments": "{}"},
+                    },
+                    {
+                        "timestamp": "2026-12-23T14:01:05Z",
+                        "ordinal": 23,
+                        "type": "response_item",
+                        "payload": {"type": "function_call", "name": "read_file", "call_id": "call_r2", "arguments": "{}"},
+                    },
+                ]
+                for fp, rows in ((f0, f0_rows), (f1, f1_rows), (f2, f2_rows)):
+                    fp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+                with closing(sqlite3.connect(fake_home / ".codex" / "state_5.sqlite")) as sdb:
+                    sdb.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT)")
+                    sdb.execute("INSERT INTO threads VALUES (?, ?, ?)", (sid_s, str(f2), str(proj_dir)))
+                    sdb.commit()
+
+                # 1. 仅对最新重跑分片 f2 (hdr.sid == ep_2) 触发 on-stop，须自动发现并合并 f0 + f1 + f2
+                rc_st, res_st = self._run_cli([
+                    "on-stop", "--client", "codex", f"--cwd={proj_dir}",
+                    f"--session-id={ep_2}", f"--transcript={f2}",
+                ])
+                self.assertEqual((rc_st, res_st["status"], res_st["issues"]), (0, "ok", {}), res_st)
+
+                cloud_lib = dest / history_store.LIBRARY
+                md_docs = [p for p in cloud_lib.rglob("*.md") if p.name != "README.md"]
+                self.assertEqual(len(md_docs), 1, [str(p.relative_to(cloud_lib)) for p in md_docs])
+                stop_text = md_docs[0].read_text(encoding="utf-8")
+                self.assertIn("SHARD_E0_TURN", stop_text)
+                self.assertIn("SHARD_E1_MID_TURN", stop_text)
+                self.assertIn("SHARD_E2_TAIL_TURN", stop_text)
+                self.assertEqual(stop_text.count("调用工具: exec_command"), 2, "跨分片重放去重后仍须完整保留单轮两次并行同名工具事件")
+                self.assertEqual(stop_text.count("调用工具: read_file"), 2, "单分片内部同时间戳并行同名工具事件严禁被误吞")
+
+                # 2. 常规 sync 后仍保持单一现役文档，零 mixed_session、零历史修订分裂
+                rc_sy, res_sy = self._run_cli(["sync"])
+                self.assertEqual((rc_sy, res_sy["status"], res_sy["issues"]), (0, "ok", {}), res_sy)
+                self.assertEqual(list(cloud_lib.rglob("历史修订/*.md")), [])
+
+                # 3. 兄弟分片合计超 8 MiB 触发 deferred_to_sync 时，全部分片均须写入 stop-cwds.json
+                sid_big = "01a30099-aaaa-7000-8000-000000000099"
+                ep_big = "01a30099-bbbb-7000-8000-0000000000eb"
+                big_a = sess_dir / f"rollout-2026-12-23T15-00-00-{sid_big}.jsonl"
+                big_b = sess_dir / f"rollout-2026-12-23T16-00-00-{sid_big}_{ep_big}.jsonl"
+                pad = "X" * (4 * 1024 * 1024 + 262144)
+                big_a.write_text(
+                    json.dumps({"timestamp": "2026-12-23T15:00:00Z", "type": "session_meta", "payload": {"id": sid_big}}) + "\n"
+                    + json.dumps({"timestamp": "2026-12-23T15:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": pad}]}}) + "\n",
+                    encoding="utf-8",
+                )
+                big_b.write_text(
+                    json.dumps({"timestamp": "2026-12-23T16:00:00Z", "type": "session_meta", "payload": {"id": ep_big}}) + "\n"
+                    + json.dumps({"timestamp": "2026-12-23T16:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": pad}]}}) + "\n",
+                    encoding="utf-8",
+                )
+                rc_def, res_def = self._run_cli([
+                    "on-stop", "--client", "codex", f"--cwd={proj_dir}",
+                    f"--session-id={ep_big}", f"--transcript={big_b}",
+                ])
+                self.assertIn("deferred_to_sync", res_def["issues"], res_def)
+                cwds_map = history_store.load_stop_cwds(state_dir / "redactions" / "stop-cwds.json")
+                self.assertEqual(cwds_map.get(history_store.stop_mask_key(big_a)), os.path.normpath(str(proj_dir)))
+                self.assertEqual(cwds_map.get(history_store.stop_mask_key(big_b)), os.path.normpath(str(proj_dir)))
+
+    def test_v700_1b_07_stop_cwd_active_tail_refresh_and_sticky_excluded_evicted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-1b-sticky-") as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "cloud_dest"
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_ok = base / "proj_ok"
+            dir_a = base / "excl_dir_a"
+            dir_b = base / "excl_dir_b"
+            for d in (dest, fake_home / ".codex/sessions", fake_home / ".claude", fake_home / ".dsh", proj_ok, dir_a, dir_b):
+                d.mkdir(parents=True, exist_ok=True)
+
+            active_tp = fake_home / ".gemini/antigravity/brain/agy-active-0000/.system_generated/logs/transcript_full.jsonl"
+            evicted_tp = fake_home / ".gemini/antigravity/brain/agy-evicted-0001/.system_generated/logs/transcript_full.jsonl"
+            for tp, msg in ((active_tp, "ACTIVE_LONG_EXCL_SECRET"), (evicted_tp, "EVICTED_DIR_A_SECRET")):
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tp.write_text(
+                    json.dumps({"type": "USER_INPUT", "created_at": "2026-12-20T08:00:00Z", "content": msg}) + "\n",
+                    encoding="utf-8",
+                )
+
+            # 全表 8192 条均为排除会话：第 0 条为持续活跃长会话 (dir_a)，第 1 条为静默旧排除会话 (dir_a)，其余 8190 条为 dir_b
+            active_key = history_store.stop_mask_key(active_tp)
+            evicted_key = history_store.stop_mask_key(evicted_tp)
+            entries: dict[str, str] = {
+                active_key: os.path.normpath(str(dir_a)),
+                evicted_key: os.path.normpath(str(dir_a)),
+            }
+            for idx in range(2, history_store.STOP_CWD_LIMIT):
+                entries[history_store.stop_mask_key(dir_b / f"b_{idx}.jsonl")] = os.path.normpath(str(dir_b))
+            self.assertEqual(len(entries), history_store.STOP_CWD_LIMIT)
+
+            table = state_dir / "redactions" / "stop-cwds.json"
+            history_store.save(table, {"schema": 1, "entries": entries, "sha256": history_store._mask_checksum(entries)})
+
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_init, _ = self._run_cli([
+                    "init", "--dest", str(dest), "--device", "stickybox",
+                    "--project", f"okp={proj_ok}", "--exclude", str(dir_a), "--exclude", str(dir_b),
+                ])
+                self.assertEqual(rc_init, 0)
+
+                # 持续活跃的最早排除会话再次触发同 cwd 的 on-stop，必须移至队尾并落盘保护
+                rc_act, _ = self._run_cli([
+                    "on-stop", "--client", "antigravity", f"--cwd={dir_a}",
+                    "--session-id=agy-active-0000", f"--transcript={active_tp}",
+                ])
+                self.assertEqual(rc_act, 0)
+                after_refresh = history_store.load_stop_cwds(table)
+                self.assertEqual(next(reversed(after_refresh)), active_key, "活跃排除会话同值访问后须移至 FIFO 队尾")
+
+                # 第 8193 个新排除会话进入，淘汰静默队首 evicted_key，保留 active_key，并置位粘性标记 excluded_evicted=True
+                new_ex_tp = fake_home / ".gemini/antigravity/brain/agy-new-ex-8193/.system_generated/logs/transcript_full.jsonl"
+                new_ex_tp.parent.mkdir(parents=True, exist_ok=True)
+                new_ex_tp.write_text(
+                    json.dumps({"type": "USER_INPUT", "created_at": "2026-12-23T09:00:00Z", "content": "NEW_EXCL_8193_SECRET"}) + "\n",
+                    encoding="utf-8",
+                )
+                rc_new, _ = self._run_cli([
+                    "on-stop", "--client", "antigravity", f"--cwd={dir_a}",
+                    "--session-id=agy-new-ex-8193", f"--transcript={new_ex_tp}",
+                ])
+                self.assertEqual(rc_new, 0)
+                raw_payload = history_store.read_json(table)
+                self.assertIs(raw_payload.get("excluded_evicted"), True)
+                after_evict = history_store.load_stop_cwds(table)
+                self.assertIn(active_key, after_evict)
+                self.assertNotIn(evicted_key, after_evict)
+
+                # 篡改粘性位必须被校验和拦截
+                tampered_table = state_dir / "redactions" / "tampered-stop-cwds.json"
+                history_store.save(tampered_table, {**raw_payload, "excluded_evicted": False})
+                with self.assertRaisesRegex(ValueError, "invalid_stop_cwds"):
+                    history_store.load_stop_cwds(tampered_table)
+
+                # 事后移除 dir_b 仅保留 --exclude dir_a，并触发新普通会话写表：粘性标记仍须保持且严禁泄露曾被挤出的 evicted_tp
+                cfg_path = state_dir / "config.json"
+                cfg_doc = history_store.read_json(cfg_path)
+                cfg_doc["exclude"] = [str(dir_a)]
+                history_store.save(cfg_path, cfg_doc)
+
+                ok_tp = fake_home / ".gemini/antigravity/brain/agy-after-ok/.system_generated/logs/transcript_full.jsonl"
+                ok_tp.parent.mkdir(parents=True, exist_ok=True)
+                ok_tp.write_text(
+                    json.dumps({"type": "USER_INPUT", "created_at": "2026-12-23T10:00:00Z", "content": "SAFE_OK_AFTER_STICKY"}) + "\n",
+                    encoding="utf-8",
+                )
+                rc_ok, _ = self._run_cli([
+                    "on-stop", "--client", "antigravity", f"--cwd={proj_ok}",
+                    "--session-id=agy-after-ok", f"--transcript={ok_tp}",
+                ])
+                self.assertEqual(rc_ok, 0)
+                self.assertIs(history_store.read_json(table).get("excluded_evicted"), True)
+
+                rc_sy, res_sy = self._run_cli(["sync"])
+                self.assertEqual((rc_sy, res_sy["status"]), (0, "partial"), res_sy)
+                self.assertIn("stop_cwds_full", res_sy["issues"], res_sy)
+                self.assertEqual(self._run_cli(["search", "EVICTED_DIR_A_SECRET"])[1]["count"], 0)
+                self.assertEqual(self._run_cli(["search", "ACTIVE_LONG_EXCL_SECRET"])[1]["count"], 0)
+
+    def test_v700_1b_08_oversize_sqlite_clean_wal_no_shm_touch_and_partial_index_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-1b-sqlshm-") as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "cloud_dest"
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_ok = base / "proj_ok"
+            codex_dir = fake_home / ".codex"
+            for d in (dest, codex_dir, fake_home / ".claude", fake_home / ".dsh", proj_ok):
+                d.mkdir(parents=True, exist_ok=True)
+
+            sid_clean = "01a30088-1111-7000-8000-cleanwal0001"
+            sid_partial = "01a30088-2222-7000-8000-partidx00002"
+            with closing(sqlite3.connect(codex_dir / "state_5.sqlite")) as sdb:
+                sdb.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT)")
+                sdb.execute("INSERT INTO threads VALUES (?, '', ?)", (sid_clean, str(proj_ok)))
+                sdb.execute("INSERT INTO threads VALUES (?, '', ?)", (sid_partial, str(proj_ok)))
+                sdb.commit()
+
+            # 1. thread_history_2.sqlite：WAL 模式正常关闭（wal_bytes == 0 且磁盘无 -shm），非 dry-run 打开也不得重建 -shm
+            db_clean_wal = codex_dir / "thread_history_2.sqlite"
+            with closing(sqlite3.connect(db_clean_wal)) as h2:
+                h2.execute("PRAGMA journal_mode=WAL")
+                h2.execute("CREATE TABLE thread_items (id INTEGER PRIMARY KEY, thread_id TEXT, rollout_ordinal INTEGER, item_type TEXT, item_json TEXT)")
+                h2.execute("CREATE INDEX idx_th2_page ON thread_items(thread_id, rollout_ordinal)")
+                h2.execute(
+                    "INSERT INTO thread_items(thread_id, rollout_ordinal, item_type, item_json) VALUES (?, 1, 'userMessage', ?)",
+                    (sid_clean, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "CLEAN_WAL_ZERO_SHM_OK " + ("W" * 6000)}]})),
+                )
+                h2.commit()
+                h2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            shm_2 = db_clean_wal.with_name("thread_history_2.sqlite-shm")
+            if shm_2.exists():
+                shm_2.unlink()
+            self.assertFalse(shm_2.exists())
+
+            # 2. thread_history_1.sqlite：仅有 WHERE 部分索引（partial=1），超阈值库必须拒绝全表退化并报 sqlite_oversize
+            db_partial_idx = codex_dir / "thread_history_1.sqlite"
+            with closing(sqlite3.connect(db_partial_idx)) as h1:
+                h1.execute("CREATE TABLE thread_items (id INTEGER PRIMARY KEY, thread_id TEXT, rollout_ordinal INTEGER, item_type TEXT, item_json TEXT)")
+                h1.execute("CREATE INDEX idx_th1_partial ON thread_items(thread_id) WHERE rollout_ordinal < 0")
+                h1.execute(
+                    "INSERT INTO thread_items(thread_id, rollout_ordinal, item_type, item_json) VALUES (?, 1, 'userMessage', ?)",
+                    (sid_partial, json.dumps({"type": "userMessage", "content": [{"type": "text", "text": "PARTIAL_IDX_MUST_SKIP " + ("P" * 6000)}]})),
+                )
+                h1.commit()
+
+            env = self._iso_env(base, state_dir, fake_home)
+            raw_open_ext = getattr(history_store.open_external_sqlite, "__wrapped__", history_store.open_external_sqlite)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(Path, "home", return_value=fake_home),
+                mock.patch.object(history_store, "SQL_MAX_SNAPSHOT", 4096),
+                mock.patch.dict(raw_open_ext.__kwdefaults__ or {}, {"max_bytes": 4096}),
+            ):
+                rc_in, res_in = self._run_cli(["init", "--dest", str(dest), "--device", "shmbox", "--project", f"okp={proj_ok}"])
+                self.assertEqual((rc_in, res_in["status"]), (0, "partial"), res_in)
+                self.assertIn("sqlite_oversize", res_in["issues"], res_in)
+                self.assertFalse(shm_2.exists(), "wal_bytes==0 的超阈值 WAL 库在常规 sync/init 中不得在源目录重建 -shm")
+                self.assertEqual(self._run_cli(["search", "CLEAN_WAL_ZERO_SHM_OK"])[1]["count"], 1)
+                self.assertEqual(self._run_cli(["search", "PARTIAL_IDX_MUST_SKIP"])[1]["count"], 0)
+
+                # 当磁盘残存旧 -shm 且 wal_bytes==0 时，非 dry-run 常规 sync 亦须启用 immutable=1 零触碰 -shm
+                shm_2.write_bytes(b"\x00" * 32768)
+                old_ns = 1700000000_000000000
+                os.utime(shm_2, ns=(old_ns, old_ns))
+                before_shm_ns = shm_2.stat().st_mtime_ns
+                rc_sy2, res_sy2 = self._run_cli(["sync"])
+                self.assertEqual(rc_sy2, 0, res_sy2)
+                self.assertEqual(shm_2.stat().st_mtime_ns, before_shm_ns, "wal_bytes==0 时常规 sync 不得触碰残存 -shm 时间戳")
 
 
 if __name__ == "__main__":

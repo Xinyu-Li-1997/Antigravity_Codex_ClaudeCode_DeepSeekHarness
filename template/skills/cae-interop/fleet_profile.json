@@ -113,6 +113,7 @@
     "antigravity": {
       "main_model_family": "carbon",
       "main_tier": "high",
+      "context_window": 512000,
       "fallback_model_family": "neon",
       "coding_agent_model_family": "neon",
       "coding_agent_tier": "xhigh",
@@ -152,7 +153,8 @@
       "readonly_agents": [
         "readonly-auditor",
         "readonly-collaborator",
-        "readonly-reader"
+        "readonly-reader",
+        "readonly-clean"
       ],
       "hook_protocol": "plugin_lifecycle_hooks",
       "notes": "优先采用当前目录中的 Neon；显式指定 Carbon 等模型时按原请求处理，未确认可用性时不擅自更换。teamwork 因内部固定角色路由导致子代理模型降级且隔离外部项目目录，已从推荐模式移除并停用。多阶段大任务按拓扑分工：swarm 用于广度独立分片并逐成员锁定最高档模型；run_workflow 用于百文件统一清单并行扇出普查；boost 用于单点高耦合难题的多轮挑战与突破；btw 用于中途独立旁路追问而不干扰主会话上下文。"
@@ -176,14 +178,15 @@
       "readonly_agents": [
         "readonly-auditor",
         "readonly-collaborator",
-        "readonly-reader"
+        "readonly-reader",
+        "readonly-clean"
       ],
       "hook_protocol": "hooks_json_lifecycle",
       "notes": "主会话可保留已选择的受支持挡位。跨端默认使用单模型挡位，ultra 和 persistent 仅按明确要求并核实支持后采用。"
     },
     "claude": {
       "main_model": "deepseek-flash[1m]",
-      "subagent_model": "deepseek-flash",
+      "subagent_model": "deepseek-flash[1m]",
       "main_tier": "max",
       "subagent_tier": "max",
       "context_window": 1048576,
@@ -205,7 +208,8 @@
       "readonly_agents": [
         "readonly-auditor",
         "readonly-collaborator",
-        "readonly-reader"
+        "readonly-reader",
+        "readonly-clean"
       ],
       "hook_protocol": "settings_json_lifecycle",
       "notes": "默认对接 CC Switch 中的 DeepSeek 卡片（deepseek-flash[1m]，服务端对应 DeepSeek-V4.1-Flash-1214，1M 上下文、384K 即 393216 最大输出，推理强度 max，自动压缩窗口 786432，Claude Code 客户端环境变量发包上限 128000，主线程思考请求由服务端在剩余上下文内自动放宽）。版本更新不切换供应商，不改动认证。"
@@ -355,7 +359,7 @@
       "default_fallback_alias": "deepseek",
       "default_interactive_effort": "max",
       "router_primary_model": "deepseek-flash[1m]",
-      "router_subagent_model": "deepseek-flash",
+      "router_subagent_model": "deepseek-flash[1m]",
       "max_context_tokens": 1048576,
       "auto_compact_window": 786432,
       "model_max_output_tokens": 393216,
@@ -563,8 +567,8 @@
     "mode_guide_doc": "docs/workflow-guide.md",
     "clients": {
       "antigravity": {
-        "tested_cli_version": "1.5.32",
-        "tested_desktop_version": "2.42.0",
+        "tested_cli_version": "1.6.4",
+        "tested_desktop_version": "2.43.1",
         "tested_ide_version": "2.10.0",
         "command_reference": "https://antigravity.google/docs/slash-commands/",
         "documented_commands": {
@@ -644,6 +648,7 @@
           "--sandbox",
           "--effort",
           "--remote-agent",
+          "--dangerously-skip-permissions",
           "plugin validate",
           "usage"
         ],
@@ -659,17 +664,18 @@
           "--sandbox": "already_observed",
           "--effort": "already_observed",
           "--remote-agent": "already_observed",
+          "--dangerously-skip-permissions": "excluded_security",
           "plugin validate": "already_adapted",
           "usage": "already_adapted"
         },
-        "latest_cli_version": "1.5.32",
+        "latest_cli_version": "1.6.4",
         "release_source": "https://antigravity.google/cli/install.sh",
-        "latest_desktop_version": "2.42.0",
+        "latest_desktop_version": "2.43.1",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "codex": {
-        "tested_cli_version": "0.178.0",
-        "tested_desktop_version": "26.1215.4371.0",
+        "tested_cli_version": "0.180.0",
+        "tested_desktop_version": "26.1218.6710.0",
         "command_reference": "https://learn.chatgpt.com/docs/developer-commands",
         "documented_commands": {
           "cli": [
@@ -717,7 +723,9 @@
           "--strict-config",
           "--ignore-user-config",
           "--dangerously-bypass-hook-trust",
-          "-o"
+          "-o",
+          "--output-last-message",
+          "remote-control"
         ],
         "deferred_or_excluded_capabilities": {
           "plugin": "deferred_phase2",
@@ -729,15 +737,20 @@
           "--cloud": "already_observed",
           "PostToolUse": "deferred_phase2",
           "SubagentStop": "deferred_phase2",
+          "--effort": "already_adapted",
+          "--strict-config": "already_observed",
+          "--ignore-user-config": "already_observed",
           "--dangerously-bypass-hook-trust": "excluded_security",
-          "-o": "already_observed"
+          "-o": "already_observed",
+          "--output-last-message": "already_observed",
+          "remote-control": "already_observed"
         },
-        "latest_cli_version": "0.178.0",
-        "release_source": "https://github.com/openai/codex/releases/tag/rust-v0.178.0",
+        "latest_cli_version": "0.180.0",
+        "release_source": "https://github.com/openai/codex/releases/tag/rust-v0.180.0",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "claude": {
-        "tested_cli_version": "2.1.352",
+        "tested_cli_version": "2.1.358",
         "command_reference": "https://code.claude.com/docs/en/commands",
         "documented_commands": {
           "cli": [
@@ -778,6 +791,9 @@
           "--restricted",
           "--safe-mode",
           "--worktree",
+          "--include-hook-events",
+          "--strict-mcp-config",
+          "ultrareview",
           "plugin",
           "PostToolUse"
         ],
@@ -790,15 +806,19 @@
           "--restricted": "excluded_ignores_user_settings",
           "--safe-mode": "excluded_disables_hooks_and_customizations",
           "--worktree": "already_observed",
+          "--include-hook-events": "already_observed",
+          "--strict-mcp-config": "already_observed",
+          "ultrareview": "already_observed",
           "plugin": "deferred_phase2",
           "PostToolUse": "deferred_phase2"
         },
-        "latest_cli_version": "2.1.352",
-        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.352",
+        "latest_cli_version": "2.1.358",
+        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.358",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "dsh": {
-        "tested_cli_version": "0.3.0-rc.3",
+        "tested_cli_version": "0.3.0-rc.5",
+        "tested_wsl_cli_version": "0.3.0-rc.4",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "no_lifecycle_hooks",
         "sandbox_enforced": "native_file_sandbox",
@@ -831,28 +851,36 @@
           "--hooks",
           "plugin",
           "--patch",
+          "--from-default-profile",
+          "--session-id",
+          "--add-dir",
+          "rescue",
           "--dump-config",
           "--dump-default-config",
           "--dump-config-schema"
         ],
         "deferred_or_excluded_capabilities": {
           "plugin": "already_observed",
-          "--patch": "already_observed",
+          "--patch": "already_adapted",
+          "--from-default-profile": "already_observed",
+          "--session-id": "already_observed",
+          "--add-dir": "already_observed",
+          "rescue": "already_observed",
           "--dump-config": "already_observed",
           "--dump-default-config": "already_observed",
           "--dump-config-schema": "already_observed"
         },
-        "latest_cli_version": "0.3.0-rc.3",
-        "latest_desktop_version": "0.3.0-rc.3",
+        "latest_cli_version": "0.3.0-rc.4",
+        "latest_desktop_version": "0.3.0-rc.5",
         "release_source": "https://registry.npmjs.org/@deepseek-ai/dsh/latest",
-        "tested_desktop_version": "0.3.0-rc.3",
+        "tested_desktop_version": "0.3.0-rc.5",
         "tested_scope": "isolated_windows_wsl_version_help",
         "desktop_release_source": "https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml"
       },
       "opencode": {
-        "tested_cli_version": "2.6.5",
-        "latest_cli_version": "2.6.5",
-        "release_source": "https://github.com/anomalyco/opencode/releases/tag/v2.6.5",
+        "tested_cli_version": "2.6.7",
+        "latest_cli_version": "2.6.7",
+        "release_source": "https://github.com/anomalyco/opencode/releases/tag/v2.6.7",
         "command_reference": "https://opencode.ai/docs/cli/",
         "documented_commands": {
           "cli": [

@@ -605,48 +605,52 @@ theorem ito_vs_stratonovich_quadratic_variation_drift_witness :
         2 * x0 * dwPos + 2 * x0 * dwNeg :=
   ⟨3, 1, -1, ⟨by decide, ⟨by decide, ⟨by decide, ⟨by decide, ⟨by decide, ⟨by decide, by decide⟩⟩⟩⟩⟩⟩⟩
 
-/-- 预层重叠上边缘跳变阻断与三节点预层—共享界面跃度盒斯托克斯—全局 C^0 参考空间非平凡联合见证：（1）界面双侧局部迹 (4, 7) 差值非零时不存在公共单值全局截面；（2）在三节点二维向量场 (Int × Int) × (Int × Int) × (Int × Int) 上实例化非退化双片预层（s1=((1,-1),(2,2)), s2=((2,2),(9,-4)) 在共享内界面节点 (2,2) 处唯一粘合为 ((1,-1),(2,2),(9,-4))）、非零外微分斯托克斯上链复形与非零内部残差 ContinuousC0ProjectedReferenceSpec，完整调用 presheaf_stokes_c0_single_valued_synthesis 证得唯一全局粘合、共享内界面跃度盒外微分归零、0 ≤ 3 ≤ 5 及分片跳变检出。 -/
+/-- 预层重叠上边缘跳变阻断与三节点局部层—共享界面跃度盒斯托克斯—全局 C^0 参考空间非平凡联合见证：（1）一般预层在界面双侧局部迹 (4, 7) 差值非零时不存在公共单值全局截面；（2）在三节点二维向量场 (Int × Int) × (Int × Int) × (Int × Int) 上实例化满足全称粘合公理的非退化双片层规格 S（对局部片截面 p1=((1,-1),(2,2)), p2=((2,2),(9,-4)) 在共享内界面节点 (2,2) 处唯一粘合为 ((1,-1),(2,2),(9,-4))）、非零外微分斯托克斯上链复形与非零内部残差 ContinuousC0ProjectedReferenceSpec，完整调用 sheaf_stokes_c0_single_valued_synthesis 证得唯一全局粘合、共享内界面跃度盒外微分归零、0 ≤ 3 ≤ 5 及分片跳变检出。 -/
 theorem presheaf_coboundary_jump_blocks_global_c0_section_witness :
     ∃ (s1 s2 : Int)
-      (P : CaeAxioms.Core.PresheafOverlapGluingSpec
+      (S : CaeAxioms.Core.SheafOverlapGluingSpec
         ((Int × Int) × (Int × Int) × (Int × Int))
         ((Int × Int) × (Int × Int))
         (Int × Int))
+      (p1 p2 : (Int × Int) × (Int × Int))
       (E : CaeAxioms.Core.ExteriorStokesDualitySpec (Int × Int × Int) (Int × Int × Int) Int (Int × Int × Int) Int (Int × Int) witnessPairAddGroup)
       (R : CaeAxioms.Core.ContinuousC0ProjectedReferenceSpec (Int × Int) witnessPairAddGroup Int CaeAxioms.Core.intOrderedValueDomain),
       s1 + -s2 ≠ 0 ∧
       ¬ (∃ (g : Int), g = s1 ∧ g = s2) ∧
-      P.s1 ≠ P.s2 ∧
-      (P.glue P.s1 P.s2).1 ≠ (P.glue P.s1 P.s2).2.2 ∧
+      S.ov1 ((1, -1), (4, 4)) ≠ S.ov2 ((7, 7), (9, -4)) ∧
+      ¬ (∃ (g : (Int × Int) × (Int × Int) × (Int × Int)), S.restrict1 g = ((1, -1), (4, 4)) ∧ S.restrict2 g = ((7, 7), (9, -4))) ∧
+      p1 ≠ p2 ∧
+      (S.glue p1 p2).1 ≠ (S.glue p1 p2).2.2 ∧
       E.d0 (1, 3, 7) ≠ (0, 0, 0) ∧
-      P.restrict1 (P.glue P.s1 P.s2) = P.s1 ∧
-      P.restrict2 (P.glue P.s1 P.s2) = P.s2 ∧
-      P.ov1 (P.restrict1 (P.glue P.s1 P.s2)) = R.refLeft ∧
-      P.ov2 (P.restrict2 (P.glue P.s1 P.s2)) = R.refRight ∧
+      S.restrict1 (S.glue p1 p2) = p1 ∧
+      S.restrict2 (S.glue p1 p2) = p2 ∧
+      S.ov1 (S.restrict1 (S.glue p1 p2)) = R.refLeft ∧
+      S.ov2 (S.restrict2 (S.glue p1 p2)) = R.refRight ∧
       E.pair1 (E.d0 (1, 3, 7)) (E.bdry2 1) = (0, 0) ∧
       E.pair2 (E.d1 (1, 2, -3)) 1 = (0, 0) ∧
       (0 : Int) ≤ R.refResidual ∧
       R.refResidual ≤ R.deltaFloor ∧
       ¬ (witnessPairAddGroup.add (3, 3) (witnessPairAddGroup.neg R.refLeft) = (0, 0) ∧
          witnessPairAddGroup.add (1, 1) (witnessPairAddGroup.neg R.refRight) = (0, 0)) :=
-  let P : CaeAxioms.Core.PresheafOverlapGluingSpec
+  let p1 : (Int × Int) × (Int × Int) := ((1, -1), (2, 2))
+  let p2 : (Int × Int) × (Int × Int) := ((2, 2), (9, -4))
+  let S : CaeAxioms.Core.SheafOverlapGluingSpec
       ((Int × Int) × (Int × Int) × (Int × Int))
       ((Int × Int) × (Int × Int))
       (Int × Int) := {
-    s1 := ((1, -1), (2, 2))
-    s2 := ((2, 2), (9, -4))
     restrict1 := fun g => (g.1, g.2.1)
     restrict2 := fun g => (g.2.1, g.2.2)
     ov1 := fun p => p.2
     ov2 := fun p => p.1
     glue := fun a b => (a.1, (a.2, b.2))
+    overlap_compat := fun _ => rfl
     glue_left := fun a _ _ => by cases a; rfl
     glue_right := fun a b h => by
       cases a with | mk a1 a2 =>
       cases b with | mk b1 b2 =>
       dsimp at h ⊢
       rw [h]
-    glue_unique := fun g1 g2 h1L h1R h2L h2R => by
+    glue_unique := fun _ _ g1 g2 h1L h1R h2L h2R => by
       cases g1 with | mk x1 r1 =>
       cases r1 with | mk y1 z1 =>
       cases g2 with | mk x2 r2 =>
@@ -698,18 +702,28 @@ theorem presheaf_coboundary_jump_blocks_global_c0_section_witness :
     floor_decomp := by decide
     res_at_ref := by decide
   }
-  let hSyn := CaeAxioms.Core.presheaf_stokes_c0_single_valued_synthesis
+  let hSyn := CaeAxioms.Core.sheaf_stokes_c0_single_valued_synthesis
     (Int × Int × Int) (Int × Int × Int) Int (Int × Int × Int) Int
     ((Int × Int) × (Int × Int) × (Int × Int)) ((Int × Int) × (Int × Int))
     (Int × Int) witnessPairAddGroup Int CaeAxioms.Core.intOrderedValueDomain
-    P E (1, 3, 7) (1, 2, -3) 1 R rfl rfl (by decide) (5, 5) (4, 4) (3, 3) (1, 1) (by decide)
-  ⟨4, 7, P, E, R,
+    S p1 p2 E (1, 3, 7) (1, 2, -3) 1 R rfl rfl (by decide) (5, 5) (4, 4) (3, 3) (1, 1) (by decide)
+  let hOvJump : S.ov1 ((1, -1), (4, 4)) ≠ S.ov2 ((7, 7), (9, -4)) := by decide
+  let hNoGlobal :
+      ¬ (∃ (g : (Int × Int) × (Int × Int) × (Int × Int)),
+          S.restrict1 g = ((1, -1), (4, 4)) ∧ S.restrict2 g = ((7, 7), (9, -4))) :=
+    fun hEx =>
+      Exists.elim hEx (fun g hg =>
+        hOvJump
+          (Eq.trans (Eq.symm (congrArg S.ov1 hg.1))
+            (Eq.trans (S.overlap_compat g) (congrArg S.ov2 hg.2))))
+  ⟨4, 7, S, p1, p2, E, R,
    ⟨by decide,
     ⟨fun ⟨_, h1, h2⟩ => (by decide : (4 : Int) ≠ 7) (Eq.trans (Eq.symm h1) h2),
-     ⟨by decide, ⟨by decide, ⟨by decide,
-      ⟨hSyn.1, ⟨hSyn.2.1, ⟨hSyn.2.2.1, ⟨hSyn.2.2.2.1,
-       ⟨hSyn.2.2.2.2.2.1, ⟨hSyn.2.2.2.2.2.2.2.1, ⟨hSyn.2.2.2.2.2.2.2.2.2.1,
-        ⟨hSyn.2.2.2.2.2.2.2.2.2.2.1, hSyn.2.2.2.2.2.2.2.2.2.2.2.1⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩
+     ⟨hOvJump, ⟨hNoGlobal,
+      ⟨by decide, ⟨by decide, ⟨by decide,
+       ⟨hSyn.1, ⟨hSyn.2.1, ⟨hSyn.2.2.1, ⟨hSyn.2.2.2.1,
+        ⟨hSyn.2.2.2.2.2.1, ⟨hSyn.2.2.2.2.2.2.2.1, ⟨hSyn.2.2.2.2.2.2.2.2.2.1,
+         ⟨hSyn.2.2.2.2.2.2.2.2.2.2.1, hSyn.2.2.2.2.2.2.2.2.2.2.2.1⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩
 
 -- =====================================================================
 -- 跨学科普适机制新增构造性见证（M2-01 至 M2-25 与缺前提跳步反例）
@@ -763,6 +777,35 @@ theorem uniform_value_approx_constant_slope_loss_witness :
       fApprox x2 + -(fApprox x1) ≠ fTrue x2 + -(fTrue x1) :=
   ⟨fun x => x, fun _ => 0, 1, -1, 1,
    ⟨⟨by decide, by decide⟩, ⟨⟨by decide, by decide⟩, ⟨by decide, ⟨by decide, by decide⟩⟩⟩⟩⟩
+
+/-- 连续 DAE/PDE 系统类二阶解唯一性语义待定见证：在同一整数残差规格类型下构造线性唯一解系统 sUniq（u = 0）与双根分岔系统 sBif（u(u-1) = 0），调用 dae_pde_system_class_uniqueness_undetermined 严格证得在仅要求系统非空可解而未附加适定性或逆稳定前提的系统类上，全局解唯一性谓词 HasUniqueSolution 处于二阶语义待定开放态。 -/
+theorem dae_pde_system_class_uniqueness_undetermined_witness :
+    ∃ (sUniq sBif : CaeAxioms.Core.ContinuousDaePdeSystemSpec Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup),
+      (∃ (u : Int), sUniq.isSolution u) ∧
+      CaeAxioms.Core.HasUniqueSolution Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup sUniq ∧
+      (∃ (u : Int), sBif.isSolution u) ∧
+      ¬ CaeAxioms.Core.HasUniqueSolution Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup sBif ∧
+      CaeAxioms.Core.SemanticallyUndetermined
+        (CaeAxioms.Core.ContinuousDaePdeSystemSpec Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup)
+        (fun (S : CaeAxioms.Core.ContinuousDaePdeSystemSpec Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup) => ∃ (u : Int), S.isSolution u)
+        (CaeAxioms.Core.HasUniqueSolution Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup) :=
+  let sUniq : CaeAxioms.Core.ContinuousDaePdeSystemSpec Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup := {
+    evolRes := fun u => u
+    algConstraint := fun _ => 0
+    isSolution := fun u => u = 0 ∧ (0 : Int) = 0
+    sol_iff_zero_res := fun _ => ⟨fun h => h, fun h => h⟩
+  }
+  let sBif : CaeAxioms.Core.ContinuousDaePdeSystemSpec Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup := {
+    evolRes := fun u => u * (u + -1)
+    algConstraint := fun _ => 0
+    isSolution := fun u => u * (u + -1) = 0 ∧ (0 : Int) = 0
+    sol_iff_zero_res := fun _ => ⟨fun h => h, fun h => h⟩
+  }
+  let hCore := CaeAxioms.Core.dae_pde_system_class_uniqueness_undetermined
+    Int Int Int CaeAxioms.Core.intAdditiveCancelGroup CaeAxioms.Core.intAdditiveCancelGroup
+    sUniq 0 ⟨rfl, rfl⟩ (fun _ hv _ => hv)
+    sBif 0 1 ⟨by decide, rfl⟩ ⟨by decide, rfl⟩ (by decide)
+  ⟨sUniq, sBif, ⟨⟨0, ⟨rfl, rfl⟩⟩, ⟨hCore.1, ⟨⟨0, ⟨by decide, rfl⟩⟩, ⟨hCore.2.1, hCore.2.2⟩⟩⟩⟩⟩
 
 /-- 等变算子双根方程对称破缺反例见证：u²-1=0 关于 g(u)=-u 等变且有解 ±1，但对称不动点子空间 {u | -u = u} 无解。 -/
 theorem equivariant_symmetry_breaking_double_root_witness :
@@ -2650,7 +2693,7 @@ theorem nonuniform_stiffness_raw_gradient_spurious_negative_dissipation_witness 
 private def onsagerQuad2D (g : Int × Int) : Int :=
   4 * g.1 * g.1 + (-4) * g.1 * g.2 + 2 * g.2 * g.2
 
-/-- 平衡统计热力学正面见证：静态平衡系综正样本测度下四斜率分片线性严格凹齐次熵的共轭强度势对任意正尺度缩放与保测剪切严格不变，满足全局 Massieu/勒让德对偶上界（平衡态取等）与超可加性；且由同一双邻点空间差分在 H.eqState=(2,0,5) 处真实生成的共轭梯度 (-3, 2) 耦合二维非对角对称半正定输运二次型（全空间恒非负，平衡态严格取 68 > 0）。 -/
+/-- 平衡统计热力学正面见证：静态平衡系综正样本测度下四斜率分片线性凹齐次熵的共轭强度势对任意正尺度缩放与保测剪切严格不变，满足全局 Massieu/勒让德对偶上界（平衡态取等）与超可加性；且由同一双邻点空间差分在 H.eqState=(2,0,5) 处真实生成的共轭梯度 (-3, 2) 耦合二维非对角对称半正定输运二次型（全空间恒非负，平衡态严格取 68 > 0）。 -/
 theorem conjugate_intensive_potential_psd_dissipation_and_duality_witness :
     ∃ (H : CaeAxioms.Core.StaticEquilibriumEnsembleMeasureHyp Int (Int × Int × Int) Int CaeAxioms.Core.intOrderedValueDomain)
       (D : CaeAxioms.Core.HomogeneousConcaveEntropyDualSpec (Int × Int × Int) Int CaeAxioms.Core.intOrderedIntegralDomain)

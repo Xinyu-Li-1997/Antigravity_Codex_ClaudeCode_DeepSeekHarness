@@ -23,7 +23,7 @@ from runtime.l2_interop import catalog
 from runtime.l3_meta import probe, render
 
 ALL_CLIENTS = ("antigravity", "codex", "claude", "dsh", "opencode")
-ACTIVE_SKILLS = ("cae-interop", "cae-history", "cae-writing", "cae-axioms")
+ACTIVE_SKILLS = ("cae-interop", "cae-history", "cae-writing", "cae-numerical", "cae-axioms")
 RUNTIME_SKILLS = ("cae-interop", "cae-history")
 
 # 旧版受管钩子与冗余文件（升级时先备份再移除；保留 _lib/__init__.py 空包标记，绝不包含 fleet_profile.local.json）
@@ -223,11 +223,41 @@ _CLAUDE_ROUTER_SIGNATURE_FILES = (
 )
 
 _RETIRED_CLIENT_EXTRA_FILES: dict[str, tuple[str, ...]] = {
-    "antigravity": ("agents/peer-agy.md", ".user-guard-owned.json", ".user-guard-wip.jsonl"),
-    "codex": ("agents/peer-codex.toml", "agents/.user-guard-owned.json", "agents/.user-guard-wip.jsonl"),
-    "claude": ("agents/peer-claude.md", "agents/.user-guard-owned.json", "agents/.user-guard-wip.jsonl"),
+    "antigravity": (
+        "agents/peer-agy.md",
+        "agents/peer-codex.md",
+        "agents/peer-claude.md",
+        "agents/peer-dsh.md",
+        "agents/peer-opencode.md",
+        ".user-guard-owned.json",
+        ".user-guard-wip.jsonl",
+    ),
+    "codex": (
+        "agents/peer-agy.toml",
+        "agents/peer-codex.toml",
+        "agents/peer-claude.toml",
+        "agents/peer-dsh.toml",
+        "agents/peer-opencode.toml",
+        "agents/.user-guard-owned.json",
+        "agents/.user-guard-wip.jsonl",
+    ),
+    "claude": (
+        "agents/peer-agy.md",
+        "agents/peer-codex.md",
+        "agents/peer-claude.md",
+        "agents/peer-dsh.md",
+        "agents/peer-opencode.md",
+        "agents/.user-guard-owned.json",
+        "agents/.user-guard-wip.jsonl",
+    ),
     "dsh": (),
-    "opencode": ("agents/peer-opencode.md",),
+    "opencode": (
+        "agents/peer-agy.md",
+        "agents/peer-codex.md",
+        "agents/peer-claude.md",
+        "agents/peer-dsh.md",
+        "agents/peer-opencode.md",
+    ),
 }
 
 _SHA256_DIR_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -394,6 +424,14 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
         if fs_lp.is_file():
             legal_files[lname] = fs_lp.read_bytes()
 
+    plugin_ver = "7.0.0"
+    pjson_path = repo / "template/user-guard/plugin.json"
+    if core.win_fs_path(pjson_path).is_file():
+        try:
+            plugin_ver = str(json.loads(core.win_fs_path(pjson_path).read_text(encoding="utf-8-sig")).get("version") or "7.0.0")
+        except (OSError, ValueError):
+            plugin_ver = "7.0.0"
+
     if "cae-interop" in skills:
         interop_map: dict[str, bytes] = {
             **legal_files,
@@ -406,7 +444,13 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
         }
         chk_path = repo / "docs/author-inquiry-checklist.md"
         if core.win_fs_path(chk_path).is_file():
-            interop_map["references/author-inquiry-checklist.md"] = core.win_fs_path(chk_path).read_bytes()
+            raw_chk = core.win_fs_path(chk_path).read_text(encoding="utf-8-sig")
+            rewritten_chk = render.rewrite_deployed_checklist_links(
+                raw_chk,
+                plugin_version=plugin_ver,
+                active_skills=frozenset(skills),
+            )
+            interop_map["references/author-inquiry-checklist.md"] = rewritten_chk.encode("utf-8")
         out["cae-interop"] = interop_map
 
     if "cae-history" in skills:
@@ -429,6 +473,15 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
             if ".local." not in f_fs.name:
                 wmap[f_fs.relative_to(fs_wdir).as_posix()] = f_fs.read_bytes()
         out["cae-writing"] = wmap
+
+    if "cae-numerical" in skills:
+        ndir = repo / "template/skills/cae-numerical"
+        fs_ndir = core.win_fs_path(ndir)
+        nmap: dict[str, bytes] = dict(legal_files)
+        for f_fs in sorted(fs_ndir.rglob("*.md")):
+            if ".local." not in f_fs.name:
+                nmap[f_fs.relative_to(fs_ndir).as_posix()] = f_fs.read_bytes()
+        out["cae-numerical"] = nmap
 
     if "cae-axioms" in skills:
         adir = repo / "template/skills/cae-axioms"
@@ -593,13 +646,16 @@ _HISTORICAL_DEFAULT_ROUTER_CONFIGS: tuple[dict[str, Any], ...] = (
 )
 
 _KNOWN_AGY_MARKERS = (
+    render.AGY_OWNERSHIP_FILE,
     ".user-guard-owned.json",
     "hooks/uguard_hook.py",
     "hooks.json",
     "rules/AGENTS.md",
+    "skills/self-check/SKILL.md",
     "skills/cae-interop/SKILL.md",
     "skills/cae-history/SKILL.md",
     "skills/cae-writing/SKILL.md",
+    "skills/cae-numerical/SKILL.md",
     "skills/cae-axioms/SKILL.md",
     "skills/cae-harness/SKILL.md",
     "skills/fleet-evolve/SKILL.md",
@@ -638,6 +694,63 @@ def _verify_antigravity_target_ownership(root: Path, *, for_uninstall: bool = Fa
             if generic_doc == "README.md" and b"user-guard" in (_read_file(gpath) or b""):
                 continue
             raise ValueError(f"拒绝在归属不明的非空目录覆盖已有文件 ({gpath}): {root}")
+
+
+def _agy_plugin_enabled(plan: DeployPlan, root: Path, *, remove_only: bool = False) -> None:
+    """仅回退安装器补入且仍为启用态的 enabled，完整保留用户安装前原有设置、事后手动切换及空容器结构。"""
+    config = root.parent.parent / "config.json"
+    marker = root / render.AGY_OWNERSHIP_FILE
+    raw = _config_text(plan, config)
+    previous = _config_text(plan, marker)
+    created = None
+    if previous is not None:
+        record = render._read_settings(previous)
+        created = record.get("created_from")
+        if (
+            set(record) != {"schema", "added_enabled", "created_from"}
+            or type(record.get("schema")) is not int
+            or record["schema"] != 1
+            or record.get("added_enabled") is not True
+            or created not in ("config.json", "plugins", "user-guard", "enabled")
+        ):
+            raise ValueError(f"Antigravity 插件启用项归属清单无效: {marker}")
+    try:
+        updated = render.merge_agy_plugin_enabled(raw, remove_only=remove_only)
+        data = render._read_settings(raw)
+    except ValueError as exc:
+        raise ValueError(f"配置文件解析失败 ({config}): {exc}") from exc
+    plugins = data.get("plugins", {})
+    enabled = plugins.get("user-guard", {}).get("enabled")
+    if not remove_only and updated is not None:
+        first = (
+            "config.json"
+            if raw is None
+            else "plugins"
+            if "plugins" not in data
+            else "user-guard"
+            if "user-guard" not in plugins
+            else "enabled"
+        )
+        record = {"schema": 1, "added_enabled": True, "created_from": first}
+        _config_write(plan, config, updated)
+        _config_write(plan, marker, json.dumps(record, indent=2) + "\n")
+        return
+    if created is None or (not remove_only and enabled is True):
+        return
+    if marker not in plan.retire_files:
+        plan.retire_files.append(marker)
+    if enabled is not True or updated is None:
+        return
+    result = json.loads(updated)
+    if created == "enabled":
+        result.setdefault("plugins", {}).setdefault("user-guard", {})
+    elif created == "user-guard":
+        result.setdefault("plugins", {})
+    if created == "config.json" and not result:
+        if config not in plan.retire_files:
+            plan.retire_files.append(config)
+    else:
+        _config_write(plan, config, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
 
 
 def _effective_hook_cfg_text(plan: DeployPlan, path: Path) -> str | None:
@@ -804,6 +917,8 @@ def _retire_verified_inline_backups(plan: DeployPlan, container: Path) -> set[Pa
             if item_fs.is_dir() and core.is_safe_local_path(clean_item):
                 cand_dirs.add(clean_item)
             elif item_fs.is_file() and core.is_safe_local_path(clean_item):
+                if ".local." in clean_item.name or clean_item.name == "policy.json":
+                    continue
                 raw = _read_file(clean_item)
                 if raw is not None and hashlib.sha256(raw).hexdigest() == sub.name and clean_item not in plan.retire_files:
                     plan.retire_files.append(clean_item)
@@ -820,6 +935,9 @@ def _retire_legacy(plan: DeployPlan, root: Path, client: str) -> None:
     if client not in ("dsh", "opencode"):
         protected_hooks = _custom_referenced_hook_names(plan, root, client)
         for s in RETIRED_HOOK_FILES:
+            if s == "state/handoff/policy.json":
+                # 历史清单保留该路径，现役交接策略及归属不明的策略文件一律无损保留。
+                continue
             hp = root / "hooks" / s
             if s in protected_hooks and core.win_fs_path(hp).is_file():
                 plan.preserved_notes.append(f"保留仍被自定义钩子引用的同名脚本: {hp}")
@@ -859,7 +977,7 @@ def _retire_legacy(plan: DeployPlan, root: Path, client: str) -> None:
         legacy_dirs.update(_retire_claude_router(plan, root))
     if client == "antigravity":
         legacy_dirs.update(_retire_verified_inline_backups(plan, root))
-    for sk_name in ("cae-harness", "cae-axioms", "cae-writing", "fleet-evolve"):
+    for sk_name in ("cae-harness", "cae-axioms", "cae-writing", "cae-numerical", "fleet-evolve"):
         legacy_dirs.update(_retire_verified_inline_backups(plan, skills / sk_name))
     _queue_retire_candidate_dirs(plan, legacy_dirs)
 
@@ -895,7 +1013,7 @@ def build_install_plan(
     commands_dir = core.win_fs_path(repo / "template/commands")
     skills = RUNTIME_SKILLS if runtime_only else ACTIVE_SKILLS
     skill_map = _skill_payloads(repo, skills)
-    research_map = _skill_payloads(repo, ("cae-writing", "cae-axioms")) if runtime_only else {}
+    research_map = _skill_payloads(repo, ("cae-writing", "cae-numerical", "cae-axioms")) if runtime_only else {}
     hook_map = _hook_payloads(repo)
     zotero_exe = None if no_zotero else probe.detect_zotero_mcp()
     default_targets = ClientTargets.resolve()
@@ -954,13 +1072,16 @@ def build_install_plan(
                 cpath = root / "commands" / cname
                 existing_cmd = _read_file(cpath)
                 plan.observed[cpath] = existing_cmd
-                if existing_cmd is not None:
-                    if render.MANAGED_COMMAND_MARKER not in existing_cmd.decode("utf-8-sig", errors="replace"):
-                        plan.preserved_notes.append(f"保留同名用户自建命令文件: {cpath}")
-                        continue
+                if existing_cmd is not None and not render.is_managed_command_file(existing_cmd):
+                    plan.preserved_notes.append(f"保留同名用户自建命令文件: {cpath}")
+                    continue
                 plan.writes[cpath] = ctext.encode("utf-8")
 
         if client == "antigravity":
+            if core.win_fs_path(commands_dir / "self-check.md").is_file():
+                plan.writes[skills_dir / "self-check" / "SKILL.md"] = render.render_agy_self_check_skill(
+                    commands_dir, ctx
+                ).encode("utf-8")
             plugin_bytes = _read_repo_bytes(repo, "template/user-guard/plugin.json")
             if runtime_only:
                 plugin_obj = json.loads(plugin_bytes.decode("utf-8-sig"))
@@ -971,7 +1092,7 @@ def build_install_plan(
                         for item in prompts
                         if not (
                             isinstance(item, str)
-                            and ("cae-writing" in item or "cae_axioms.py" in item)
+                            and ("cae-writing" in item or "cae-numerical" in item or "cae_axioms.py" in item)
                         )
                     ]
                 plugin_bytes = (json.dumps(plugin_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -989,13 +1110,7 @@ def build_install_plan(
                         raise ValueError(f"配置文件解析失败 ({mcp}): {exc}") from exc
                     if merged is not None:
                         _config_write(plan, mcp, merged)
-                config = root.parent.parent / "config.json"
-                try:
-                    enabled = render.merge_agy_plugin_enabled(_config_text(plan, config))
-                except ValueError as exc:
-                    raise ValueError(f"配置文件解析失败 ({config}): {exc}") from exc
-                if enabled is not None:
-                    _config_write(plan, config, enabled)
+                _agy_plugin_enabled(plan, root)
         elif client == "codex":
             cfg = root / "config.toml"
             try:
@@ -1270,7 +1385,7 @@ def uninstall_clients(
                 plan.observed[cpath] = existing_cmd
                 if existing_cmd is None:
                     continue
-                if render.MANAGED_COMMAND_MARKER in existing_cmd.decode("utf-8-sig", errors="replace"):
+                if render.is_managed_command_file(existing_cmd):
                     files.append(cpath)
                 else:
                     plan.preserved_notes.append(f"卸载时保留同名用户自建命令文件: {cpath}")
@@ -1288,23 +1403,28 @@ def uninstall_clients(
                     plan.retire_files.append(oc_cfg)
                 elif stripped_oc != raw_oc:
                     _config_write(plan, oc_cfg, stripped_oc)
-            if core.win_fs_path(oc_own).is_file() and oc_own not in plan.retire_files:
+            elif raw_own is not None:
+                # 配置已被移除时，仍须确认余下的清单属于可识别版本。
+                render.parse_opencode_ownership(raw_own)
+            if raw_own is not None and oc_own not in plan.retire_files:
                 plan.retire_files.append(oc_own)
         _retire_legacy(plan, root, client)
         cand_dirs: set[Path] = set()
         if client == "antigravity":
-            files.extend(root / rel for rel in ("plugin.json", "README.md", "LICENSE", "NOTICE", "assets/logo.svg"))
+            files.extend(
+                root / rel
+                for rel in (
+                    "plugin.json",
+                    "README.md",
+                    "LICENSE",
+                    "NOTICE",
+                    "assets/logo.svg",
+                    "skills/self-check/SKILL.md",
+                    render.AGY_OWNERSHIP_FILE,
+                )
+            )
             if root.parent.name == "plugins":
-                cfg = root.parent.parent / "config.json"
-                try:
-                    updated = render.merge_agy_plugin_enabled(_config_text(plan, cfg), remove_only=True)
-                except ValueError as exc:
-                    raise ValueError(f"配置文件解析失败 ({cfg}): {exc}") from exc
-                if updated is not None:
-                    if json.loads(updated):
-                        _config_write(plan, cfg, updated)
-                    else:
-                        plan.retire_files.append(cfg)
+                _agy_plugin_enabled(plan, root, remove_only=True)
             cand_dirs.update((root / "rules", root))
         for p in files:
             if core.win_fs_path(p).is_file() and p not in plan.retire_files:

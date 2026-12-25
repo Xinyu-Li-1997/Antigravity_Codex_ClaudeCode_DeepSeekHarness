@@ -253,6 +253,8 @@ CORE_DECL_FACETS: dict[str, str] = {
     "CaeAxioms.Core.ContinuousDaePdeSystemSpec": "continuous_dae_pde",
     "CaeAxioms.Core.continuousDaePdeSystemSpec_nonempty": "continuous_dae_pde",
     "CaeAxioms.Core.dae_pde_zero_residual_uniqueness_undetermined": "continuous_dae_pde",
+    "CaeAxioms.Core.HasUniqueSolution": "continuous_dae_pde",
+    "CaeAxioms.Core.dae_pde_system_class_uniqueness_undetermined": "continuous_dae_pde",
     "CaeAxioms.Core.equivariant_unique_solution_preserves_symmetry": "continuous_dae_pde",
     # chaos_multiscale：混沌正李雅普诺夫跨尺度扰动放大与全域一致收缩互斥假设
     "CaeAxioms.Core.PositiveLyapunovCrossScaleHyp": "chaos_multiscale",
@@ -263,6 +265,7 @@ CORE_DECL_FACETS: dict[str, str] = {
     "CaeAxioms.Core.GlobalUnboundedContractionHyp": "chaos_multiscale",
     "CaeAxioms.Core.globalUnboundedContractionHyp_nonempty": "chaos_multiscale",
     "CaeAxioms.Core.global_contraction_bounds_all_steps": "chaos_multiscale",
+    "CaeAxioms.Core.positive_lyapunov_and_global_contraction_inconsistent": "chaos_multiscale",
     # finite_machine_arith：冯·诺依曼非结合浮点舍入、舍入摄动误差界与整数格点精确超累加器
     "CaeAxioms.Core.ApproxNonAssocAddSpec": "finite_machine_arith",
     "CaeAxioms.Core.approxNonAssocAddSpec_nonempty": "finite_machine_arith",
@@ -311,10 +314,10 @@ CORE_DECL_FACETS: dict[str, str] = {
     "CaeAxioms.Core.amortized_n_query_cost_bounds": "carrier_poly_vv",
     "CaeAxioms.Core.leakage_free_amortized_qualification": "carrier_poly_vv",
     "CaeAxioms.Core.readonly_heldout_amortized_qualification": "carrier_poly_vv",
-    # 高维数学基础扩展：局部预层重叠粘合与莱布尼茨导子
-    "CaeAxioms.Core.PresheafOverlapGluingSpec": "algebra_operator",
-    "CaeAxioms.Core.presheafOverlapGluingSpec_nonempty": "algebra_operator",
-    "CaeAxioms.Core.presheaf_overlap_agreement_glues_unique_global_section": "algebra_operator",
+    # 高维数学基础扩展：局部层重叠粘合与莱布尼茨导子
+    "CaeAxioms.Core.SheafOverlapGluingSpec": "algebra_operator",
+    "CaeAxioms.Core.sheafOverlapGluingSpec_nonempty": "algebra_operator",
+    "CaeAxioms.Core.sheaf_overlap_agreement_glues_unique_global_section": "algebra_operator",
     "CaeAxioms.Core.LeibnizDerivationSpec": "algebra_operator",
     "CaeAxioms.Core.leibnizDerivationSpec_nonempty": "algebra_operator",
     "CaeAxioms.Core.leibniz_derivation_zero_and_square_rule": "algebra_operator",
@@ -345,7 +348,7 @@ CORE_DECL_FACETS: dict[str, str] = {
     "CaeAxioms.Core.marginalProjectionMeasureIndistinguishableSpec_nonempty": "measure_stochastic",
     "CaeAxioms.Core.marginal_projection_measure_indistinguishable": "measure_stochastic",
     # 高维汇合综合定理
-    "CaeAxioms.Core.presheaf_stokes_c0_single_valued_synthesis": "carrier_poly_vv",
+    "CaeAxioms.Core.sheaf_stokes_c0_single_valued_synthesis": "carrier_poly_vv",
     # 十四扇区四环三级防倒灌扩充：第 1 环纯数学核心（algebra_operator、diff_geom_measure、param_manifold_nlp）
     "CaeAxioms.Core.EquivariantZeroKernelSpec": "algebra_operator",
     "CaeAxioms.Core.equivariantZeroKernelSpec_nonempty": "algebra_operator",
@@ -429,7 +432,7 @@ _LEAN_ANY_DECL_RE = re.compile(
     r"^\s*(?:(private|protected)\s+)?(?:noncomputable\s+)?(theorem|lemma|structure|inductive|def|abbrev)\s+([A-Za-z_][A-Za-z0-9_'.]*)(?=\s|[:(\[{]|$)"
 )
 
-# CaseWitnesses.lean 全部 97 条构造见证定理的主扇区登记表
+# CaseWitnesses.lean 全部 98 条构造见证定理的主扇区登记表
 WITNESS_DECL_FACETS: dict[str, str] = {
     "CaeAxioms.Witnesses.open_premise_false_not_refutes_implication": "logic_identifiability",
     "CaeAxioms.Witnesses.intermediate_lemma_failure_not_refutes_target": "logic_identifiability",
@@ -461,6 +464,7 @@ WITNESS_DECL_FACETS: dict[str, str] = {
     "CaeAxioms.Witnesses.necessary_only_branch_countermodel_witness": "logic_identifiability",
     "CaeAxioms.Witnesses.product_slice_freeze_bilinear_suboptimal_witness": "param_manifold_nlp",
     "CaeAxioms.Witnesses.uniform_value_approx_constant_slope_loss_witness": "functional_metric_space",
+    "CaeAxioms.Witnesses.dae_pde_system_class_uniqueness_undetermined_witness": "continuous_dae_pde",
     "CaeAxioms.Witnesses.equivariant_symmetry_breaking_double_root_witness": "continuous_dae_pde",
     "CaeAxioms.Witnesses.conserved_energy_subterm_recovery_vs_loss_witness": "rational_mechanics",
     "CaeAxioms.Witnesses.shared_bias_inter_model_zero_diff_witness": "carrier_poly_vv",

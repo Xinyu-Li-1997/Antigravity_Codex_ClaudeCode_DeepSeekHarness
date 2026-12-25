@@ -7,7 +7,7 @@
 | 位置 | 内容与用途 |
 |---|---|
 | 私人云盘上级目录下的 `科研工作历史/` | `library.json` 标识历史库，`同步状态/` 保存各来源的清单与回执。按项目、设备、环境、客户端和月份归档正文。 |
-| Windows 的 `%LOCALAPPDATA%\cae-harness\history` | 本机配置 `config.json`、脱敏记录 `redactions/stop-masks.json`、待交付队列 `pending/`、来源缓存 `sources.json`、检索库 `index.sqlite3`、索引进度 `index_state.json`、调度进度 `scheduler_state.json` 与最近同步结果 `last.json`。 |
+| Windows 的 `%LOCALAPPDATA%\cae-harness\history` | 本机配置 `config.json`、脱敏记录 `redactions/stop-masks.json`、会话目录登记表 `redactions/stop-cwds.json`、待交付队列 `pending/`、来源缓存 `sources.json`、检索库 `index.sqlite3`、索引进度 `index_state.json`、调度进度 `scheduler_state.json` 与最近同步结果 `last.json`。 |
 | Linux 和 WSL 的 `~/.local/state/cae-harness/history` | 内容与 Windows 本机目录相同，独立维护。测试可用 `UGUARD_HISTORY_STATE_DIR` 将状态重定向到隔离目录。 |
 
 每个环境独占自己的状态目录和云盘清单。不要通过云盘同步本机索引、锁、临时目录或客户端原始数据。旧版读连接可能不加锁，或锁定的对象与新版不同。混用新旧脚本无法保证读取期间索引保持一致。升级与回退步骤见[第五节](#五升级迁址与隐私边界)。
@@ -65,7 +65,18 @@ python3.14 -B -X utf8 cae_history.py disable
 | `import-legacy` | 只读旧镜像，向当前历史库交付。 |
 | `disable` | 暂停采集并保留数据。此后仍可查看 `status`，同步和查询会跳过。此命令不移除定时任务。 |
 
-Antigravity、Codex 和 Claude Code 的 `on-stop` 仅处理当前会话，写锁忙时跳过，不执行常规索引更新。Antigravity 优先采集同目录下未被排除的有效全量转录 `transcript_full.jsonl`，若文件大小超过快速采集上限，则留待常规补扫，不用精简版覆盖已有归档。DSH 与 OpenCode 依靠手动或定时补扫。DSH 压缩转录通过 `compression.zstd` 流式解压。
+### 会话归属、附件与回执
+
+Antigravity、Codex 和 Claude Code 的 `on-stop` 处理当前会话及相关轻量材料，写锁忙时跳过，不执行常规索引更新。DSH 与 OpenCode 依靠手动或定时补扫。Codex 与 DSH 的 `.jsonl.zst` 压缩转录均通过标准库 `compression.zstd` 有界流式解压；Codex 同 `sid` 重跑分片（`<sid>_<epoch_id>`）按时间顺序与多重集前缀去重合并入主归档（`revision=False`），自动剥离 `<skill>` 技能注入块并提取结构化提问答复。Gemini 桌面任务的公开发布结果或文件备份不能代替对话原文，本工具没有单独的 Gemini 桌面会话来源。
+
+Antigravity 优先采集有效且未被排除的 `transcript_full.jsonl`。文件超过快速采集上限时，记录目录依据，报告 `deferred_to_sync`，留待常规补扫。精简转录与完整转录共同核查同一会话的登记目录。缺少明确目录时，可根据工具参数里已登记项目的绝对路径辅助判断。多项目线索并列且没有其他依据时，可能仍未归类。回查时同时核对会话、项目和相邻答复。
+
+- **目录及排除。** 本机 `redactions/stop-cwds.json` 保存会话来源与工作目录的对应关系（容量上限 `8,192` 条，满额时优先保留命中 `exclude` 排除规则的记录与近期活跃会话），供后续归属及排除检查使用。表中含本机路径，不得公开。已排除的来源不得以未归类会话或规划附件的形式补投。新增排除条件不会撤回此前已经交付的正文。
+- **目录表异常。** `invalid_stop_cwds` 表示目录依据无法核实，`stop_cwds_full` 表示表已满；若排除项发生淘汰，程序会持久化 `excluded_evicted` 粘滞告警标记。保留现有记录，核对来源与一致备份，查明延后的会话。勿通过删除目录表、待交付文件或索引日志恢复补扫。
+- **正文与附件。** 同一步重发的相同用户输入在提问卡配对前去重，后续独立轮次的同文指令仍有意义。归档提取工作流 `finish` 的可见交付内容，过滤标为内部或隐藏的记录。符合采集条件的 `brain/<会话目录>/` 下的 `implementation_plan.md`、`task.md` 和 `walkthrough.md` 作为交接材料归档。规划内容须回查批准记录。
+- **跨端回执。** 常规补扫读取已登记项目的 `.agents/subagent_receipts/` 和 `state/receipts/`。跳过 `.running.json`，同一基名优先读取有效的 `.final.json`。归档分列调用、进程、自检、回滚、模型及技术裁定的已有证据。旧回执缺少批准依据时按未裁定核查。详见[跨端回执与错误处理](../template/skills/cae-interop/SKILL.md#回执与错误处理)。
+
+### 外部数据库采集
 
 OpenCode 数据目录依次按 `OPENCODE_DATA_DIR`、POSIX 的 `$XDG_DATA_HOME/opencode`、默认的 `~/.local/share/opencode` 定位。采集器跳过有父会话或已归档的会话，按 `session_v2.directory` 或 `project.worktree` 匹配项目，核对可见正文后按文档摘要增量交付。
 
@@ -73,7 +84,9 @@ OpenCode 数据目录依次按 `OPENCODE_DATA_DIR`、POSIX 的 `$XDG_DATA_HOME/o
 
 若消息或分段缺少对应的会话记录，程序只核对标识，报告 `sqlite_orphan_session`，不读取无归属记录的正文。已读取的会话中，可见正文分段缺少对应消息时报告 `sqlite_orphan_text_part`。若消息数据损坏或角色缺失，导致可见正文无法归属，则报告 `sqlite_unresolved_message`。可见文本分段缺少 `text` 字段或该字段的值不是字符串时，也按正文无法核实处理。空字符串仍是有效的字段值，隐藏分段仍按可见性规则排除。正文无法核实时，程序不确认本次归档，也不用残缺正文覆盖旧版。没有可见正文的损坏消息仍可能报错，但不妨碍采集同一会话的其他有效消息。
 
-Codex 与 OpenCode 的外部 SQLite 库通过私有快照读取。可写补扫复制主库及必要的 WAL、SHM 旁文件，复核源文件身份，在副本上读取已提交的数据。复制快照时若磁盘写满，补扫报告 `insufficient_disk_space`，延后归档和索引更新。预演只使用内存副本。遇 WAL 模式、尚未合并的 WAL 或缺少内存反序列化能力时，预演报告 `sqlite_preview_requires_snapshot`，不尝试用旧主库替代完整来源。预演不确认交付、不创建磁盘快照。
+Codex 与 OpenCode 的外部 SQLite 库默认通过私有快照读取；当 Codex `thread_history_1.sqlite` 超过 `512 MiB` 时，切换为只读 URI 流式查询（零字节 WAL 时附加 `?mode=ro&immutable=1` 保持宿主机旁文件零残留）。可写补扫在快照模式下复制主库及必要的 WAL、SHM 旁文件，复核源文件身份，在副本上读取已提交的数据。复制快照时若磁盘写满，补扫报告 `insufficient_disk_space`，延后归档和索引更新。预演只使用内存副本。遇 WAL 模式、尚未合并的 WAL 或缺少内存反序列化能力时，预演报告 `sqlite_preview_requires_snapshot`，不尝试用旧主库替代完整来源。预演不确认交付、不创建磁盘快照。
+
+Codex 本地转录缺失时，仅在没有目录排除规则、可见性策略兼容且缓存所列文档摘要均可核实时，才可复用先前的发言计数去重。新增数据库消息须重新判定项目归属。旧暂存记录也须按本次补扫的来源证据核实，不能仅凭会话标识相同就交付。
 
 <a id="如何判断同步完成"></a>
 
@@ -91,6 +104,8 @@ Codex 与 OpenCode 的外部 SQLite 库通过私有快照读取。可写补扫�
 例如，`archive.status` 为 `ok` 而 `index.status` 为 `deferred` 时，正文已交付，检索结果可能滞后。清单代次取决于清单中的文档记录，单独补发回执不改变代次。`status` 独立核对本机进度、可见清单、待交付数、回执和索引旁文件。`readback_pending` 表示本机对其他来源的回执尚未齐备。`index_current` 无法证明所有设备已上传全部对话，也不能代替正文校验。
 
 同一路径有多个离线版本时，若正文已写入而清单发布中断，保留待交付项和历史修订。后续补扫可据同路径、同摘要的待交付项核实已写出的正文，再继续按顺序交付。一次补扫可能只完成核实，须复查 `pending` 和 `archive.confirmed`。
+
+若离线期间暂存的来源后来被排除，或现有证据无法确认交付范围，补扫可报告 `pending_excluded`，将相关待交付项保留在本机。先核对排除条件、来源与脱敏要求，保留原件供复查，勿为清空队列而撤销排除或删除暂存文件。
 
 若 `issues` 含 `pending_unreadable`，程序未能完整核实待交付队列。即使 `pending` 为零，也不能判定队列已排空。在线补扫使用来源缓存前，若首次读取某个待交付包失败，本轮即停止采集和交付，延后索引更新。先核查本机 `pending/` 目录和包文件，恢复可读后再补扫并核对状态。
 
@@ -201,7 +216,7 @@ python3.14 -B -X utf8 cae_history.py since --after 2026-12-10T00:00:00Z --until 
 ## 五、升级迁址与隐私边界
 
 1. **升级前**确认归档目录和设备归属，保留配置、定时任务定义及最近一次可用备份。待同一侧的读写任务正常结束后，按[安装与恢复规程](architecture-and-hooks.md#配置合并备份和恢复)统一更新共用该状态目录的各端脚本。未经确认不改变定时任务状态。
-2. **升级后**先核对五端安装差异、WSL 承载卷和旧版残留，再执行获准的手动同步与只读检查。Windows 与 WSL 分侧验证。旧入口按[定时任务](#定时任务)一节迁移。
+2. **升级后**分别核对 Windows 与 WSL 中共用各自状态目录的安装副本、旧版残留、实际任务命令及 WSL 宿主承载卷。获准后先手动同步并复查[同步完成条件](#同步完成条件)，再按[定时任务](#定时任务)核对迁移和恢复授权。模拟云盘、模拟管理器和隔离安装的结果仅适用于对应测试环境。真实调度还须核对本次触发、补扫结果、退避状态及卷空间。
 3. **回退前**先隔离写入，保留现状并确认没有待恢复的日志或未完成发布，再恢复同侧一致的脚本备份。旧版本仍可能复制完整索引，恢复运行前须重新评估空间。不要用旧版清单覆盖已经确认的云端内容。
 4. **共享前**核查文件名、正文及授权。归档会剥离系统提示、遮蔽常见凭据，并按单向摘要记录自定义会话标识。虚拟云盘可接受节点号非零的零链接普通文件，继续拒绝符号链接、硬链接和非普通文件。本机私有文件始终要求单一硬链接。
 5. **云盘同步时**排除 `.gemini/`、`.codex/`、`.claude/`、`.dsh/`、全局 `.config/opencode/` 或自定义 `OPENCODE_CONFIG_DIR`、项目级 `.opencode/`、OpenCode 本机数据目录、`.git/`、`.agents/subagent_receipts/`、`state/receipts/`、`.integration-evidence/` 和历史库本机状态目录。

@@ -455,7 +455,8 @@ def iter_jsonl_lf_lines(
     max_line_bytes: int = CODEX_META_MAX_LINE_BYTES,
 ) -> Iterator[tuple[int, int, bytes, bool]]:
     """严格按 LF (0x0A) 切分 JSONL 字节流，返回 (start, end, line_bytes, complete)。"""
-    fp.seek(start_offset)
+    if start_offset > 0 or getattr(fp, "seekable", lambda: False)():
+        fp.seek(start_offset)
     offset = start_offset
     while True:
         line_start = offset
@@ -464,9 +465,11 @@ def iter_jsonl_lf_lines(
             return
         if len(chunk) > max_line_bytes:
             # 跳过超长行直到下一个换行符，保持 [line_start, offset) 分帧区间单调连续
+            skipped = len(chunk)
             while chunk and not chunk.endswith(b"\n"):
                 chunk = fp.readline(max_line_bytes + 1)
-            offset = fp.tell()
+                skipped += len(chunk)
+            offset = line_start + skipped
             yield (line_start, offset, b"", bool(chunk.endswith(b"\n")))
             continue
         end = offset + len(chunk)
@@ -594,6 +597,54 @@ def extract_trailing_json_object(stdout_text: str) -> dict[str, Any] | None:
         pos = idx
 
 
+_TERMINAL_VERDICT_RE = re.compile(
+    r"\A(?:"
+    r"VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)"
+    r"|\*\*VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)\*\*"
+    r"|`VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)`"
+    r")\Z",
+    re.I,
+)
+
+
+def parse_terminal_verdict(text: str) -> str | None:
+    """仅解析逆序首个非空行的确定性 VERDICT 标记（仅允许无修饰或成对首尾对称的 **...** / `...`）。"""
+    if not isinstance(text, str):
+        return None
+    for raw in reversed(text.splitlines()):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        m = _TERMINAL_VERDICT_RE.fullmatch(stripped)
+        if not m:
+            return None
+        tok = m.group(1) or m.group(2) or m.group(3)
+        return tok.upper() if tok else None
+    return None
+
+
+def local_state_receipt_dir(cwd: Path, *, create: bool = False) -> Path | None:
+    """单源计算给定工作目录对应的本机回执回退状态目录；create=True 时校验安全路径并创建目录。"""
+    base_cwd = strip_win_extended_drive(Path(cwd)).expanduser().absolute()
+    norm_key = os.path.normcase(os.path.normpath(str(base_cwd))).replace("\\", "/")
+    slug = hashlib.sha256(norm_key.encode("utf-8", errors="replace")).hexdigest()[:16]
+    override = os.environ.get("UGUARD_RECEIPT_STATE_DIR", "").strip()
+    if override:
+        root = strip_win_extended_drive(Path(override)).expanduser().absolute()
+    elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        root = strip_win_extended_drive(Path(os.environ["LOCALAPPDATA"]) / "cae-harness" / "receipts").absolute()
+    else:
+        root = strip_win_extended_drive(Path.home() / ".local" / "state" / "cae-harness" / "receipts").absolute()
+    cand = root / slug
+    if not is_safe_local_path(cand):
+        if create:
+            raise ValueError(f"不安全的本机状态回执目录: {cand}")
+        return None
+    if create:
+        win_fs_path(cand).mkdir(parents=True, exist_ok=True)
+    return cand
+
+
 _SQLITE_SNAPSHOT_CHUNK = 65536
 _WIN_SNAP_CLEANUP_DELAYS = (0.01, 0.03, 0.08)
 
@@ -612,6 +663,18 @@ def _sqlite_stat_sig(path: Path, *, optional: bool) -> tuple[int, int, int] | No
             return None
         raise
     return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _check_sqlite_journal(path: Path, *, allow_zero_nlink: bool) -> None:
+    """拒绝非空或非独立普通文件的经典回滚日志 -journal，防止只读快照读取未提交脏页。"""
+    if not is_safe_local_path(path):
+        raise ValueError(f"SQLite 回滚日志路径不安全: {path}")
+    try:
+        st = win_fs_path(path).lstat()
+    except FileNotFoundError:
+        return
+    if st.st_size > 0 or not _valid_regular_nlink(st, allow_zero_nlink=allow_zero_nlink):
+        raise ValueError(f"SQLite 存在未提交或异常的回滚日志: {path}")
 
 
 def _rmtree_snap_dir(snap_dir: Path) -> None:
@@ -818,6 +881,9 @@ def readonly_sqlite_snapshot(
     if st.st_size > max_bytes:
         raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {db_path}")
 
+    wal_src = Path(str(clean) + "-wal")
+    shm_src = Path(str(clean) + "-shm")
+    journal_src = Path(str(clean) + "-journal")
     managed_root: Path | None = None
     if workspace_dir is not None:
         ws_raw = strip_win_extended_drive(Path(workspace_dir))
@@ -826,14 +892,15 @@ def readonly_sqlite_snapshot(
         ws_abs = ws_raw.expanduser().absolute()
         if not is_safe_local_path(ws_abs) or is_reparse_or_link(ws_abs):
             raise ValueError(f"SQLite 快照工作目录不安全: {workspace_dir}")
-        clean_nc = os.path.normcase(str(clean))
         ws_nc = os.path.normcase(str(ws_abs))
-        if (
-            clean_nc == ws_nc
-            or clean_nc.startswith(ws_nc.rstrip("\\/") + os.sep)
-            or ws_nc.startswith(clean_nc.rstrip("\\/") + os.sep)
-        ):
-            raise ValueError(f"SQLite 快照工作目录不可与源数据库重叠: {workspace_dir}")
+        for src_cand in (clean, wal_src, shm_src, journal_src):
+            src_nc = os.path.normcase(str(src_cand))
+            if (
+                src_nc == ws_nc
+                or src_nc.startswith(ws_nc.rstrip("\\/") + os.sep)
+                or ws_nc.startswith(src_nc.rstrip("\\/") + os.sep)
+            ):
+                raise ValueError(f"SQLite 快照工作目录不可与源数据库或旁文件重叠: {workspace_dir}")
         clean_sqlite_snapshot_workspace(ws_abs)
         _ensure_safe_parent(ws_abs, dir_mode=0o700)
         win_fs_path(ws_abs).mkdir(mode=0o700)
@@ -847,14 +914,12 @@ def readonly_sqlite_snapshot(
             c.execute("PRAGMA query_only = ON")
             c.execute("PRAGMA temp_store = MEMORY")
             c.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-        except Exception:
+        except BaseException:
             with contextlib.suppress(sqlite3.Error, OSError):
                 c.close()
             raise
         return c
 
-    wal_src = Path(str(clean) + "-wal")
-    shm_src = Path(str(clean) + "-shm")
     snap_dir: Path | None = None
     conn: sqlite3.Connection | None = None
     try:
@@ -873,6 +938,7 @@ def readonly_sqlite_snapshot(
             before_db = _sqlite_stat_sig(clean, optional=False)
             before_wal = _sqlite_stat_sig(wal_src, optional=True)
             before_shm = _sqlite_stat_sig(shm_src, optional=True)
+            _check_sqlite_journal(journal_src, allow_zero_nlink=allow_zero_nlink)
             copied_db = _copy_sqlite_member(
                 clean,
                 snap_db,
@@ -902,6 +968,7 @@ def readonly_sqlite_snapshot(
             after_db = _sqlite_stat_sig(clean, optional=False)
             after_wal = _sqlite_stat_sig(wal_src, optional=True)
             after_shm = _sqlite_stat_sig(shm_src, optional=True)
+            _check_sqlite_journal(journal_src, allow_zero_nlink=allow_zero_nlink)
             if after_db != before_db or after_wal != before_wal:
                 if managed_root is not None:
                     clean_sqlite_snapshot_workspace(managed_root, remove=False)

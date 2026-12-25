@@ -153,7 +153,60 @@ jobs:
             if ($null -eq $parsed.$key) { throw "Missing key $key in install.ps1 --probe-apps output" }
           }
 
-      - name: Run charter check, sandbox lifecycle, Lean 4.36.0 kernel audit, and eight unit test suites
+      - name: 核验项目总纲
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -B -X utf8 - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          repo = pathlib.Path.cwd()
+          py = [sys.executable, "-B", "-X", "utf8"]
+          subprocess.run([*py, "install.py", "--verify-charter"], cwd=repo, check=True)
+          PY
+
+      - name: 核验公理、案例、专栏及双域全貌
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -B -X utf8 - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          repo = pathlib.Path.cwd()
+          py = [sys.executable, "-B", "-X", "utf8"]
+          subprocess.run([*py, "install.py", "--export-panorama", "--check"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-cases"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-references"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-lean", "--check"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-cases", "--check"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-column"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "check-ir", "--self-test"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-panorama", "--check"], cwd=repo, check=True)
+          PY
+
+      - name: 重放 Lean 4.36.0 内核证明
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -B -X utf8 - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          repo = pathlib.Path.cwd()
+          py = [sys.executable, "-B", "-X", "utf8"]
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "audit-lean", "--run-lean"], cwd=repo, check=True)
+          PY
+
+      - name: 核验五客户端隔离安装、升级审计、重复安装及卸载
         shell: bash
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -168,20 +221,8 @@ jobs:
 
           repo = pathlib.Path.cwd()
           py = [sys.executable, "-B", "-X", "utf8"]
-
-          subprocess.run([*py, "install.py", "--verify-charter"], cwd=repo, check=True)
-          subprocess.run([*py, "install.py", "--export-panorama", "--check"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-cases"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-references"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-lean", "--check"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-cases", "--check"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-column"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "check-ir", "--self-test"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-panorama", "--check"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "audit-lean", "--run-lean"], cwd=repo, check=True)
-
-          with tempfile.TemporaryDirectory(prefix="user-guard-ci-") as tmp:
+          # 卸载后保留原目录，供下一步精简复装并清理。中断时由运行器回收临时目录。
+          with tempfile.TemporaryDirectory(prefix="user-guard-ci-", dir=os.environ["RUNNER_TEMP"], delete=False) as tmp:
               base = pathlib.Path(tmp).resolve()
               all_args = [
                   "--target-dir", str(base / "all_agy" / "plugins" / "user-guard"),
@@ -234,8 +275,37 @@ jobs:
               assert not (base / "all_opencode" / "commands").exists()
               assert not (base / "all_opencode" / "opencode.json").exists()
               assert not (base / "all_opencode" / ".user-guard-opencode.json").exists()
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+                  env_file.write(f"CI_LIFECYCLE_ROOT={base.name}\n")
+          PY
 
-              import shutil as _shutil
+      - name: 核验缺少 Lean 时的总纲失败与精简安装
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -B -X utf8 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import shutil as _shutil
+          import subprocess
+          import sys
+
+          repo = pathlib.Path.cwd()
+          py = [sys.executable, "-B", "-X", "utf8"]
+          runner = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          base = runner / os.environ["CI_LIFECYCLE_ROOT"]
+          if base.parent != runner or not base.name.startswith("user-guard-ci-") or base.resolve(strict=True) != base:
+              raise RuntimeError("无法核实完整安装步骤留下的隔离目录")
+          try:
+              all_args = [
+                  "--target-dir", str(base / "all_agy" / "plugins" / "user-guard"),
+                  "--codex-home", str(base / "all_codex"),
+                  "--claude-home", str(base / "all_claude"),
+                  "--dsh-home", str(base / "all_dsh"),
+                  "--opencode-home", str(base / "all_opencode"),
+              ]
 
               lean_free_home = base / "lean_free_home"
               lean_free_home.mkdir(parents=True, exist_ok=True)
@@ -266,8 +336,35 @@ jobs:
                   assert (home / "skills/cae-interop/SKILL.md").is_file()
                   assert not (home / "skills/cae-axioms").exists()
                   assert not (home / "skills/cae-writing").exists()
+          finally:
+              _shutil.rmtree(base)
+          PY
 
+      - name: 运行八套单元测试
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -B -X utf8 - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          repo = pathlib.Path.cwd()
+          py = [sys.executable, "-B", "-X", "utf8"]
           subprocess.run([*py, "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=repo, check=True)
+          PY
+
+      - name: 核查工作树无改动
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -B -X utf8 - <<'PY'
+          import pathlib
+          import subprocess
+
+          repo = pathlib.Path.cwd()
           git_status = subprocess.run(["git", "--no-pager", "status", "--porcelain"], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8")
           assert not git_status.stdout.strip(), f"Dirty repo after CI:\n{git_status.stdout}"
           PY

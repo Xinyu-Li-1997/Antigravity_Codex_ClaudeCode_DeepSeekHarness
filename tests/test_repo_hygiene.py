@@ -17,7 +17,16 @@ if str(REPO_ROOT) not in sys.path:
 
 from runtime.l3_meta import charter_check
 
-_IGNORE_DIRS = {".git", "__pycache__", ".timestamps", ".agents", "state", "tmp_handoff"}
+_IGNORE_DIRS = {
+    ".git",
+    "__pycache__",
+    ".timestamps",
+    ".agents",
+    "state",
+    "tmp_handoff",
+    ".integration-evidence",
+    "codex临时计划",
+}
 _ACTIVE_IGNORE_DIRS = _IGNORE_DIRS - {".timestamps"}
 _BINARY_SUFFIXES = {".tsq", ".tsr"}
 _FORBIDDEN_STAGGERED_TERMS: tuple[str, ...] = (
@@ -56,11 +65,18 @@ def _extract_changelog_above_640(md_text: str) -> str:
 
 
 class TestRepoHygiene(unittest.TestCase):
+    def test_ignore_dirs_aligned_with_charter_check(self) -> None:
+        self.assertEqual(charter_check._IGNORE_DIRS, _IGNORE_DIRS)
+        self.assertTrue({".integration-evidence", "tmp_handoff", "codex临时计划"}.issubset(_IGNORE_DIRS))
+        self.assertFalse(charter_check.is_in_ignored_dir(("tmp_handoff",), _IGNORE_DIRS))
+        self.assertTrue(charter_check.is_in_ignored_dir(("tmp_handoff", "note.md"), _IGNORE_DIRS))
+        self.assertTrue(charter_check.is_in_ignored_dir(("tmp_handoff",), _IGNORE_DIRS, is_dir=True))
+
     def test_python_314_baseline_and_syntax(self) -> None:
         self.assertGreaterEqual(sys.version_info[:2], (3, 14), "测试须在 Python 3.14+ 环境下运行")
         py_files = [
             p for p in REPO_ROOT.rglob("*.py")
-            if not any(part in _ACTIVE_IGNORE_DIRS for part in p.relative_to(REPO_ROOT).parts)
+            if p.is_file() and not charter_check.is_in_ignored_dir(p.relative_to(REPO_ROOT).parts, _ACTIVE_IGNORE_DIRS)
         ]
         self.assertGreaterEqual(len(py_files), 40)
         for pf in py_files:
@@ -68,7 +84,8 @@ class TestRepoHygiene(unittest.TestCase):
 
         json_files = [
             p for p in REPO_ROOT.rglob("*.json")
-            if not any(part in _ACTIVE_IGNORE_DIRS for part in p.relative_to(REPO_ROOT).parts)
+            if p.is_file()
+            and not charter_check.is_in_ignored_dir(p.relative_to(REPO_ROOT).parts, _ACTIVE_IGNORE_DIRS)
             and not p.name.endswith(".local.json")
         ]
         for jf in json_files:
@@ -76,7 +93,8 @@ class TestRepoHygiene(unittest.TestCase):
 
         jsonl_files = [
             p for p in REPO_ROOT.rglob("*.jsonl")
-            if not any(part in _ACTIVE_IGNORE_DIRS for part in p.relative_to(REPO_ROOT).parts)
+            if p.is_file()
+            and not charter_check.is_in_ignored_dir(p.relative_to(REPO_ROOT).parts, _ACTIVE_IGNORE_DIRS)
             and not p.name.endswith(".local.jsonl")
         ]
         self.assertGreaterEqual(len(jsonl_files), 10)
@@ -107,7 +125,7 @@ class TestRepoHygiene(unittest.TestCase):
             if not path.is_file():
                 continue
             rel = path.relative_to(REPO_ROOT)
-            if any(part in _ACTIVE_IGNORE_DIRS for part in rel.parts):
+            if charter_check.is_in_ignored_dir(rel.parts, _ACTIVE_IGNORE_DIRS):
                 continue
             if path.suffix.lower() in {".ps1", *_BINARY_SUFFIXES}:
                 continue
@@ -136,7 +154,7 @@ class TestRepoHygiene(unittest.TestCase):
             if not path.is_file():
                 continue
             rel = path.relative_to(REPO_ROOT)
-            if any(part in _IGNORE_DIRS for part in rel.parts):
+            if charter_check.is_in_ignored_dir(rel.parts, _IGNORE_DIRS):
                 continue
             rel_posix = rel.as_posix()
             if rel_posix in _STAGGERED_RULE_DEFINITION_FILES:

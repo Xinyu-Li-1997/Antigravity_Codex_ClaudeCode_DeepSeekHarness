@@ -67,12 +67,16 @@ _detect_upstream_l3_pollution = lexicon_core._detect_upstream_l3_pollution
 _is_logic_root_node = lexicon_core._is_logic_root_node
 _normalize_scan_text = lexicon_core._normalize_scan_text
 _validate_lean_comment_text = lexicon_core._validate_lean_comment_text
+DEFAULT_DOMAIN_SCOPE = lexicon_core.DEFAULT_DOMAIN_SCOPE
 analyze_pair_paths = lexicon_core.analyze_pair_paths
+analyze_scoped_mutex_conflicts = lexicon_core.analyze_scoped_mutex_conflicts
 compute_concept_cid = lexicon_core.compute_concept_cid
 expand_hypothesis_cone = lexicon_core.expand_hypothesis_cone
 find_mutex_conflicts = lexicon_core.find_mutex_conflicts
 load_concepts_raw = lexicon_core.load_concepts_raw
 load_grammar_core = lexicon_core.load_grammar_core
+normalize_domain_scope = lexicon_core.normalize_domain_scope
+query_relation = lexicon_core.query_relation
 segment_definition = lexicon_core.segment_definition
 verify_lexicon = lexicon_core.verify_lexicon
 _normalize_claim_key = case_audit._normalize_claim_key
@@ -923,8 +927,11 @@ def _render_audit_table(
     doc_name: str,
     doc_sha256: str,
     resolved_items: list[dict[str, Any]],
-    used_hyps: list[dict[str, str]],
+    used_hyps: list[dict[str, Any]],
     all_unspecified: list[str],
+    *,
+    has_unbound_prose: bool = False,
+    domain_isolated_pairs: list[dict[str, Any]] | None = None,
 ) -> str:
     lines = [
         "## 前提假设与待定项核对表",
@@ -940,21 +947,41 @@ def _render_audit_table(
         hyps = "、".join(item["inherited_hypotheses_names"]) if item["inherited_hypotheses_names"] else "无（纯逻辑或纯数学结论）"
         unspec = "、".join(item["inherited_unspecified"]) if item["inherited_unspecified"] else "无"
         facet_str = " / ".join(item.get("facets") or [])
+        dscope = str(item.get("domain_scope") or DEFAULT_DOMAIN_SCOPE)
+        scope_tag = f"，域={dscope}" if dscope != DEFAULT_DOMAIN_SCOPE else ""
         lines.append(
-            f"| {item['surface']} | {item['name_zh']}（{facet_str}，Z={item.get('topo_depth', 0)}，{item['cat']}） | `{item['cid']}` | {hyps} | {unspec} |"
+            f"| {item['surface']} | {item['name_zh']}（{facet_str}，Z={item.get('topo_depth', 0)}，{item['cat']}{scope_tag}） | `{item['cid']}` | {hyps} | {unspec} |"
         )
     lines.extend(["", "### 二、汇总声明的可选建模假设", ""])
-    if used_hyps:
-        for h in used_hyps:
-            lines.append(f"- {h['name_zh']}（`{h['cid']}`）")
+    if not resolved_items:
+        lines.append("- 未检出受管词表绑定（未覆盖文本不作无假设背书）。")
     else:
-        lines.append("- 无可选物理或经验建模假设（纯数学推导）。")
+        if has_unbound_prose:
+            lines.append("- 说明：仅针对已绑定受管词条汇总；文档含未绑定文本，不作全文无额外假设背书。")
+        if used_hyps:
+            for h in used_hyps:
+                raw_h_scopes = [str(s) for s in (h.get("domain_scopes") or []) if s]
+                sc_suffix = (
+                    f"（限定子区域：`{', '.join(raw_h_scopes)}`）"
+                    if (raw_h_scopes and DEFAULT_DOMAIN_SCOPE not in raw_h_scopes)
+                    else ""
+                )
+                lines.append(f"- {h['name_zh']}（`{h['cid']}`）{sc_suffix}")
+        else:
+            lines.append("- 已绑定词条不含受管可选建模假设。")
+    for iso in (domain_isolated_pairs or []):
+        lines.append(f"- {iso['isolation_note_zh']}。")
     lines.extend(["", "### 三、尚未给定的待定项清单", ""])
-    if all_unspecified:
-        for u in all_unspecified:
-            lines.append(f"- {u}")
+    if not resolved_items:
+        lines.append("- 未检出受管词表绑定（未覆盖文本不作无待定项背书）。")
     else:
-        lines.append("- 无待定项。")
+        if has_unbound_prose:
+            lines.append("- 说明：仅针对已绑定受管词条汇总；文档含未绑定文本，不作全文无额外待定项背书。")
+        if all_unspecified:
+            for u in all_unspecified:
+                lines.append(f"- {u}")
+        else:
+            lines.append("- 已绑定词条不含受管待定项。")
     lines.append("")
     return "\n".join(lines)
 
@@ -1035,29 +1062,66 @@ def audit_document(
         scope_params: dict[str, Any] = {}
     else:
         scope_params = raw_scope_params or {}
+    scope_default_dscope = DEFAULT_DOMAIN_SCOPE
+    if "domain_scope" in scope:
+        parsed_sd = normalize_domain_scope(scope.get("domain_scope"))
+        if parsed_sd is None:
+            violations.append({"code": "INVALID_DOMAIN_SCOPE", "field": "scope.domain_scope", "value": scope.get("domain_scope")})
+        else:
+            scope_default_dscope = parsed_sd
+
+    def _resolve_hyp_ref_str(hs: str, raw_entry: Any) -> str | None:
+        if hs in by_cid:
+            if by_cid[hs].get("cat") == "H":
+                return hs
+            violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": raw_entry, "reason": "not_category_H"})
+            return None
+        if hs in surface_index:
+            cands_h = surface_index[hs]
+            if len(cands_h) == 1 and by_cid[cands_h[0]].get("cat") == "H":
+                return cands_h[0]
+            violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": raw_entry, "reason": "ambiguous_or_not_H"})
+            return None
+        violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": raw_entry, "reason": "unknown"})
+        return None
+
     scope_hyps: set[str] = set()
+    explicit_scope_hyp_domains: dict[str, set[str]] = {}
     raw_scope_hyps = scope.get("hypotheses")
     if raw_scope_hyps is not None and not isinstance(raw_scope_hyps, list):
         violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "scope.hypotheses", "expected": "list"})
     else:
         for h_ref in raw_scope_hyps or []:
-            if not isinstance(h_ref, str) or not h_ref.strip():
+            if isinstance(h_ref, str):
+                if not h_ref.strip():
+                    violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": h_ref})
+                    continue
+                resolved_h = _resolve_hyp_ref_str(h_ref.strip(), h_ref)
+                if resolved_h is not None:
+                    scope_hyps.add(resolved_h)
+                    for exp_h in expand_hypothesis_cone([resolved_h], closure, by_cid):
+                        explicit_scope_hyp_domains.setdefault(exp_h, set()).add(scope_default_dscope)
+            elif isinstance(h_ref, dict):
+                extra_keys = set(h_ref.keys()) - {"cid", "ref", "hypothesis", "domain_scope"}
+                raw_target = h_ref.get("cid") if "cid" in h_ref else (h_ref.get("ref") if "ref" in h_ref else h_ref.get("hypothesis"))
+                if extra_keys or not isinstance(raw_target, str) or not raw_target.strip():
+                    violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": h_ref})
+                    continue
+                h_dscope = scope_default_dscope
+                if "domain_scope" in h_ref:
+                    parsed_hd = normalize_domain_scope(h_ref.get("domain_scope"))
+                    if parsed_hd is None:
+                        violations.append({"code": "INVALID_DOMAIN_SCOPE", "field": "scope.hypotheses[].domain_scope", "value": h_ref.get("domain_scope")})
+                        continue
+                    h_dscope = parsed_hd
+                resolved_h = _resolve_hyp_ref_str(raw_target.strip(), h_ref)
+                if resolved_h is not None:
+                    scope_hyps.add(resolved_h)
+                    for exp_h in expand_hypothesis_cone([resolved_h], closure, by_cid):
+                        explicit_scope_hyp_domains.setdefault(exp_h, set()).add(h_dscope)
+            else:
                 violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": h_ref})
                 continue
-            hs = h_ref.strip()
-            if hs in by_cid:
-                if by_cid[hs].get("cat") == "H":
-                    scope_hyps.add(hs)
-                else:
-                    violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": hs, "reason": "not_category_H"})
-            elif hs in surface_index:
-                cands_h = surface_index[hs]
-                if len(cands_h) == 1 and by_cid[cands_h[0]].get("cat") == "H":
-                    scope_hyps.add(cands_h[0])
-                else:
-                    violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": hs, "reason": "ambiguous_or_not_H"})
-            else:
-                violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": hs, "reason": "unknown"})
 
     # 传递展开作用域声明的假设锥，确保子假设自动覆盖其父假设并阻断跨层级互斥冲突
     expanded_scope_hyps: set[str] = set(expand_hypothesis_cone(scope_hyps, closure, by_cid))
@@ -1172,6 +1236,15 @@ def audit_document(
                 "actual_surface": text[s:e] if 0 <= s <= e <= len(text) else "",
             })
             continue
+        if "domain_scope" in b:
+            if normalize_domain_scope(b.get("domain_scope")) is None:
+                violations.append({
+                    "code": "INVALID_DOMAIN_SCOPE",
+                    "field": "bindings[].domain_scope",
+                    "span": [s, e],
+                    "value": b.get("domain_scope"),
+                })
+                continue
         bindings_by_span[(s, e)] = b
 
     # 4. 扫描原文中全部受管表面词（全部多义词 + 全部已收录 G3/G5、H 类或携带继承假设的词条表面词）
@@ -1192,8 +1265,10 @@ def audit_document(
     deriv_neg_re = re.compile(r"(?:不可|不能|不得|无法|并不|并非|绝不|严禁)(?:由|从|据|推出|导出|证出|推得)")
     resolved_items: list[dict[str, Any]] = []
     used_hyp_cids: set[str] = set()
+    binding_hyp_domains: dict[str, set[str]] = {}
     used_unspecified: list[str] = []
     consumed_binding_spans: set[tuple[int, int]] = set()
+    covered_prose_spans: list[tuple[int, int]] = []
 
     for cs, ce, surf in _find_non_overlapping_hits(prose_scan_text, managed_surfaces):
         s, e = _to_raw_span(cs, ce)
@@ -1275,10 +1350,16 @@ def audit_document(
                         "span": [s, e],
                     })
 
-        # 检出传递依赖的可选建模假设是否已在作用域声明（含子假设传递展开）
+        # 检出传递依赖的可选建模假设是否已在作用域声明（含子假设传递展开与 domain_scope 分域一致性）
+        eff_dscope = (
+            normalize_domain_scope(binding.get("domain_scope"), default=scope_default_dscope)
+            if (binding is not None and "domain_scope" in binding)
+            else scope_default_dscope
+        ) or scope_default_dscope
         inh_hyps = expand_hypothesis_cone([chosen_cid], closure, by_cid)
         for hcid in inh_hyps:
             used_hyp_cids.add(hcid)
+            binding_hyp_domains.setdefault(hcid, set()).add(eff_dscope)
             if hcid not in expanded_scope_hyps:
                 violations.append({
                     "code": "UNDECLARED_HYPOTHESIS",
@@ -1288,12 +1369,26 @@ def audit_document(
                     "hypothesis_name": by_cid[hcid]["name_zh"],
                     "span": [s, e],
                 })
+            elif hcid in explicit_scope_hyp_domains:
+                allowed_dscopes = explicit_scope_hyp_domains[hcid]
+                if DEFAULT_DOMAIN_SCOPE not in allowed_dscopes and eff_dscope not in allowed_dscopes:
+                    violations.append({
+                        "code": "HYPOTHESIS_DOMAIN_SCOPE_MISMATCH",
+                        "term": surf,
+                        "cid": chosen_cid,
+                        "hypothesis_cid": hcid,
+                        "hypothesis_name": by_cid[hcid]["name_zh"],
+                        "binding_domain_scope": eff_dscope,
+                        "declared_domain_scopes": sorted(allowed_dscopes),
+                        "span": [s, e],
+                    })
 
         inh_unspec = closure[chosen_cid]["inherited_unspecified"]
         for u in inh_unspec:
             if u not in used_unspecified:
                 used_unspecified.append(u)
 
+        covered_prose_spans.append((cs, ce))
         resolved_items.append({
             "surface": surf,
             "span": [s, e],
@@ -1302,6 +1397,7 @@ def audit_document(
             "facets": node.get("facets", []),
             "topo_depth": closure[chosen_cid]["topo_depth"],
             "cat": node["cat"],
+            "domain_scope": eff_dscope,
             "inherited_hypotheses": inh_hyps,
             "inherited_hypotheses_names": [by_cid[h]["name_zh"] for h in inh_hyps],
             "inherited_unspecified": inh_unspec,
@@ -1357,22 +1453,53 @@ def audit_document(
                 "verification_status": vstat,
             })
 
-    for mc in find_mutex_conflicts(expanded_scope_hyps | used_hyp_cids, grammar):
+    combined_hyp_domains: dict[str, set[str]] = {}
+    for h_used, dset in binding_hyp_domains.items():
+        combined_hyp_domains.setdefault(h_used, set()).update(dset)
+    for h_decl, dset in explicit_scope_hyp_domains.items():
+        combined_hyp_domains.setdefault(h_decl, set()).update(dset)
+    for h_unscoped in expanded_scope_hyps:
+        if h_unscoped not in combined_hyp_domains:
+            combined_hyp_domains[h_unscoped] = {scope_default_dscope}
+
+    mutex_conflicts, domain_isolated_pairs = analyze_scoped_mutex_conflicts(combined_hyp_domains, grammar)
+    for mc in mutex_conflicts:
         violations.append({
             "code": "CHAIN_HYPOTHESIS_CONTRADICTION",
             "cid_a": mc["cid_a"],
             "name_a": by_cid[mc["cid_a"]]["name_zh"],
             "cid_b": mc["cid_b"],
             "name_b": by_cid[mc["cid_b"]]["name_zh"],
+            "scopes_a": mc["scopes_a"],
+            "scopes_b": mc["scopes_b"],
+            "overlap_scopes": mc["overlap_scopes"],
             "reason_zh": mc["reason_zh"],
         })
 
+    rem_prose_chars = list(prose_scan_text)
+    for cov_s, cov_e in covered_prose_spans:
+        for k in range(max(0, cov_s), min(len(rem_prose_chars), cov_e)):
+            rem_prose_chars[k] = " "
+    has_unbound_prose = bool(re.search(r"[\u4e00-\u9fffA-Za-z0-9\u0370-\u03ff\u2200-\u22ff]", "".join(rem_prose_chars)))
+
     used_hyps_list = [
-        {"cid": h, "name_zh": by_cid[h]["name_zh"]}
+        {
+            "cid": h,
+            "name_zh": by_cid[h]["name_zh"],
+            "domain_scopes": sorted(combined_hyp_domains.get(h, {DEFAULT_DOMAIN_SCOPE})),
+        }
         for h in sorted(used_hyp_cids)
     ]
     used_unspecified.sort()
-    table_md = _render_audit_table(doc_path.name, doc_sha256, resolved_items, used_hyps_list, used_unspecified)
+    table_md = _render_audit_table(
+        doc_path.name,
+        doc_sha256,
+        resolved_items,
+        used_hyps_list,
+        used_unspecified,
+        has_unbound_prose=has_unbound_prose,
+        domain_isolated_pairs=domain_isolated_pairs,
+    )
 
     return {
         "ok": len(violations) == 0,
@@ -1381,7 +1508,9 @@ def audit_document(
         "violation_count": len(violations),
         "violations": violations,
         "resolved": resolved_items,
+        "has_unbound_prose": has_unbound_prose,
         "used_hypotheses": used_hyps_list,
+        "domain_isolated_mutex_pairs": domain_isolated_pairs,
         "inherited_unspecified": used_unspecified,
         "audit_table_md": table_md,
     }

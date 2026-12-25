@@ -78,6 +78,49 @@ _HOST_BLOCK = re.compile(
     r"codex_internal_context|turn_aborted|developer_instructions|ADDITIONAL_METADATA|"
     r"USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|environment_context)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.I | re.S)
 _METADATA = re.compile(r"(?i)<(?:system_message|environment_context|user_settings_change|additional_metadata)>")
+_FENCED_OR_SKILL_BLOCK_RE = re.compile(
+    r"(```[^\n]*\n[\s\S]*?```)"
+    r"|(?m:^[ \t]*<skill\b[^>]*>(?:"
+    r"\s*<(?:name|path)\b[\s\S]*?(?:</skill\s*>[ \t]*(?:\n|\Z)|\Z)"
+    r"|[ \t]*\n[\s\S]*?\n[ \t]*</skill\s*>[ \t]*(?:\n|\Z)"
+    r"))",
+    re.I,
+)
+_FENCED_OR_CODEX_REPLY_RE = re.compile(
+    r"(```[^\n]*\n[\s\S]*?```)"
+    r"|(?m:^[ \t]*<send_user_message_question_reply>[ \t]*\n?\s*([\s\S]*?)\s*\n?[ \t]*</send_user_message_question_reply>[ \t]*$)",
+    re.I,
+)
+
+
+def _format_codex_question_reply(match: re.Match[str]) -> str:
+    if match.group(1) is not None:
+        return match.group(1)
+    inner = (match.group(2) or "").strip()
+    if not inner:
+        return ""
+    try:
+        parsed = json.loads(inner)
+    except (ValueError, RecursionError):
+        return inner
+    items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    lines: list[str] = []
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            continue
+        question = _text(item.get("question") or item.get("header") or item.get("prompt")).strip()
+        raw_ans = item.get("answer") if "answer" in item else item.get("answers")
+        if isinstance(raw_ans, list):
+            answer = "；".join(str(x).strip() for x in raw_ans if str(x).strip())
+        else:
+            answer = str(raw_ans if raw_ans is not None else "").strip()
+        if not answer:
+            continue
+        if question:
+            lines.append(f"Q{idx}: {question}\nA{idx}: {answer}")
+        else:
+            lines.append(f"A{idx}: {answer}")
+    return "\n".join(lines)
 
 
 def _clean(text, issues=None):
@@ -87,6 +130,11 @@ def _clean(text, issues=None):
     envelope = text.lstrip().startswith("<USER_REQUEST>") and "</USER_REQUEST>" in text
     if envelope:
         text = text.split("<USER_REQUEST>", 1)[1].rsplit("</USER_REQUEST>", 1)[0]
+    low = text.casefold()
+    if "<skill" in low:
+        text = _FENCED_OR_SKILL_BLOCK_RE.sub(lambda m: m.group(1) if m.group(1) is not None else "", text)
+    if "<send_user_message_question_reply" in low:
+        text = _FENCED_OR_CODEX_REPLY_RE.sub(_format_codex_question_reply, text)
     def strip_host(m):
         if not re.search(r"</" + re.escape(m[1]) + r"\s*>\Z", m[0], re.I) and issues is not None:
             issues.append("masked_message")
@@ -105,13 +153,26 @@ def _clean(text, issues=None):
     return text.strip("\n") if text.strip() else ""
 
 
+def _visible_finish_payload(value):
+    """工作流的结构化交付可能同时含可见结论与标为内部的子记录。"""
+    if isinstance(value, dict):
+        return {
+            k: _visible_finish_payload(v) for k, v in value.items()
+            if k.casefold() not in ("analysis", "reasoning", "thinking", "thought")
+            and not (isinstance(v, dict) and _hidden(v))
+        }
+    if isinstance(value, list):
+        return [_visible_finish_payload(v) for v in value if not (isinstance(v, dict) and _hidden(v))]
+    return value
+
+
 def _extract_finish_text(tool_map: dict) -> str:
     """提取子代理显式终态交付工具 finish 的结构化结论（经键值脱敏，不触碰普通文件或命令工具参数）。"""
     fn = _mapping(tool_map.get("function"))
     tname = _text(
         tool_map.get("name") or tool_map.get("tool") or tool_map.get("toolName") or tool_map.get("tool_name") or fn.get("name")
     ).strip().casefold()
-    if tname != "finish":
+    if tname != "finish" or _hidden(tool_map) or _hidden(fn):
         return ""
     raw_args = None
     for container in (tool_map, fn):
@@ -133,6 +194,9 @@ def _extract_finish_text(tool_map: dict) -> str:
         except (ValueError, RecursionError):
             return s[:65536]
     if isinstance(parsed_obj, (dict, list)):
+        if isinstance(parsed_obj, dict) and _hidden(parsed_obj):
+            return ""
+        parsed_obj = _visible_finish_payload(parsed_obj)
         if not parsed_obj:
             return ""
         if isinstance(parsed_obj, dict) and set(parsed_obj.keys()) <= {"response", "result", "summary"} and len(parsed_obj) == 1:
@@ -146,9 +210,50 @@ def _extract_finish_text(tool_map: dict) -> str:
     return ""
 
 
+def _filter_user_content_blocks(raw, *records):
+    """结合 content_item_kinds 与 content_item_metadata.provenance 过滤非用户分块（如 skills.* 注入）。"""
+    kind_lists: list[list] = []
+    has_item_meta = False
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for meta in (
+            record,
+            record.get("metadata"),
+            record.get("internal_chat_message_metadata_passthrough"),
+        ):
+            if not isinstance(meta, dict):
+                continue
+            if "content_item_metadata" in meta:
+                has_item_meta = True
+            if "content_item_kinds" in meta:
+                kinds = meta["content_item_kinds"]
+                if not isinstance(raw, list) or not isinstance(kinds, list) or len(raw) != len(kinds):
+                    return []
+                kind_lists.append(kinds)
+    if not kind_lists:
+        return card_events.user_blocks(raw, *records)
+    kinds_ok = [
+        all(isinstance(kl[i], str) and kl[i].startswith("user") for kl in kind_lists)
+        for i in range(len(raw))
+    ]
+    if not any(kinds_ok):
+        return []
+    if all(kinds_ok):
+        return card_events.user_blocks(raw, *records)
+    if not has_item_meta:
+        return [blk for i, blk in enumerate(raw) if kinds_ok[i]]
+    # 同时存在两类分块标注时，逐项核验 provenance 与 kinds 双重条件。
+    checked = card_events.user_blocks(raw, *records)
+    if not checked:
+        return []
+    allowed_ids = {id(blk) for blk in checked}
+    return [blk for i, blk in enumerate(raw) if kinds_ok[i] and id(blk) in allowed_ids]
+
+
 def _blocks(raw, *user_records):
     if user_records:
-        raw = card_events.user_blocks(raw, *user_records)
+        raw = _filter_user_content_blocks(raw, *user_records)
     if isinstance(raw, str):
         return [("text", raw)]
     if not isinstance(raw, list):
@@ -200,7 +305,7 @@ def _decode(rec, *envelopes):
             if payload.get("type") == "agent_message" and _text(payload.get("message")):
                 return [("assistant", payload["message"])]
             if payload.get("type") == "user_message":
-                raw = card_events.user_blocks(payload.get("message"), rec, payload)
+                raw = _filter_user_content_blocks(payload.get("message"), rec, payload)
                 return [("user", text) for text in card_events.user_texts(raw)]
             return []
         if payload.get('type') in ('function_call', 'custom_tool_call', 'function_call_output', 'custom_tool_call_output'):
@@ -231,6 +336,8 @@ def _decode(rec, *envelopes):
         for tool in tool_list:
             tmap = _mapping(tool)
             fn = _mapping(tmap.get("function"))
+            if _hidden(tmap) or _hidden(fn):
+                continue
             parts.append(("tool", _text(tmap.get("name") or tmap.get("toolName") or tmap.get("tool_name") or fn.get("name"))))
             fin_txt = _extract_finish_text(tmap)
             if fin_txt:
@@ -415,6 +522,7 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
     saw_human_user = False
     non_subagent_fork = False
     cards = card_events.CardTracker(meta.get("sid", ""))
+    seen_inputs = {}
     issue_count = len(issues)
     for row in records:
         # 行读取器遇到损坏或过大的记录时会跳过该行并登记问题，不能再假定两行相邻。
@@ -528,6 +636,21 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
         if stamp:
             meta.setdefault("stamp", stamp)
         branch = card_events.sidechain(row) or card_events.subagent(row)
+        # 先核对会话和排除目录，再跳过同一步重发。重发行不能清除待答的提问。
+        step = row.get("step_index")
+        if isinstance(step, str) and step.strip().isascii() and step.strip().isdigit():
+            step = step.strip().lstrip("0") or "0"
+        elif type(step) is int and step >= 0:
+            step = str(step)
+        else:
+            step = None
+        if step is not None and not branch and (request := card_events.agy_input(row)) and request.role == "user":
+            key = store.digest(step, request.text)
+            if key in seen_inputs:
+                continue
+            if len(seen_inputs) >= 4096:
+                seen_inputs.pop(next(iter(seen_inputs)))
+            seen_inputs[key] = None
         fallback = None if branch else echoes.observe(row)
         try:
             reply = cards.observe(row)
@@ -744,10 +867,18 @@ def project(meta, cfg):
 def _item(cfg, meta, client, key):
     bucket, project_id = project(meta, cfg)
     stamp = meta.get('stamp', '')
-    return {'kind': bucket, 'project': project_id, 'device': cfg['device'], 'side': cfg['side'],
+    source_files = list(
+        dict.fromkeys(
+            x for x in (meta.get('_files') or ([meta['file']] if meta.get('file') else ())) if x
+        )
+    )
+    row = {'kind': bucket, 'project': project_id, 'device': cfg['device'], 'side': cfg['side'],
             '_sources': list(dict.fromkeys(x for x in (
-                meta.get('file'), meta.get('_project_root'), meta.get('cwd'), *meta.get('_directories', ())) if x)),
+                *source_files, meta.get('_project_root'), meta.get('cwd'), *meta.get('_directories', ())) if x)),
             'client': client, 'stamp': stamp, 'month': stamp[:7] or '未知时间', 'key': key}
+    if len(source_files) > 1:
+        row['_source_files'] = source_files
+    return row
 
 
 def session_doc(cfg, meta, client, events, fallback, *, extra_ids=()):
@@ -805,6 +936,55 @@ def _legacy(src, cfg, issues):
 
 
 
+def _receipt_facts(doc: dict) -> list[str]:
+    """分列原始、解析及客户端确认的参数。旧回执的默认批准缺少明确裁定依据。"""
+    explicit = doc.get("review_decision_explicit")
+    if explicit is None:
+        body = _text(doc.get("final_text") or doc.get("summary"))
+        parsed_verdict = store.core.parse_terminal_verdict(body)
+        expected_tok = _text(doc.get("review_decision_token")).strip().upper()
+        explicit = bool(parsed_verdict and (not expected_tok or parsed_verdict == expected_tok))
+    approved = (
+        explicit is True and doc.get("review_decision_token") == "APPROVE"
+        and not doc.get("error_code") and not doc.get("scope_violation") and not doc.get("timed_out")
+        and all(type(rc) is int and rc == 0 for rc in
+                (doc.get("exit_code"), doc.get("process_exit_code", 0)))
+        and (doc.get("verify_exit_code") is None
+             or type(doc["verify_exit_code"]) is int and doc["verify_exit_code"] == 0)
+        and doc.get("rollback_status") in (None, "not_required")
+        and doc.get("cleanup_status") not in ("failed", "missing_conversation_id", "missing_session_id", "pending")
+    )
+    facts = []
+    if doc.get("timed_out") is True:
+        facts.append("任务超时")
+    if doc.get("scope_violation") is True:
+        facts.append("写入越界")
+    for label, key in (
+        ("目标", "target"), ("预设", "preset"), ("结论", "verdict"),
+        ("审查意见", "review_decision_token"), ("错误", "error_code"), ("清理状态", "cleanup_status"),
+        ("回滚状态", "rollback_status"),
+        ("请求模型", "requested_model"), ("请求挡位", "requested_effort"),
+        ("解析模型" if "requested_model" in doc else "请求模型", "actual_model"),
+        ("解析挡位", "effort"), ("确认模型", "confirmed_model"), ("确认挡位", "confirmed_effort"),
+    ):
+        value = _text(doc.get(key)).strip()
+        if not value:
+            continue
+        if key == "review_decision_token" and value == "APPROVE" and explicit is not True:
+            continue
+        if key == "verdict" and value == "review_approved" and not approved:
+            value = "review_unresolved"
+        if key == "verdict" and value in ("accepted_verified", "accepted_pending_review"):
+            verify_rc = doc.get("verify_exit_code")
+            verified = value == "accepted_verified" and type(verify_rc) is int and verify_rc == 0
+            value = "verified_pending_review" if verified else "pending_review"
+        facts.append(f"{label} `{value}`")
+    for label, key in (("进程退出码", "process_exit_code"), ("自检退出码", "verify_exit_code")):
+        if type(doc.get(key)) is int:
+            facts.append(f"{label} `{doc[key]}`")
+    return facts
+
+
 def _project_docs(root, cfg, issues, *, small=False):
     if private_session_tree(root) or any(store.path_is_relative_to(root, p) for p in cfg['exclude']):
         return
@@ -815,14 +995,22 @@ def _project_docs(root, cfg, issues, *, small=False):
     sources = [root / '.cae/project_anchors.md', root / 'project_anchors.md']
     if not small:
         sources.extend(_walk(root / 'handoff', cfg, issues))
-        sources.extend(_walk(root / '.agents/subagent_receipts', cfg, issues))
-        sources.extend(_walk(root / 'state/receipts', cfg, issues))
+        for directory in (root / '.agents/subagent_receipts', root / 'state/receipts'):
+            # 同一基名先检查备用终态文件。不可读的终态必须报告，并继续尝试原文件。
+            sources.extend(sorted(_walk(directory, cfg, issues),
+                                  key=lambda p: not p.name.lower().endswith(".final.json")))
+    terminal = set()
     for p in sources:
         if any(store.path_is_relative_to(p, x) for x in cfg['exclude']):
             continue
         is_receipt = p.is_relative_to(root / '.agents') or p.is_relative_to(root / 'state/receipts')
+        logical_path = p
         if is_receipt:
-            if p.suffix.lower() != '.json':
+            if p.suffix.lower() != '.json' or p.name.lower().endswith(".running.json"):
+                continue
+            if p.name.lower().endswith(".final.json"):
+                logical_path = p.with_suffix("").with_suffix(".json")
+            if logical_path in terminal:
                 continue
         elif p.suffix.lower() not in ('.md', '.txt', '.json', '.csv', '.diff', '.patch'):
             continue
@@ -833,26 +1021,14 @@ def _project_docs(root, cfg, issues, *, small=False):
             text = store.read_bytes(p, store.core.CODEX_META_MAX_LINE_BYTES).decode('utf-8-sig')
             if is_receipt:
                 doc = json.loads(text)
+                if isinstance(doc, dict) and _text(doc.get("status")).casefold() in ("running", "started"):
+                    continue
                 if not isinstance(doc, dict) or not isinstance(doc.get('summary'), str):
                     issues.append('unrecognized_receipt')
                     continue
                 identifier = _text(doc.get("receipt_id"))
                 code = doc.get("exit_code")
-                meta_bits = []
-                for label, fkey in (
-                    ("目标", "target"),
-                    ("预设", "preset"),
-                    ("结论", "verdict"),
-                    ("模型", "confirmed_model"),
-                    ("请求模型", "actual_model"),
-                    ("挡位", "effort"),
-                ):
-                    fval = _text(doc.get(fkey)).strip()
-                    if fval and (fkey != "actual_model" or not _text(doc.get("confirmed_model")).strip()):
-                        meta_bits.append(f"{label} `{fval}`")
-                vrc = doc.get("verify_exit_code")
-                if type(vrc) is int:
-                    meta_bits.append(f"自检退出码 `{vrc}`")
+                meta_bits = _receipt_facts(doc)
                 detail_body = doc["summary"]
                 inline_final = doc.get("final_text")
                 if isinstance(inline_final, str):
@@ -874,11 +1050,13 @@ def _project_docs(root, cfg, issues, *, small=False):
                     text = json.dumps(store.scrub(json.loads(text)), ensure_ascii=False, indent=2)
                 stamp = ''
             section = '回执' if is_receipt else '交接'
-            key = store.digest(section, str(p.relative_to(root)))
+            key = store.digest(section, str(logical_path.relative_to(root)))
             item = _item(cfg, {"cwd": str(root), "stamp": stamp, "file": str(p)}, section, key)
             body = f"# {section} {key}\n\n{text}\n"
             # JSON 的键和值已逐项脱敏。对序列化结果再替换整段键值会破坏对象结构。
             yield item, body if not is_receipt and p.suffix.lower() == ".json" else store.redact(body, [identifier])
+            if is_receipt:
+                terminal.add(logical_path)
         except _SAFE_FAILURES:
             issues.append("unreadable_project_document")
 
@@ -1003,77 +1181,121 @@ def _sql_message_fields(value, default_role=None):
     return True
 
 
-_SQL_ROLES = {"userMessage":"user", "agentMessage":"assistant", "user":"user", "human":"user",
-              "user_message":"user", "usermessage":"user", "user_input":"user"}
-_SQL_VISIBLE = (*_SQL_ROLES, "message", "response_item", "event_msg")
+_SQL_ROLES = {"userMessage": "user", "agentMessage": "assistant", "user": "user", "human": "user",
+              "user_message": "user", "usermessage": "user", "user_input": "user",
+              "assistant": "assistant", "model": "assistant", "agent_message": "assistant"}
+_SQL_ROLES_CF = {k.casefold(): v for k, v in _SQL_ROLES.items()}
+_SQL_VISIBLE_CF = frozenset({*_SQL_ROLES_CF, "message", "response_item", "event_msg"})
 
 
-def _sql_rows(con, table, keys, sid_col, order, sid, issues, *, echoes=None):
+def _sql_role_for(tag) -> str | None:
+    return _SQL_ROLES_CF.get(tag.casefold()) if isinstance(tag, str) and tag else None
+
+
+def _sql_is_visible_tag(tag) -> bool:
+    return isinstance(tag, str) and tag.casefold() in _SQL_VISIBLE_CF
+
+
+def _sql_rows(
+    con,
+    table,
+    keys,
+    sid_col,
+    order,
+    sid,
+    issues,
+    *,
+    echoes=None,
+    logical_sid=None,
+    is_oversize=False,
+    journal_path: Path | None = None,
+):
     q = store.core.quote_sqlite_ident
     fields = ",".join(map(card_events.UserEchoes.sql_column, keys))
     where = f" WHERE {q(sid_col)} COLLATE BINARY=?" if sid_col else ""
     query = f"SELECT {fields} FROM {q(table)}{where} ORDER BY {order}"
     echoes = echoes or card_events.UserEchoes()
-    for row in con.execute(query, (sid,) if sid_col else ()):
-        value = dict(zip(keys, row))
-        kind = value.get("item_type")
-        if _hidden(value) or card_events.sidechain(value):
-            echoes.mask_sql(kind or value.get("role"))
-            continue
-        if kind and kind not in _SQL_VISIBLE:
-            continue
-        if "item_json" in value:
-            try:
-                parsed = json.loads(value.pop("item_json"))
-            except (ValueError, TypeError, RecursionError):
-                parsed = None
-            if not isinstance(parsed, dict):
+    eff_logical_sid = logical_sid or sid
+    cursor = con.execute(query, (sid,) if sid_col else ())
+    while True:
+        batch = cursor.fetchmany(256) if is_oversize else cursor.fetchall()
+        if not batch:
+            break
+        if is_oversize and journal_path is not None:
+            store.core._check_sqlite_journal(journal_path, allow_zero_nlink=False)
+        for row in batch:
+            value = dict(zip(keys, row))
+            kind = value.get("item_type")
+            if _hidden(value) or card_events.sidechain(value):
+                echoes.mask_sql(kind or value.get("role"))
+                continue
+            if kind and not _sql_is_visible_tag(kind):
+                continue
+            if "item_json" in value:
+                try:
+                    parsed = json.loads(value.pop("item_json"))
+                except (ValueError, TypeError, RecursionError):
+                    parsed = None
+                if not isinstance(parsed, dict):
+                    echoes.mask_sql(kind)
+                    issues.append("invalid_sqlite_message")
+                    continue
+                if _hidden(parsed) or card_events.sidechain(parsed):
+                    echoes.mask_sql(kind or parsed.get("type") or parsed.get("role"))
+                    continue
+                directory = _sql_directory(value, parsed)
+                echoes.bind_sql_origin(parsed, value)
+                if value.get("sender") is not None:
+                    parsed["_echo_columns"]["sender"] = value["sender"]
+                for key in echoes.sql_fields:
+                    if key not in ("role", "source", "author") or value.get(key) is None:
+                        value.pop(key, None)
+                value.update(parsed)
+            else:
+                directory = _sql_directory(value)
+            if value.get("type") is None:
+                value["type"] = kind
+            tag = value["type"]
+            if tag and not _sql_is_visible_tag(tag):
                 echoes.mask_sql(kind)
-                issues.append("invalid_sqlite_message")
                 continue
-            if _hidden(parsed) or card_events.sidechain(parsed):
-                echoes.mask_sql(kind or parsed.get("type") or parsed.get("role"))
+            expected = "user" if table in ("user_prompts", "prompts") else _sql_role_for(kind)
+            typed = _sql_role_for(tag)
+            if (expected and typed and expected != typed) or not _sql_message_fields(value, expected or typed):
+                echoes.mask_sql(kind or tag or value.get("role"))
                 continue
-            directory = _sql_directory(value, parsed)
-            echoes.bind_sql_origin(parsed, value)
-            if value.get("sender") is not None:
-                parsed["_echo_columns"]["sender"] = value["sender"]
-            for key in echoes.sql_fields:
-                if key not in ("role", "source", "author") or value.get(key) is None:
-                    value.pop(key, None)
-            value.update(parsed)
-        else:
-            directory = _sql_directory(value)
-        if value.get("type") is None:
-            value["type"] = kind
-        tag = value["type"]
-        if tag and tag not in _SQL_VISIBLE:
-            echoes.mask_sql(kind)
-            continue
-        expected = "user" if table in ("user_prompts", "prompts") else _SQL_ROLES.get(kind)
-        typed = _SQL_ROLES.get(tag)
-        if (expected and typed and expected != typed) or not _sql_message_fields(value, expected or typed):
-            echoes.mask_sql(kind or tag or value.get("role"))
-            continue
-        if directory:
-            value["cwd"] = directory
-        try:
-            declared = card_events.declared_session_id(value)
-        except ValueError:
-            issues.append("mixed_session")
-            continue
-        if sid and declared and declared != sid:
-            issues.append("mixed_session")
-            continue
-        yield value
+            if directory:
+                value["cwd"] = directory
+            try:
+                declared = card_events.declared_session_id(value)
+            except ValueError:
+                issues.append("mixed_session")
+                continue
+            if sid and declared and declared not in (sid, eff_logical_sid):
+                issues.append("mixed_session")
+                continue
+            if eff_logical_sid and eff_logical_sid != sid:
+                for skey in ("thread_id", "threadId", "session_id", "sessionId"):
+                    if value.get(skey) == sid:
+                        value[skey] = eff_logical_sid
+            yield value
 
 
-def _sql_group(rows, sid, db, cfg, issues, reference, *, echoes=None):
+def _sql_group(rows, sid, db, cfg, issues, reference, *, echoes=None, thread_hint: dict | None = None):
     counts = collections.Counter(reference["counts"]) if reference else collections.Counter()
     suppressed = set(reference.get("suppressed", ())) if reference else set()
     meta = {"sid": sid, "file": str(db)}
-    data, size, day = {}, 0, ""
     missing = bool(reference and "_previous_scope" in reference)
+    if not missing and thread_hint:
+        for hkey in ("cwd", "branch", "remote"):
+            hval = _text(thread_hint.get(hkey)).strip()
+            if hval:
+                meta.setdefault(hkey, hval)
+                if hkey == "cwd":
+                    meta.setdefault("_directories", {})[os.path.normpath(hval)] = None
+        if thread_hint.get("subagent"):
+            meta["subagent"] = True
+    data, size, day = {}, 0, ""
     if missing:
         cfg.setdefault("_missing_sql_sessions", set()).add(store.digest("session", "codex", sid, ""))
     origin = None
@@ -1097,7 +1319,7 @@ def _sql_group(rows, sid, db, cfg, issues, reference, *, echoes=None):
         if size > store.MAX_DOCUMENT:
             raise ValueError("oversize_session")
         data.setdefault(day, []).append(event)
-    if not data or meta.get("_denied"):
+    if not data or meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
         return
     if missing:
         meta.pop("cwd", None)
@@ -1135,58 +1357,308 @@ def _sql_group(rows, sid, db, cfg, issues, reference, *, echoes=None):
         yield item, doc
 
 
-def _sql_layouts(con, db, issues):
+_CODEX_ROLLOUT_NAME_RE = re.compile(
+    r"^rollout-(\d{4}-\d{2}-\d{2}(?:T\d{2}-\d{2}-\d{2}(?:\.\d+)?)?)-(.+)$",
+    re.I,
+)
+_CODEX_ROLLOUT_SUFFIXES = (".jsonl.zst", ".jsonl.zstd", ".jsonl", ".zst", ".zstd")
+_CODEX_SID_TOKEN_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.-]{7,127}$")
+_CODEX_STATE_DB_RE = re.compile(r"^state_(\d+)\.sqlite$", re.I)
+_CODEX_HISTORY_DB_RE = re.compile(r"^thread_history_(\d+)\.sqlite$", re.I)
+
+
+def _strip_rollout_suffix(name: str) -> str | None:
+    low = name.casefold()
+    for sfx in _CODEX_ROLLOUT_SUFFIXES:
+        if low.endswith(sfx):
+            return name[: -len(sfx)]
+    return None
+
+
+def _parse_codex_rollout_stem(name: str) -> tuple[str, str, str] | None:
+    """解析 Codex rollout 文件名，返回 (不含扩展名的完整 stem, rollout 时间戳串, 会话或分片尾段)。"""
+    stem = _strip_rollout_suffix(name)
+    if not stem or not stem.casefold().startswith("rollout-"):
+        return None
+    m = _CODEX_ROLLOUT_NAME_RE.match(stem)
+    if m:
+        return stem, m.group(1), m.group(2)
+    return stem, "", stem[len("rollout-"):]
+
+
+def _extract_epoch_for_sid(rest: str, base_sid: str) -> str:
+    if base_sid and rest.startswith(base_sid + "_"):
+        ep = rest[len(base_sid) + 1 :]
+        return ep.strip() if ep and ep.strip() == ep else ""
+    return ""
+
+
+def _clean_db_fs_path_str(raw) -> str:
+    s = _text(raw).strip()
+    if not s or "\x00" in s:
+        return ""
+    return str(store.core.strip_win_extended_drive(Path(s)))
+
+
+def _discover_codex_sqlite_files(codex_dir: Path) -> list[Path]:
+    """按版本号降序发现 thread_history_*.sqlite 与 state_*.sqlite；仅当顶层旧版 codex.db 实际存在时兼容读取。"""
+    fs_dir = store.core.win_fs_path(codex_dir)
+    if not os.path.lexists(fs_dir) or not fs_dir.is_dir():
+        return []
+    hist_dbs: list[tuple[int, Path]] = []
+    state_dbs: list[tuple[int, Path]] = []
+    try:
+        entries = list(fs_dir.iterdir())
+    except OSError:
+        return []
+    legacy_db: Path | None = None
+    for entry in entries:
+        clean = store.core.strip_win_extended_drive(entry)
+        m_hist = _CODEX_HISTORY_DB_RE.match(clean.name)
+        if m_hist:
+            hist_dbs.append((int(m_hist.group(1), 10), clean))
+            continue
+        m_st = _CODEX_STATE_DB_RE.match(clean.name)
+        if m_st:
+            state_dbs.append((int(m_st.group(1), 10), clean))
+            continue
+        if clean.name.casefold() == "codex.db":
+            legacy_db = clean
+    hist_dbs.sort(key=lambda pair: pair[0], reverse=True)
+    state_dbs.sort(key=lambda pair: pair[0], reverse=True)
+    found = [p for _, p in hist_dbs]
+    if legacy_db is not None:
+        found.append(legacy_db)
+    found.extend(p for _, p in state_dbs)
+    return found
+
+
+def _read_threads_table_into(con, threads_meta: dict[str, dict], epoch_to_sid: dict[str, str], path_to_sid: dict[str, str]) -> None:
+    q = store.core.quote_sqlite_ident
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND rootpage>0")}
+    if "threads" not in tables:
+        return
+    tcols = {r[1] for r in con.execute(f"PRAGMA table_info({q('threads')})")}
+    if "id" not in tcols:
+        return
+    want = [
+        c for c in ("id", "rollout_path", "cwd", "git_branch", "git_origin_url", "thread_source")
+        if c in tcols
+    ]
+    for row in con.execute(f"SELECT {','.join(q(c) for c in want)} FROM {q('threads')}"):
+        rec = dict(zip(want, row))
+        tid = _text(rec.get("id")).strip()
+        if not tid:
+            continue
+        cwd_clean = _clean_db_fs_path_str(rec.get("cwd"))
+        rpath_clean = _clean_db_fs_path_str(rec.get("rollout_path"))
+        info = threads_meta.setdefault(tid, {"sid": tid})
+        if cwd_clean:
+            info.setdefault("cwd", cwd_clean)
+        branch = _text(rec.get("git_branch")).strip()
+        if branch:
+            info.setdefault("branch", branch)
+        remote = _text(rec.get("git_origin_url")).strip()
+        if remote:
+            info.setdefault("remote", remote)
+        if _text(rec.get("thread_source")).strip().casefold() == "subagent":
+            info["subagent"] = True
+        if rpath_clean:
+            rp = Path(os.path.normpath(rpath_clean))
+            path_to_sid.setdefault(os.path.normcase(str(rp)), tid)
+            for zext in (".zst", ".zstd"):
+                path_to_sid.setdefault(os.path.normcase(str(rp) + zext), tid)
+            parsed_stem = _parse_codex_rollout_stem(rp.name)
+            if parsed_stem is not None:
+                ep = _extract_epoch_for_sid(parsed_stem[2], tid)
+                if ep:
+                    epoch_to_sid.setdefault(ep, tid)
+                    threads_meta.setdefault(ep, dict(info))
+
+
+def _load_codex_threads_index(codex_dir: Path, cfg: dict) -> tuple[dict[str, dict], dict[str, str], dict[str, str]]:
+    """从 state_*.sqlite（及含 threads 表的库）只读提取线程工作目录与 <sid>_<epoch_id> 分片关联表。"""
+    threads_meta: dict[str, dict] = {}
+    epoch_to_sid: dict[str, str] = {}
+    path_to_sid: dict[str, str] = {}
+    codex_dir = store.policy_path(codex_dir)
+    if private_session_tree(codex_dir):
+        return threads_meta, epoch_to_sid, path_to_sid
+    ext_state = cfg.get("_ext_snap_state")
+    ext_ws = (ext_state / ".ext-sqlite-snap") if isinstance(ext_state, Path) else None
+    for db in _discover_codex_sqlite_files(codex_dir):
+        if not (_CODEX_STATE_DB_RE.match(db.name) or _CODEX_HISTORY_DB_RE.match(db.name)):
+            continue
+        paths = [db.with_name(db.name + ext) for ext in ("", "-wal", "-shm", "-journal")]
+        if any(store.path_is_relative_to(p, x) for p in paths for x in cfg["exclude"]):
+            continue
+        try:
+            if not os.path.lexists(store.core.win_fs_path(store.safe_path(db))):
+                continue
+            with store.open_external_sqlite(
+                db,
+                workspace_dir=ext_ws,
+                state=ext_state,
+                cfg=cfg,
+                side=cfg.get("_sync_side") or cfg.get("side"),
+                scheduled=bool(cfg.get("_scheduled", False)),
+                in_memory_if_clean=bool(cfg.get("_ext_dry", False)),
+                allow_oversize_readonly=True,
+                warnings_out=cfg.get("_storage_warnings"),
+            ) as con:
+                _read_threads_table_into(con, threads_meta, epoch_to_sid, path_to_sid)
+        except (store.StorageBudgetError, *_SAFE_FAILURES):
+            continue
+    return threads_meta, epoch_to_sid, path_to_sid
+
+
+def _sql_table_indexed_lead_cols(con, table: str, info_rows: list) -> set[str]:
+    q = store.core.quote_sqlite_ident
+    indexed: set[str] = {r[1] for r in info_rows if r[5] == 1}
+    for idx_row in con.execute(f"PRAGMA index_list({q(table)})"):
+        if len(idx_row) >= 5 and idx_row[4]:
+            continue
+        idx_name = idx_row[1]
+        if not isinstance(idx_name, str) or not idx_name:
+            continue
+        idx_cols = list(con.execute(f"PRAGMA index_info({q(idx_name)})"))
+        if idx_cols and isinstance(idx_cols[0][2], str):
+            indexed.add(idx_cols[0][2])
+    return indexed
+
+
+def _sql_layouts(con, db, issues, *, is_oversize=False):
     """恢复与归档共用表优先级、会话键和列白名单。不从视图或虚拟表取正文。"""
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND rootpage>0")}
     candidates = ("thread_items", "messages", "user_prompts", "prompts")
-    if not tables.intersection(candidates) and db.name != "state_5.sqlite":
+    is_state_db = bool(_CODEX_STATE_DB_RE.match(db.name))
+    if not tables.intersection(candidates) and not (is_state_db and "threads" in tables):
         issues.append("unsupported_sqlite")
     q = store.core.quote_sqlite_ident
     for table in candidates:
         if table not in tables:
             continue
-        columns = {r[1] for r in con.execute(f"PRAGMA table_info({q(table)})")}
+        info_rows = list(con.execute(f"PRAGMA table_info({q(table)})"))
+        columns = {r[1] for r in info_rows}
         sid_col = next((x for x in ("thread_id", "session_id") if x in columns), None)
         has_prompt = table in ("user_prompts", "prompts") and columns.intersection({"prompt", "content", "text"})
         plain = columns.intersection({"role", "sender"}) and columns.intersection({"content", "text", "body"})
         if not sid_col or not ("item_json" in columns or plain or has_prompt):
             issues.append("unsupported_sqlite")
             continue
+        if is_oversize and sid_col not in _sql_table_indexed_lead_cols(con, table, info_rows):
+            issues.append("sqlite_oversize")
+            continue
         keys = [k for k in ("item_json", "item_type", "role", "sender", "content", "prompt", "text", "body",
                             "cwd", "project_path", "workspacePath", "created_at_ms", "timestamp", "session_id", "thread_id",
                             "hidden", "isHidden", "isMeta", "isCompactSummary", "isSidechain", "thought", "visible",
                             "visibility", "channel", "source", "author") if k in columns]
         keys.extend(k for k in card_events.UserEchoes.sql_fields if k in columns and k not in keys)
-        order = ",".join(q(k) for k in ("rollout_ordinal", "created_at_ms", "timestamp") if k in columns) or "rowid"
+        order_cols = [q(k) for k in ("rollout_ordinal", "created_at_ms", "timestamp") if k in columns]
+        if is_oversize and order_cols:
+            order = order_cols[0]
+        else:
+            order = ",".join(order_cols) or "rowid"
         yield table, keys, sid_col, order
 
 
-def _sql_documents(con, db, cfg, issues, seen):
+def _iter_distinct_sql_sids(con, table: str, sid_col: str, *, is_oversize: bool):
     q = store.core.quote_sqlite_ident
+    if not is_oversize:
+        for (sid,) in con.execute(f"SELECT DISTINCT {q(sid_col)} COLLATE BINARY FROM {q(table)}"):
+            yield sid
+        return
+    if con.execute(
+        f"SELECT 1 FROM {q(table)} WHERE {q(sid_col)} IS NULL OR {q(sid_col)} COLLATE BINARY = '' LIMIT 1"
+    ).fetchone():
+        yield ""
+    last_sid = ""
+    step_sql = (
+        f"SELECT {q(sid_col)} FROM {q(table)} "
+        f"WHERE {q(sid_col)} IS NOT NULL AND {q(sid_col)} COLLATE BINARY > ? "
+        f"ORDER BY {q(sid_col)} COLLATE BINARY ASC LIMIT 1"
+    )
+    while True:
+        row = con.execute(step_sql, (last_sid,)).fetchone()
+        if row is None:
+            break
+        cur_sid = row[0]
+        yield cur_sid
+        if not isinstance(cur_sid, str) or cur_sid <= last_sid:
+            break
+        last_sid = cur_sid
+
+
+def _sql_documents(
+    con,
+    db,
+    cfg,
+    issues,
+    seen,
+    *,
+    is_oversize=False,
+    threads_meta: dict[str, dict] | None = None,
+    epoch_to_sid: dict[str, str] | None = None,
+):
     restricted = _restricted_sql(cfg)
     claimed = set()
-    for table, keys, sid_col, order in _sql_layouts(con, db, issues):
-        for (sid,) in con.execute(f"SELECT DISTINCT {q(sid_col)} COLLATE BINARY FROM {q(table)}"):
-            if not _text(sid):
+    journal_path = db.with_name(db.name + "-journal") if is_oversize else None
+    for table, keys, sid_col, order in _sql_layouts(con, db, issues, is_oversize=is_oversize):
+        for raw_sid in _iter_distinct_sql_sids(con, table, sid_col, is_oversize=is_oversize):
+            if not _text(raw_sid):
                 issues.append("invalid_sqlite_session")
                 continue
             # 按会话选择最高优先级的表。已屏蔽或读取失败的会话不能由旧表补回。
-            if sid in claimed:
+            if raw_sid in claimed:
                 continue
-            claimed.add(sid)
-            identity = store.digest("codex", sid)
-            if identity in seen and seen[identity] is None:
+            claimed.add(raw_sid)
+            logical_sid = (epoch_to_sid or {}).get(raw_sid, raw_sid)
+            raw_identity = store.digest("codex", raw_sid)
+            logical_identity = store.digest("codex", logical_sid)
+            if (raw_identity in seen and seen[raw_identity] is None) or (
+                logical_identity in seen and seen[logical_identity] is None
+            ):
                 continue
-            reference = seen.get(identity)
+            tmeta = (threads_meta or {}).get(raw_sid) or (threads_meta or {}).get(logical_sid) or {}
+            if tmeta.get("cwd") and _denied_cwd([tmeta["cwd"]], cfg["exclude"]):
+                continue
+            if tmeta.get("subagent"):
+                continue
+            reference = seen.get(raw_identity) if raw_identity in seen else seen.get(logical_identity)
             # 仅有已屏蔽回显的转录不提供课题归属，不能扩大有排除规则时的可读范围。
             if restricted and (reference is None or not reference.get("scope")):
                 issues.append("sql_unmapped_omitted")
                 continue
             echoes = card_events.UserEchoes()
-            rows = _sql_rows(con, table, keys, sid_col, order, sid, issues, echoes=echoes)
+            rows = _sql_rows(
+                con,
+                table,
+                keys,
+                sid_col,
+                order,
+                raw_sid,
+                issues,
+                echoes=echoes,
+                logical_sid=logical_sid,
+                is_oversize=is_oversize,
+                journal_path=journal_path,
+            )
             try:
-                yield from _sql_group(rows, sid, db, cfg, issues, reference, echoes=echoes)
+                yield from _sql_group(
+                    rows,
+                    logical_sid,
+                    db,
+                    cfg,
+                    issues,
+                    reference,
+                    echoes=echoes,
+                    thread_hint=tmeta,
+                )
             except _SAFE_FAILURES as error:
+                if is_oversize and isinstance(error, ValueError) and (
+                    "回滚日志" in str(error) or str(error) == "sqlite_pending_journal"
+                ):
+                    raise
                 # 局部异常不能中断其他会话，也不在公开报告中附带敏感的 SQLite 内容。
                 cause = str(error)
                 issues.append("sqlite_" + cause if cause in {"unsafe_text", "oversize_session",
@@ -1197,25 +1669,32 @@ def _sql_documents(con, db, cfg, issues, seen):
 def _classify_external_sqlite_issue(error: Exception) -> str:
     if reason := _space_failure(error):
         raise store.StorageBudgetError(reason) from error
+    if isinstance(error, sqlite3.OperationalError) and store._classify_sqlite_error(error) == "index_busy":
+        return "sqlite_busy"
     code = str(error)
     if "超出体积上限" in code:
         return "sqlite_oversize"
     if "身份变化" in code:
         return "sqlite_source_changed"
+    if "回滚日志" in code:
+        return "sqlite_pending_journal"
     if code in {"sqlite_source_changed", "sqlite_oversize", "sqlite_pending_journal", "sqlite_invalid_wal",
-                "sqlite_integrity", "sqlite_preview_requires_snapshot"}:
+                "sqlite_integrity", "sqlite_preview_requires_snapshot", "sqlite_busy"}:
         return code
     return "unreadable_sqlite"
 
 
-def _sql_sessions(codex, cfg, issues, seen=None):
-    """经 L0 只读快照原语在私有临时副本读取 Codex 已提交消息，不在源库创建日志、索引或锁。"""
+def _sql_sessions(codex, cfg, issues, seen=None, *, threads_index=None):
+    """经 L0 只读快照（或超阈值受限只读 URI 游标）读取 Codex 已提交消息，不在源库创建日志、索引或锁。"""
     codex = store.policy_path(codex)
     if private_session_tree(codex):
         return
-    for name in ("thread_history_1.sqlite", "codex.db", "state_5.sqlite"):
-        db = codex / name
-        paths = [db.with_name(name + ext) for ext in ("", "-wal", "-shm", "-journal")]
+    if threads_index is not None:
+        threads_meta, epoch_to_sid, _ = threads_index
+    else:
+        threads_meta, epoch_to_sid, _ = _load_codex_threads_index(codex, cfg)
+    for db in _discover_codex_sqlite_files(codex):
+        paths = [db.with_name(db.name + ext) for ext in ("", "-wal", "-shm", "-journal")]
         if any(store.path_is_relative_to(p, x) for p in paths for x in cfg["exclude"]):
             continue
         try:
@@ -1223,6 +1702,7 @@ def _sql_sessions(codex, cfg, issues, seen=None):
                 continue
             ext_state = cfg.get("_ext_snap_state")
             ext_ws = (ext_state / ".ext-sqlite-snap") if isinstance(ext_state, Path) else None
+            open_meta: dict = {}
             with store.open_external_sqlite(
                 db,
                 workspace_dir=ext_ws,
@@ -1231,9 +1711,21 @@ def _sql_sessions(codex, cfg, issues, seen=None):
                 side=cfg.get("_sync_side") or cfg.get("side"),
                 scheduled=bool(cfg.get("_scheduled", False)),
                 in_memory_if_clean=bool(cfg.get("_ext_dry", False)),
+                allow_oversize_readonly=True,
+                meta_out=open_meta,
                 warnings_out=cfg.get("_storage_warnings"),
             ) as con:
-                yield from _sql_documents(con, db, cfg, issues, seen or {})
+                _read_threads_table_into(con, threads_meta, epoch_to_sid, {})
+                yield from _sql_documents(
+                    con,
+                    db,
+                    cfg,
+                    issues,
+                    seen or {},
+                    is_oversize=bool(open_meta.get("oversize")),
+                    threads_meta=threads_meta,
+                    epoch_to_sid=epoch_to_sid,
+                )
         except store.StorageBudgetError:
             raise
         except _SAFE_FAILURES as error:
@@ -1822,6 +2314,9 @@ def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
             raise ValueError("oversize_session")
         day = event[2][:10] or day or meta.get('stamp', '')[:10]
         sessions.setdefault(day, []).append(event)
+    if (cfg.get("_require_origin") and not meta.get("_project_root")
+            and not any(Path(p).is_absolute() for p in meta.get("_directories", ()))):
+        meta["_denied"] = True
     if meta.get("_denied"):
         # 旧暂存可能没有记录嵌套的目录字段，按本次复查的原件路径补充排除。
         cfg.setdefault("_denied_sources", set()).add(Path(os.path.normpath(path)))
@@ -1927,9 +2422,6 @@ def _project_moves(cfg, meta, item, text, previous):
         moves[old] = proposal if moves.get(old, proposal) == proposal else None
 
 
-_AGY_BRAIN_PLAN_FILES = ("implementation_plan.md", "task.md", "walkthrough.md")
-
-
 def _agy_brain_session_dir(path: Path, client: str) -> Path | None:
     if client != "antigravity" or ".system_generated" not in path.parts:
         return None
@@ -1947,7 +2439,7 @@ def _agy_brain_plan_stat_sig(path: Path, cfg: dict, client: str) -> list:
     if bdir is None or any(store.path_is_relative_to(bdir, x) for x in cfg["exclude"]):
         return []
     sigs = []
-    for pname in _AGY_BRAIN_PLAN_FILES:
+    for pname in store.AGY_BRAIN_PLAN_FILES:
         cand = bdir / pname
         if any(store.path_is_relative_to(cand, x) for x in cfg["exclude"]):
             continue
@@ -1955,7 +2447,7 @@ def _agy_brain_plan_stat_sig(path: Path, cfg: dict, client: str) -> list:
             if store.core.is_safe_local_path(cand) and not store.core.is_reparse_or_link(cand):
                 st = store.core.win_fs_path(cand).lstat()
                 if store.stat.S_ISREG(st.st_mode) and 0 < st.st_size <= store.core.CODEX_META_MAX_LINE_BYTES:
-                    sigs.append([pname, int(st.st_size), int(st.st_mtime_ns)])
+                    sigs.append([pname, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
         except OSError:
             continue
     return sigs
@@ -1966,7 +2458,7 @@ def _agy_brain_plan_docs(path: Path, cfg: dict, client: str, meta: dict, issues:
     if bdir is None or any(store.path_is_relative_to(bdir, x) for x in cfg["exclude"]):
         return
     sid = meta.get("sid") or bdir.name
-    for pname in _AGY_BRAIN_PLAN_FILES:
+    for pname in store.AGY_BRAIN_PLAN_FILES:
         cand = bdir / pname
         if any(store.path_is_relative_to(cand, x) for x in cfg["exclude"]):
             continue
@@ -1991,6 +2483,384 @@ def _agy_brain_plan_docs(path: Path, cfg: dict, client: str, meta: dict, issues:
             issues.append("unreadable_project_document")
 
 
+def _probe_codex_rollout_header(path: Path, decompress) -> dict:
+    """有界读取 Codex rollout 首行元数据（同时支持 .jsonl 与 .jsonl.zst/.zstd），零整文件解压。"""
+    info = {
+        "sid": "",
+        "base_tid": "",
+        "ordinal": 0,
+        "meta_ts": "",
+        "has_history_base": False,
+    }
+    try:
+        suffix = path.suffix.casefold()
+        if suffix in (".zst", ".zstd"):
+            probe_issues: list[str] = []
+            gen = decompress(path, probe_issues)
+            try:
+                first_raw = next(gen, None)
+            finally:
+                gen.close()
+        else:
+            first_raw = store.core.read_bounded_first_line(path)
+        if not first_raw or not first_raw.strip():
+            return info
+        obj = json.loads(first_raw)
+        if not isinstance(obj, dict) or obj.get("type") != "session_meta":
+            return info
+        pay = _mapping(obj.get("payload"))
+        info["sid"] = _text(pay.get("id")).strip()
+        if type(obj.get("ordinal")) is int and obj["ordinal"] >= 0:
+            info["ordinal"] = obj["ordinal"]
+        info["meta_ts"] = _time(pay.get("timestamp") or obj.get("timestamp"))
+        hbase = _mapping(pay.get("history_base"))
+        if hbase:
+            info["has_history_base"] = True
+            info["base_tid"] = _text(hbase.get("thread_id")).strip()
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        pass
+    return info
+
+
+def _group_codex_rollout_shards(
+    raw_items: list[tuple[str, Path, dict]],
+    decompress,
+    path_to_sid: dict[str, str],
+    epoch_to_sid: dict[str, str],
+) -> list[list[dict]]:
+    """将扫描到的转录按单文件或同逻辑会话 Codex 多分片序列分组，保留同 stem 副本独立冲突校验。"""
+    codex_indices = [
+        idx for idx, (client, path, _) in enumerate(raw_items)
+        if client == "codex" and _parse_codex_rollout_stem(path.name) is not None
+    ]
+    if len(codex_indices) < 2 and not any("_" in raw_items[i][1].name for i in codex_indices):
+        return [[{"client": c, "path": p, "meta": m, "epoch_id": "", "logical_sid": ""}] for c, p, m in raw_items]
+
+    probed: dict[int, dict] = {}
+    known_sids: set[str] = set(path_to_sid.values()) | set(epoch_to_sid.values())
+    for idx in codex_indices:
+        _, path, _ = raw_items[idx]
+        parsed_name = _parse_codex_rollout_stem(path.name)
+        assert parsed_name is not None
+        stem, rollout_ts, rest = parsed_name
+        hdr = _probe_codex_rollout_header(path, decompress)
+        norm_p = os.path.normcase(str(path.absolute()))
+        logical_sid = hdr["sid"] or path_to_sid.get(norm_p) or ""
+        if logical_sid:
+            known_sids.add(logical_sid)
+        probed[idx] = {
+            "stem": stem,
+            "rollout_ts": rollout_ts,
+            "rest": rest,
+            "hdr": hdr,
+            "logical_sid": logical_sid,
+            "epoch_id": "",
+        }
+
+    for idx, info in probed.items():
+        rest = info["rest"]
+        logical_sid = info["logical_sid"]
+        hdr_sid = info["hdr"]["sid"]
+        resolved_sid = ""
+        resolved_ep = ""
+        if logical_sid:
+            ep = _extract_epoch_for_sid(rest, logical_sid)
+            if ep:
+                resolved_sid, resolved_ep = logical_sid, ep
+        if not resolved_ep and "_" in rest:
+            for cand_sid in sorted(known_sids, key=len, reverse=True):
+                ep = _extract_epoch_for_sid(rest, cand_sid)
+                if ep and (not logical_sid or logical_sid in (cand_sid, ep, f"{cand_sid}_{ep}")):
+                    resolved_sid, resolved_ep = cand_sid, ep
+                    break
+            if not resolved_ep:
+                cand_sid, _, ep = rest.partition("_")
+                if (
+                    _CODEX_SID_TOKEN_RE.fullmatch(cand_sid)
+                    and _CODEX_SID_TOKEN_RE.fullmatch(ep)
+                    and (not hdr_sid or hdr_sid in (cand_sid, ep, f"{cand_sid}_{ep}"))
+                    and (not logical_sid or logical_sid in (cand_sid, ep, f"{cand_sid}_{ep}"))
+                ):
+                    resolved_sid, resolved_ep = cand_sid, ep
+        if resolved_ep:
+            info["logical_sid"] = resolved_sid
+            info["epoch_id"] = resolved_ep
+            known_sids.add(resolved_sid)
+            epoch_to_sid.setdefault(resolved_ep, resolved_sid)
+        elif logical_sid in epoch_to_sid:
+            parent_sid = epoch_to_sid[logical_sid]
+            info["epoch_id"] = logical_sid
+            info["logical_sid"] = parent_sid
+
+    by_sid: dict[str, list[int]] = {}
+    for idx, info in probed.items():
+        if info["logical_sid"]:
+            by_sid.setdefault(info["logical_sid"], []).append(idx)
+
+    grouped_first_idx: dict[int, list[dict]] = {}
+    consumed: set[int] = set()
+    for logical_sid, idx_list in by_sid.items():
+        primary_by_stem: dict[str, int] = {}
+        duplicate_indices: list[int] = []
+        for idx in idx_list:
+            stem_key = probed[idx]["stem"].casefold()
+            if stem_key not in primary_by_stem:
+                primary_by_stem[stem_key] = idx
+            else:
+                duplicate_indices.append(idx)
+        distinct_indices = list(primary_by_stem.values())
+        if len(distinct_indices) < 2 and not any(probed[i]["epoch_id"] for i in distinct_indices):
+            continue
+        distinct_indices.sort(
+            key=lambda i: (
+                probed[i]["hdr"]["meta_ts"] or probed[i]["rollout_ts"],
+                probed[i]["hdr"]["ordinal"],
+                1 if (probed[i]["epoch_id"] or probed[i]["hdr"]["has_history_base"]) else 0,
+                probed[i]["rollout_ts"],
+                raw_items[i][1].name,
+            )
+        )
+        anchor = min(distinct_indices)
+        grouped_first_idx[anchor] = [
+            {
+                "client": "codex",
+                "path": raw_items[i][1],
+                "meta": raw_items[i][2],
+                "epoch_id": probed[i]["epoch_id"],
+                "logical_sid": logical_sid,
+            }
+            for i in distinct_indices
+        ]
+        consumed.update(distinct_indices)
+
+    batches: list[list[dict]] = []
+    for idx, (client, path, meta) in enumerate(raw_items):
+        if idx in grouped_first_idx:
+            batches.append(grouped_first_idx[idx])
+        elif idx not in consumed:
+            p_info = probed.get(idx)
+            batches.append([
+                {
+                    "client": client,
+                    "path": path,
+                    "meta": meta,
+                    "epoch_id": p_info["epoch_id"] if p_info else "",
+                    "logical_sid": p_info["logical_sid"] if p_info else "",
+                }
+            ])
+    return batches
+
+
+def _rewrite_codex_epoch_row_ids(row: dict, aliases: tuple[str, ...], logical_sid: str) -> dict:
+    """将重跑分片内部携带的 epoch_id 或 <sid>_<epoch_id> 会话字段统一映射回逻辑主会话 sid。"""
+    carrier_fields = ("thread_id", "threadId", "session_id", "sessionId", "conversation_id", "conversationId")
+    out = row
+    copied = False
+    for skey in carrier_fields:
+        if out.get(skey) in aliases:
+            if not copied:
+                out = dict(out)
+                copied = True
+            out[skey] = logical_sid
+    if card_events.kind(out) == "session" and "data" not in out and "payload" not in out and out.get("id") in aliases:
+        if not copied:
+            out = dict(out)
+            copied = True
+        out["id"] = logical_sid
+    for sub_key in ("payload", "data", "message", "userInput", "metadata", "internal_chat_message_metadata_passthrough"):
+        sub = out.get(sub_key)
+        if not isinstance(sub, dict):
+            continue
+        sub_fields = ("id", *carrier_fields) if (sub_key == "payload" and card_events.kind(out) == "session_meta") else carrier_fields
+        sub_copied = False
+        for skey in sub_fields:
+            if sub.get(skey) in aliases:
+                if not sub_copied:
+                    sub = dict(sub)
+                    sub_copied = True
+                sub[skey] = logical_sid
+        if sub_copied:
+            if not copied:
+                out = dict(out)
+                copied = True
+            out[sub_key] = sub
+    return out
+
+
+def _codex_merged_session(shards: list[dict], cfg: dict, decompress, meta: dict, issues: list[str], expected_sid: str = ""):
+    """按分片时间与事件序去重拼接同一 Codex 逻辑会话的多份 rollout 分片，产出单一现役归档。"""
+    logical_sid = shards[0]["logical_sid"]
+    paths = [s["path"] for s in shards]
+    meta["sid"] = logical_sid
+    meta["file"] = str(paths[0])
+    meta["_files"] = [str(p) for p in paths]
+    for p in paths:
+        matched_root = _match_project(p, cfg["projects"])
+        if matched_root and not meta.get("_project_root"):
+            meta["_project_root"] = matched_root
+
+    sessions: dict[str, list[tuple[str, str, str, str]]] = {}
+    day = ""
+    size = 0
+    observed: set[str] = set()
+    emitted_counts: collections.Counter[tuple[str, str, str, str]] = collections.Counter()
+    epoch_ids: list[str] = []
+
+    for shard in shards:
+        s_path: Path = shard["path"]
+        ep_id: str = shard["epoch_id"]
+        if ep_id and ep_id not in epoch_ids:
+            epoch_ids.append(ep_id)
+        s_meta: dict = {"sid": logical_sid}
+        ep_aliases = (ep_id, f"{logical_sid}_{ep_id}") if ep_id else ()
+
+        def shard_records(cur_path=s_path, aliases=ep_aliases):
+            for row in read_events(cur_path, decompress, issues):
+                if isinstance(row, dict):
+                    kind = _text(row.get("type"))
+                    if len(observed) < 128:
+                        observed.add(kind)
+                    if aliases:
+                        row = _rewrite_codex_epoch_row_ids(row, aliases, logical_sid)
+                        try:
+                            decl = card_events.declared_session_id(row)
+                        except ValueError:
+                            decl = ""
+                        if decl in aliases:
+                            row = _rewrite_codex_epoch_row_ids(row, aliases, logical_sid)
+                yield row
+
+        remaining_overlap = emitted_counts.copy()
+        in_untimed_prefix = bool(emitted_counts)
+        shard_emitted: list[tuple[str, str, str, str]] = []
+        for event in parse(shard_records(), s_meta, issues, exclusions=cfg["exclude"]):
+            role, body, stamp, branch = event
+            ev_sig = (role, body, stamp, branch)
+            if stamp:
+                if remaining_overlap[ev_sig] > 0:
+                    remaining_overlap[ev_sig] -= 1
+                    continue
+                in_untimed_prefix = False
+            else:
+                if in_untimed_prefix and remaining_overlap[ev_sig] > 0:
+                    remaining_overlap[ev_sig] -= 1
+                    continue
+                in_untimed_prefix = False
+            size += len(body.encode("utf8")) + 128
+            if size > store.MAX_DOCUMENT:
+                raise ValueError("oversize_session")
+            day = stamp[:10] or day or s_meta.get("stamp", "")[:10] or meta.get("stamp", "")[:10]
+            sessions.setdefault(day, []).append(event)
+            shard_emitted.append(ev_sig)
+        for ev_sig in shard_emitted:
+            emitted_counts[ev_sig] += 1
+
+        if s_meta.get("_denied"):
+            meta["_denied"] = True
+        for d in s_meta.get("_directories", ()):
+            meta.setdefault("_directories", {})[d] = None
+        if s_meta.get("_tool_paths"):
+            seen_tp = meta.setdefault("_tool_paths", [])
+            if len(seen_tp) < 128:
+                seen_tp.extend(s_meta["_tool_paths"][: 128 - len(seen_tp)])
+        if s_meta.get("_echoes"):
+            meta.setdefault("_echoes", set()).update(s_meta["_echoes"])
+        for mkey in ("cwd", "remote", "parent", "stamp"):
+            if s_meta.get(mkey):
+                meta.setdefault(mkey, s_meta[mkey])
+        if s_meta.get("branch"):
+            meta["branch"] = s_meta["branch"]
+        if s_meta.get("subagent"):
+            meta["subagent"] = True
+
+    if (cfg.get("_require_origin") and not meta.get("_project_root")
+            and not any(Path(p).is_absolute() for p in meta.get("_directories", ()))):
+        meta["_denied"] = True
+    if meta.get("_denied"):
+        denied_set = cfg.setdefault("_denied_sources", set())
+        for p in paths:
+            denied_set.add(Path(os.path.normpath(p)))
+    meta["_epoch_ids"] = epoch_ids
+    if logical_sid and (sessions or meta.get("_echoes")):
+        base_seen = _sql_seen(meta, cfg, sessions)
+        meta["_sql_seen"] = base_seen
+        meta["_sql_seen_epochs"] = [
+            {**base_seen, "id": store.digest("codex", ep)}
+            for ep in epoch_ids
+        ]
+    if not sessions:
+        known_codex = {
+            "session_meta", "response_item", "event_msg", "turn_context",
+            "compacted", "token_usage_record", "world_state", "inter_agent_communication_metadata",
+        }
+        if observed and observed <= known_codex:
+            issues.append("no_visible_turns")
+        else:
+            issues.append("empty_or_unrecognized")
+        return
+    valid_expected = {logical_sid, *epoch_ids, *(f"{logical_sid}_{ep}" for ep in epoch_ids)}
+    if expected_sid and logical_sid and expected_sid not in valid_expected:
+        issues.append("session_mismatch")
+        return
+    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
+        return
+    extra_stems = tuple(
+        p.stem for p in paths if len(p.stem) >= 12
+    ) + tuple(epoch_ids)
+    for ev_day, day_events in sessions.items():
+        metadata = {**meta, "stamp": day_events[0][2] or ev_day}
+        item, doc = session_doc(cfg, metadata, "codex", day_events, paths[0].name, extra_ids=extra_stems)
+        if ev_day:
+            item["key"] = ev_day + "-" + item["key"]
+        masked = doc
+        for idx_p, p in enumerate(paths):
+            masked = store.mask_stop_ids(masked, p, cfg, expected_sid if (idx_p == 0 and not logical_sid) else "")
+        yield item, masked
+
+
+def _find_codex_sibling_shards_for_stop(path: Path, sid: str, cfg: dict, issues: list[str], decompress) -> list[dict] | None:
+    """在 on-stop 快速采集中定位同一 Codex 会话的相邻分片，防止单分片回写覆盖已合并主会话。"""
+    parsed = _parse_codex_rollout_stem(path.name)
+    if parsed is None:
+        return None
+    _, _, rest = parsed
+    hdr = _probe_codex_rollout_header(path, decompress)
+    candidate_sids: set[str] = set()
+    for raw_tok in (hdr["sid"], sid, rest):
+        tok = _text(raw_tok).strip()
+        if not tok:
+            continue
+        if len(tok) >= 8:
+            candidate_sids.add(tok)
+        if "_" in tok:
+            prefix = tok.split("_", 1)[0].strip()
+            if len(prefix) >= 8:
+                candidate_sids.add(prefix)
+    if hdr["base_tid"] and (rest == hdr["base_tid"] or rest.startswith(hdr["base_tid"] + "_")):
+        candidate_sids.add(hdr["base_tid"])
+    if not candidate_sids:
+        return None
+    candidates: list[tuple[str, Path, dict]] = []
+    seen_p: set[Path] = set()
+    codex_roots = [r for c, r in roots() if c == "codex"] + [
+        Path(p) / sub for p in cfg["projects"] for sub in (".codex/sessions", ".codex/archived_sessions")
+    ]
+    for croot in codex_roots:
+        for cand in _walk(croot, cfg, issues):
+            if cand in seen_p or not cand.name.casefold().endswith(_EXTENSIONS):
+                continue
+            if cand != path and not any(bs in cand.name for bs in candidate_sids):
+                continue
+            seen_p.add(cand)
+            candidates.append(("codex", cand, {}))
+    if len(candidates) < 2:
+        return None
+    for batch in _group_codex_rollout_shards(candidates, decompress, {}, {}):
+        if len(batch) > 1 and any(s["path"] == path for s in batch):
+            return batch
+    return None
+
+
 def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
     """处理 on-stop 钩子触发的单会话快速增量采集与同项目轻量文档更新。"""
     path, cwd, client, sid = stop
@@ -1999,7 +2869,7 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
     selected = (path and client == "dsh" and cfg.get("include_dsh_headless")
                 and _DSH_TRANSCRIPT.fullmatch(path.name))
     if (path and not private_session_tree(path, allow_headless=selected)
-            and not any(store.path_is_relative_to(path.absolute(), x) or store.path_is_relative_to(cwd.absolute(), x) for x in cfg["exclude"])):
+            and not any(store.path_is_relative_to(path.absolute(), x) for x in cfg["exclude"])):
         if client == "antigravity" and path.name.casefold() == "transcript.jsonl":
             sibling_full = path.with_name("transcript_full.jsonl")
             if (
@@ -2014,23 +2884,53 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
                                  for x in cfg["projects"] for sub in
                                  ("sessions", "transcripts", ".codex/sessions", ".codex/archived_sessions",
                                   ".claude/projects", ".dsh/sessions", ".gemini/antigravity/brain"))
+        brain = _agy_brain_session_dir(path, client)
         if not allowed or not path.name.casefold().endswith(_EXTENSIONS):
             issues.append("unregistered_source")
-        elif store.regular(path).st_size > store.core.CODEX_META_MAX_LINE_BYTES:
-            store.mask_stop_ids("", path, cfg, sid)
-            issues.append("deferred_to_sync")
+        elif brain is not None and sid and brain.name != sid:
+            issues.append("session_mismatch")
+        elif cfg.get("_stop_cwd_issue") == "invalid_stop_cwds" and store.stop_mask_key(path) not in cfg["_stop_cwds"]:
+            issues.append("invalid_stop_cwds")
+        elif _denied_cwd([str(cwd)], cfg["exclude"]):
+            # 仅保存本机排除依据，后续补扫即使遇到无 cwd 的转录也不能交付它。
+            store.record_stop_cwd(path, cfg, str(cwd))
+        elif _denied_cwd(store.stop_directories(path, cfg), cfg["exclude"]):
+            return
         else:
-            try:
-                meta = {"_directories": {str(cwd): None}}
-                yielded_stop = False
-                for doc_pair in _session(path, cfg, client, decompress, meta, issues, sid):
-                    yielded_stop = True
-                    yield doc_pair
-                if yielded_stop and not meta.get("_denied"):
-                    store.record_stop_cwd(path, cfg, str(cwd))
-                    yield from _agy_brain_plan_docs(path, cfg, client, meta, issues)
-            except _SAFE_FAILURES:
-                issues.append("unreadable_transcript")
+            codex_shards = (
+                _find_codex_sibling_shards_for_stop(path, sid, cfg, issues, decompress)
+                if client == "codex"
+                else None
+            )
+            shard_paths = [s["path"] for s in codex_shards] if codex_shards else [path]
+            total_stop_bytes = sum(store.regular(sp).st_size for sp in shard_paths)
+            if total_stop_bytes > store.core.CODEX_META_MAX_LINE_BYTES:
+                for sp in shard_paths:
+                    store.mask_stop_ids("", sp, cfg, sid if sp == path else "")
+                    store.record_stop_cwd(sp, cfg, str(cwd))
+                issues.append("deferred_to_sync")
+            else:
+                try:
+                    meta = {"_directories": {str(cwd): None}}
+                    yielded_stop = False
+                    doc_iter = (
+                        _codex_merged_session(codex_shards, cfg, decompress, meta, issues, sid)
+                        if codex_shards
+                        else _session(path, cfg, client, decompress, meta, issues, sid)
+                    )
+                    for doc_pair in doc_iter:
+                        if not yielded_stop:
+                            for sp in shard_paths:
+                                store.record_stop_cwd(sp, cfg, str(cwd))
+                        yielded_stop = True
+                        yield doc_pair
+                    if yielded_stop and not meta.get("_denied"):
+                        yield from _agy_brain_plan_docs(path, cfg, client, meta, issues)
+                except _SAFE_FAILURES as exc:
+                    if isinstance(exc, ValueError) and str(exc) == "oversize_session":
+                        for sp in shard_paths:
+                            store.record_stop_cwd(sp, cfg, str(cwd))
+                    issues.append("unreadable_transcript")
     matched_cwd = _match_project(cwd, cfg["projects"])
     if matched_cwd is not None:
         yield from _project_docs(Path(matched_cwd), cfg, issues, small=True)
@@ -2047,52 +2947,182 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
     claimed = {}
     sql_seen = {}
     inputs = sorted(cfg["projects"].items()), sorted(cfg["exclude"])
-    policy = store.digest("visibility-v12", *inputs)
+    policy = store.digest("visibility-v13", *inputs)
+    if cfg.get("_require_origin"):
+        policy = store.digest(policy, "explicit-origin")
     prior = cfg.get("_prior_cache", cache)
     present = set()
-    for client, path, meta in _transcripts(cfg, issues):
+    codex_home = roots()[0][1].parent
+    threads_meta, epoch_to_sid, path_to_sid = _load_codex_threads_index(codex_home, cfg)
+    raw_transcripts = list(_transcripts(cfg, issues))
+    grouped_batches = _group_codex_rollout_shards(raw_transcripts, decompress, path_to_sid, epoch_to_sid)
+
+    for batch in grouped_batches:
+        if len(batch) == 1 and not batch[0]["epoch_id"]:
+            client = batch[0]["client"]
+            path = batch[0]["path"]
+            meta = batch[0]["meta"]
+            try:
+                key = store.digest(client, os.path.normcase(str(path.absolute())))
+                present.add(key)
+                before = store.regular(path)
+                stop_dirs = store.stop_directories(path, cfg)
+                if _denied_cwd(stop_dirs, cfg["exclude"]):
+                    meta["_denied"] = True
+                    # Codex 还要按会话标识阻止同源数据库副本补投。
+                    if client != "codex":
+                        denied = cfg.setdefault("_denied_sources", set())
+                        denied.add(path)
+                        brain = _agy_brain_session_dir(path, client)
+                        if brain is not None:
+                            denied.update(brain / name for name in store.AGY_BRAIN_PLAN_FILES)
+                            denied.update(path.with_name(name) for name in ("transcript.jsonl", "transcript_full.jsonl"))
+                        continue
+                for directory in stop_dirs:
+                    meta.setdefault("_directories", {})[os.path.normpath(directory)] = None
+                plan_sigs = _agy_brain_plan_stat_sig(path, cfg, client)
+                stat_sig = [before.st_size, before.st_mtime_ns, before.st_ctime_ns]
+                prev = cache.get(key, {})
+                if prev.get("stat") == stat_sig and isinstance(prev.get("sha256"), str):
+                    fingerprint = prev["sha256"]
+                else:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                    with os.fdopen(os.open(store.core.win_fs_path(path), flags), "rb") as raw:
+                        if not os.path.samestat(before, os.fstat(raw.fileno())):
+                            raise ValueError("source_changed")
+                        h_src = hashlib.file_digest(raw, "sha256")
+                    fingerprint = h_src.hexdigest()
+                masking = cfg.get("_stop_masks", {}).get(store.stop_mask_key(path))
+                visible = policy
+                if masking is not None:
+                    visible = store.digest(visible, masking)
+                # 工作目录和规划附件影响本次归档，但不改变缺源后可回证的发言计数与回显遮蔽。
+                context = store.digest(stop_dirs, plan_sigs) if stop_dirs or plan_sigs else None
+                if (prev.get("sha256") == fingerprint and prev.get("documents")
+                        and prev.get("context") == context
+                        and prev.get("policy") == visible and (client != "codex" or "sql_seen" in prev)
+                        and all(available.get(k, {}).get("sha256") == v for k, v in prev["documents"].items())):
+                    if prev.get("stat") != stat_sig:
+                        cache[key] = {**prev, "stat": stat_sig}
+                    claimed.update(prev["documents"])
+                    if client == "codex":
+                        _sql_merge(sql_seen, prev["sql_seen"])
+                    continue
+                start = len(issues)
+                documents = {}
+                session_docs = list(_session(path, cfg, client, decompress, meta, issues))
+                after = store.regular(path)
+                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise ValueError("source_changed")
+                if session_docs and not meta.get("_denied"):
+                    session_docs.extend(_agy_brain_plan_docs(path, cfg, client, meta, issues))
+                for item, text in session_docs:
+                    rel = store.make_path(item)
+                    checksum = store.fingerprint(text.encode("utf8"))
+                    if rel in claimed:
+                        if checksum == claimed[rel]:
+                            documents[rel] = checksum
+                            continue
+                        # 当前目录优先。已有同标识不同正文时，保留后读到的归档副本。
+                        item = {**item, "revision": True, "sha256": checksum}
+                        rel = store.make_path(item)
+                    documents[rel] = checksum
+                    claimed[rel] = checksum
+                    old = prior.get(key, {})
+                    if len(issues) == start:
+                        _project_moves(cfg, meta, item, text,
+                                       old.get("documents", {}) if old.get("sha256") == fingerprint else {})
+                    yield item, text
+                if client == "codex" and meta.get("sid"):
+                    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
+                        sql_seen[store.digest("codex", meta["sid"])] = None
+                    else:
+                        _sql_merge(sql_seen, meta.get("_sql_seen"))
+                if documents and len(issues) == start:
+                    cache[key] = {"sha256": fingerprint, "stat": stat_sig, "documents": documents, "policy": visible}
+                    if context:
+                        cache[key]["context"] = context
+                    if client == "codex":
+                        cache[key]["sql_seen"] = meta.get("_sql_seen")
+            except _SAFE_FAILURES:
+                issues.append("unreadable_transcript")
+            continue
+
+        # 同一逻辑会话的 Codex 多分片（或带 _<epoch_id> 续接分片）合并归档
         try:
-            key = store.digest(client, os.path.normcase(str(path.absolute())))
-            present.add(key)
-            before = store.regular(path)
-            saved_stop_cwd = cfg.get("_stop_cwds", {}).get(store.stop_mask_key(path), "")
-            if saved_stop_cwd and not _denied_cwd([saved_stop_cwd], cfg["exclude"]):
-                meta.setdefault("_directories", {})[os.path.normpath(saved_stop_cwd)] = None
-            plan_sigs = _agy_brain_plan_stat_sig(path, cfg, client)
-            stat_sig = [before.st_size, before.st_mtime_ns, before.st_ctime_ns, *plan_sigs]
-            prev = cache.get(key, {})
-            if prev.get("stat") == stat_sig and isinstance(prev.get("sha256"), str):
-                fingerprint = prev["sha256"]
-            else:
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-                with os.fdopen(os.open(store.core.win_fs_path(path), flags), "rb") as raw:
-                    if not os.path.samestat(before, os.fstat(raw.fileno())):
-                        raise ValueError("source_changed")
-                    h_src = hashlib.file_digest(raw, "sha256")
-                if plan_sigs or saved_stop_cwd:
-                    h_src.update(json.dumps([saved_stop_cwd, plan_sigs], ensure_ascii=True).encode("ascii"))
-                fingerprint = h_src.hexdigest()
-            masking = cfg.get("_stop_masks", {}).get(store.stop_mask_key(path))
-            visible = policy
-            if masking is not None:
-                visible = store.digest(visible, masking)
-            if (prev.get("sha256") == fingerprint and prev.get("documents")
-                    and prev.get("policy") == visible and (client != "codex" or "sql_seen" in prev)
-                    and all(available.get(k, {}).get("sha256") == v for k, v in prev["documents"].items())):
-                if prev.get("stat") != stat_sig:
-                    cache[key] = {**prev, "stat": stat_sig}
-                claimed.update(prev["documents"])
-                if client == "codex":
-                    _sql_merge(sql_seen, prev["sql_seen"])
+            shard_states: list[dict] = []
+            all_stop_dirs: list[str] = []
+            maskings: list = []
+            meta = {}
+            for shard in batch:
+                s_path = shard["path"]
+                s_key = store.digest("codex", os.path.normcase(str(s_path.absolute())))
+                present.add(s_key)
+                s_before = store.regular(s_path)
+                s_stops = store.stop_directories(s_path, cfg)
+                if _denied_cwd(s_stops, cfg["exclude"]):
+                    meta["_denied"] = True
+                for directory in s_stops:
+                    if directory not in all_stop_dirs:
+                        all_stop_dirs.append(directory)
+                    meta.setdefault("_directories", {})[os.path.normpath(directory)] = None
+                s_stat = [s_before.st_size, s_before.st_mtime_ns, s_before.st_ctime_ns]
+                s_prev = cache.get(s_key, {})
+                if s_prev.get("stat") == s_stat and isinstance(s_prev.get("sha256"), str):
+                    s_fp = s_prev["sha256"]
+                else:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                    with os.fdopen(os.open(store.core.win_fs_path(s_path), flags), "rb") as raw:
+                        if not os.path.samestat(s_before, os.fstat(raw.fileno())):
+                            raise ValueError("source_changed")
+                        s_fp = hashlib.file_digest(raw, "sha256").hexdigest()
+                m_entry = cfg.get("_stop_masks", {}).get(store.stop_mask_key(s_path))
+                if m_entry is not None:
+                    maskings.append((s_key, m_entry))
+                shard_states.append({
+                    "shard": shard,
+                    "path": s_path,
+                    "key": s_key,
+                    "before": s_before,
+                    "stat": s_stat,
+                    "fp": s_fp,
+                    "prev": s_prev,
+                })
+
+            visible = store.digest(policy, maskings) if maskings else policy
+            group_context = store.digest(
+                "codex-shards-v1",
+                [(ss["key"], ss["fp"]) for ss in shard_states],
+                tuple(all_stop_dirs),
+            )
+            first_prev = shard_states[0]["prev"]
+            if (
+                not meta.get("_denied")
+                and first_prev.get("documents")
+                and all(
+                    ss["prev"].get("sha256") == ss["fp"]
+                    and ss["prev"].get("context") == group_context
+                    and ss["prev"].get("policy") == visible
+                    and "sql_seen" in ss["prev"]
+                    and ss["prev"].get("documents") == first_prev["documents"]
+                    for ss in shard_states
+                )
+                and all(available.get(k, {}).get("sha256") == v for k, v in first_prev["documents"].items())
+            ):
+                for ss in shard_states:
+                    if ss["prev"].get("stat") != ss["stat"]:
+                        cache[ss["key"]] = {**ss["prev"], "stat": ss["stat"]}
+                    _sql_merge(sql_seen, ss["prev"]["sql_seen"])
+                claimed.update(first_prev["documents"])
                 continue
+
             start = len(issues)
             documents = {}
-            session_docs = list(_session(path, cfg, client, decompress, meta, issues))
-            after = store.regular(path)
-            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                raise ValueError("source_changed")
-            if session_docs and not meta.get("_denied"):
-                session_docs.extend(_agy_brain_plan_docs(path, cfg, client, meta, issues))
+            session_docs = list(_codex_merged_session(batch, cfg, decompress, meta, issues))
+            for ss in shard_states:
+                after = store.regular(ss["path"])
+                if (ss["before"].st_size, ss["before"].st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise ValueError("source_changed")
             for item, text in session_docs:
                 rel = store.make_path(item)
                 checksum = store.fingerprint(text.encode("utf8"))
@@ -2100,25 +3130,43 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                     if checksum == claimed[rel]:
                         documents[rel] = checksum
                         continue
-                    # 当前目录优先。已有同标识不同正文时，保留后读到的归档副本。
                     item = {**item, "revision": True, "sha256": checksum}
                     rel = store.make_path(item)
                 documents[rel] = checksum
                 claimed[rel] = checksum
-                old = prior.get(key, {})
+                old = prior.get(shard_states[0]["key"], {})
                 if len(issues) == start:
-                    _project_moves(cfg, meta, item, text,
-                                   old.get("documents", {}) if old.get("sha256") == fingerprint else {})
+                    _project_moves(cfg, meta, item, text, old.get("documents", {}))
                 yield item, text
-            if client == "codex" and meta.get("sid"):
+
+            logical_sid = meta.get("sid", "")
+            epoch_ids = meta.get("_epoch_ids") or []
+            if logical_sid:
                 if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
-                    sql_seen[store.digest("codex", meta["sid"])] = None
+                    sql_seen[store.digest("codex", logical_sid)] = None
+                    for ep in epoch_ids:
+                        sql_seen[store.digest("codex", ep)] = None
                 else:
                     _sql_merge(sql_seen, meta.get("_sql_seen"))
+                    for ep_seen in meta.get("_sql_seen_epochs") or ():
+                        _sql_merge(sql_seen, ep_seen)
             if documents and len(issues) == start:
-                cache[key] = {"sha256": fingerprint, "stat": stat_sig, "documents": documents, "policy": visible}
-                if client == "codex":
-                    cache[key]["sql_seen"] = meta.get("_sql_seen")
+                base_sql_seen = meta.get("_sql_seen")
+                for ss in shard_states:
+                    ep = ss["shard"]["epoch_id"]
+                    shard_sql_seen = (
+                        {**base_sql_seen, "id": store.digest("codex", ep)}
+                        if (ep and base_sql_seen)
+                        else base_sql_seen
+                    )
+                    cache[ss["key"]] = {
+                        "sha256": ss["fp"],
+                        "stat": ss["stat"],
+                        "documents": documents,
+                        "policy": visible,
+                        "context": group_context,
+                        "sql_seen": shard_sql_seen,
+                    }
         except _SAFE_FAILURES:
             issues.append("unreadable_transcript")
     oc_sessions_docs: dict[str, dict[str, str]] = {}
@@ -2161,6 +3209,7 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 "visibility-v9",
                 "visibility-v10",
                 "visibility-v11",
+                "visibility-v12",
             )
         }
         previous_docs = cfg.get("_prior_docs", available)
@@ -2174,7 +3223,13 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 _sql_merge(sql_seen, {**old, "scope": None, "_previous_scope": old["scope"],
                                       "_previous_docs": previous_docs})
                 cache[key] = saved
-    for item, text in _sql_sessions(roots()[0][1].parent, cfg, issues, sql_seen):
+    for item, text in _sql_sessions(
+        codex_home,
+        cfg,
+        issues,
+        sql_seen,
+        threads_index=(threads_meta, epoch_to_sid, path_to_sid),
+    ):
         rel = store.make_path(item)
         legacy = store.make_path({**item, "key": item["key"].replace("sql-", "", 1)})
         if (rel not in available and available.get(legacy, {}).get("sha256") == store.fingerprint(text.encode())):
@@ -2477,12 +3532,45 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
     online = store.check_destination(cfg)
     masks = store.safe_path(state / "redactions/stop-masks.json")
     stop_cwds = store.safe_path(state / "redactions/stop-cwds.json")
+    excluded_evicted = False
+    try:
+        bound_dirs, excluded_evicted = store.load_stop_cwds_state(stop_cwds)
+        cwd_issue = (
+            "stop_cwds_full"
+            if bool(cfg["exclude"])
+            and (
+                excluded_evicted
+                or (
+                    len(bound_dirs) >= store.STOP_CWD_LIMIT
+                    and all(_denied_cwd([v], cfg["exclude"]) for v in bound_dirs.values())
+                )
+            )
+            else None
+        )
+    except (OSError, ValueError, RecursionError):
+        bound_dirs = {}
+        excluded_evicted = False
+        cwd_issue = "invalid_stop_cwds"
+    if cwd_issue and stop is None and legacy is None:
+        issues.append(cwd_issue)
+    pending_stop_keys: set[str] = set()
+    if stop is not None and not dry and len(bound_dirs) >= store.STOP_CWD_LIMIT:
+        with store.contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
+            for pfile in store._pending_files(state):
+                pkt = store.read_json(pfile, max_bytes=store.MAX_PENDING_PACKET)
+                for orig in pkt.get("origins") or ():
+                    if isinstance(orig, str) and orig:
+                        pending_stop_keys.add(store.stop_mask_key(orig))
     storage_warnings: list[str] = []
     cfg = {
         **cfg,
         "_stop_masks": store.load_stop_masks(masks),
         "_mask_path": masks if stop is not None and not dry else None,
-        "_stop_cwds": store.load_stop_cwds(stop_cwds),
+        "_stop_cwds": bound_dirs,
+        "_stop_cwds_excluded_evicted": excluded_evicted,
+        "_stop_cwd_issue": cwd_issue,
+        "_pending_stop_keys": pending_stop_keys,
+        "_require_origin": bool(cwd_issue and cfg["exclude"]),
         "_cwd_map_path": stop_cwds if stop is not None and not dry else None,
         "_ext_snap_state": state if (not dry and stop is None) else None,
         "_ext_dry": bool(dry),

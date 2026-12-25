@@ -7,20 +7,25 @@
 [![Python 3.14](https://img.shields.io/badge/Python-3.14_stdlib-3776AB.svg)](install.py)
 [![Lean 4.36.0](https://img.shields.io/badge/Lean-4.36.0_Init_only-6E56CF.svg)](template/skills/cae-axioms/lean/CoreSignatures.lean)
 
-面向科学计算、CAE、PDE 数值离散与工程研发，适配 **Antigravity、Codex、Claude Code、DeepSeek Harness（DSH）与 OpenCode**。单仓双域解耦**运行域**（**Python 3.14+ 纯标准库**）与**科研公理域**（`cae-axioms`、`cae-writing` 与固定 **Lean 4.36.0** `Init` 重放）；本端优先，兼容 Windows、WSL 2 与 Linux，升级卸载保留个人配置及 `*.local.*`。
+本仓库为科学计算、CAE、PDE 数值离散与工程研发提供 **Antigravity、Codex、Claude Code、DeepSeek Harness（DSH）和 OpenCode** 配置，支持 Windows、WSL 2 和 Linux。运行域使用 **Python 3.14+ 纯标准库**。科研域提供 `cae-axioms`、`cae-numerical` 与 `cae-writing`，使用 **Lean 4.36.0** 的 `Init` 核心重放证明。
 
 ## 一、环境准备与安装
 
-完整自测、`--verify-charter` 与内核重放需 **Lean 4.36.0**；`--runtime-only` 仅执行 Python 3.14 运行域单测。探测与预演（Linux、WSL 用 `bash ./install.sh`，分侧加 `--local-only`）：
+完整自测、`--verify-charter` 与内核重放需 **Lean 4.36.0**。`--runtime-only` 精简安装自测仅执行 Python 3.14 运行域单测。若工具链尚未安装，先确认安装授权。
 
 ```powershell
 uv python install 3.14
 elan toolchain install leanprover/lean4:v4.36.0
+```
+
+在 Windows 上探测并预演。Linux 和 WSL 使用 `bash ./install.sh`，分侧核对时加 `--local-only`。
+
+```powershell
 .\install.ps1 --probe-apps
 .\install.ps1 --app all --dry-run --yes
 ```
 
-核对预演与备份路径后执行正式部署、核对与扫描：
+先核对[配置归属与备份](docs/architecture-and-hooks.md#配置合并备份和恢复)。从 6.5.2 升级且曾迁移 OpenCode 子代理深度时，先查迁移前的备份。取得全局部署授权后执行安装、审计和环境核查。
 
 ```powershell
 .\install.ps1 --app all --yes
@@ -28,13 +33,13 @@ elan toolchain install leanprover/lean4:v4.36.0
 .\install.ps1 --full-scan
 ```
 
-- `--app` 支持 `all`、`antigravity`（`agy`）、`codex`、`claude`、`dsh`、`opencode`（`oc`）及组合（兼容 `both`）；`--runtime-only` 仅装运行域两技能；卸载先加 `--uninstall --dry-run`，见[合并与恢复](docs/architecture-and-hooks.md#配置合并备份和恢复)。
+- `--app` 支持 `all`、`antigravity`（`agy`）、`codex`、`claude`、`dsh`、`opencode`（`oc`）及组合（兼容 `both`）；完整模式分发五项按需技能，`--runtime-only` 仅装运行域两项（`cae-interop`、`cae-history`）；卸载先加 `--uninstall --dry-run`，见[合并与恢复](docs/architecture-and-hooks.md#配置合并备份和恢复)。
 
 ## 二、工程运行域：五端协作、连续性钩子与私人历史库
 
-- **五端分发（20 组合）**：`antigravity`（`~/.gemini/config/plugins/user-guard`）、`codex`（`~/.codex`）、`claude`（`~/.claude`，5 份受管 `commands/*.md`，保留供应商配置）、`dsh`（`~/.dsh`，原生压缩无钩子，不改 `.credentials.yaml`）与 `opencode`（`~/.config/opencode`，缺项补齐 `opencode.json` 解除 272K 限流并保留用户项、只读 `agents/*.md`、5 份受管 `commands/*.md`、原生压缩无钩子，兼容未装 WSL）；云盘忽略含全局 `.config/opencode/`（或 `OPENCODE_CONFIG_DIR`）与项目级 `.opencode/`。
-- **连续性钩子（`L1`）**：无 `PreToolUse`，增量游标区分首次单次注入 `.cae/project_anchors.md`（`PreInvocation`、`UserPromptSubmit`）、压缩恢复（`SessionStart` 或新 `CHECKPOINT`）恢复原话与基准及回执、清单完成或规划收尾及 `>=20` 步回合单次核对（中途零干扰），独立进程触发归档。
-- **跨端协作与历史**：`cae-interop` `--card` 返回 `<200` 字节五端选型卡，支持 `--target opencode`（`--standalone` 防残留）、四类预设与只读 CC Switch 诊断；`cae-history` 支持 `zstd`、`opencode.db` 只读快照采集与摘要增量归档、FTS5 及 `since`。
+- **五端分发。** Antigravity、Codex、Claude Code、DeepSeek Harness 和 OpenCode 采用各自的配置目录。安装器按客户端、平台和安装模式渲染受管文件。日常核验、重要发布及实机验证的范围见[候选版本与发布验收](docs/architecture-and-hooks.md#候选版本与发布验收)。
+- **连续性与历史。** 三端钩子按需提供基准及近期记录摘要，DSH 和 OpenCode 使用原生压缩。跨会话交接还须核实[私人历史库](docs/private-history.md)的覆盖范围、待交付项和索引状态。
+- **跨端协作。** 通过 `cae-interop` 选择客户端、预演权限并核对回执。调用成功、自检通过、技术审查和正式采用各有独立依据，详见[协作指南](docs/workflow-guide.md#三零上下文跨端选型与调用)。
 
 ## 三、科研形式化公理核验工作流（`cae-axioms` 与 Lean 4.36.0）
 
@@ -49,7 +54,7 @@ python -B -X utf8 runtime/axioms/cae_axioms.py check-ir --self-test
 python -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
 ```
 
-另含 `slice`、`export-packet`、`audit-doc`、`audit-anchors` 与 `cae-writing`。
+另含 `slice`、`export-packet`、`audit-doc`、`audit-anchors`，以及 `cae-numerical`（科学计算算子核查与五项定量判据）与 `cae-writing`。
 
 ## 四、单仓双域单源全貌视图
 
@@ -73,8 +78,8 @@ python -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
 
 Dual-domain runtime and formal axiom verifier for **Antigravity, Codex, Claude Code, DeepSeek Harness (DSH), and OpenCode** on **Python 3.14 stdlib** and **Lean 4.36.0** (`Init` only):
 
-- **Runtime (`L0–L3`, `cae-history`)**: 20-combo matrix, `PreToolUse`-free hooks, `opencode.json` 272K unlock, slash commands, `<200` B cards, isolated peers (`--standalone` OpenCode, read-only CC Switch), `--runtime-only` tests, and `zstd` + SQLite snapshot + FTS5 history (`since`).
-- **Axioms (`cae-axioms`, Lean 4.36.0, `cae-writing`)**: `l0_core`-only 3D DAG of **14** facets (`1+5+6+2`), **4** throughlines (identifiable deviation, measurable residual, global $C^0$ continuous reference space), 3-level anti-backflow (**12** upstream), **4** states, `check-ir`, packs `01..10`, panorama, and `KernelAudit`.
+- **Runtime (`L0–L3`, `cae-history`).** The installer renders configurations for five clients, two platforms and two installation modes. Peer receipts distinguish execution, review and verification. Local history search uses SQLite FTS5 and supports time windows through `since`. See the [deployment and verification guide](docs/architecture-and-hooks.md#候选版本与发布验收).
+- **Scientific Domain (`cae-axioms`, Lean 4.36.0, `cae-numerical`, `cae-writing`)**: `l0_core`-only 3D DAG of **14** facets (`1+5+6+2`), **4** throughlines (identifiable deviation, measurable residual, global $C^0$ continuous reference space), 3-level anti-backflow (**12** upstream), **4** states, `check-ir`, packs `01..10`, panorama, `KernelAudit`, numerical operator and solver verification criteria, and scientific writing specifications.
 
 I thank the China Scholarship Council for supporting my living expenses while studying abroad; this support covered personal living expenses only and was unrelated to the development, funding, or ownership of this project ([declaration](LEGAL.md#english-summary)). Licensed under [Apache-2.0](LICENSE).
 

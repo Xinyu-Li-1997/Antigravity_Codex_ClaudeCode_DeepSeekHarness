@@ -46,7 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="只读预演，不写入宿主机配置")
     p.add_argument("--yes", action="store_true", help="跳过交互确认直接执行")
     p.add_argument("--skip-test", action="store_true", help="跳过安装前离线自测")
-    p.add_argument("--runtime-only", action="store_true", help="仅安装运行域（规则、钩子、cae-interop 与 cae-history），跳过 cae-writing 与 cae-axioms")
+    p.add_argument("--runtime-only", action="store_true", help="仅安装运行域（规则、钩子、cae-interop 与 cae-history），跳过 cae-writing、cae-numerical 与 cae-axioms")
     p.add_argument("--no-zotero", action="store_true", help="跳过 Zotero MCP 自动探测补齐")
     p.add_argument("--probe-apps", action="store_true", help="只读探测五端 CLI、CC Switch 与 Zotero MCP 状态并输出 JSON")
     p.add_argument("--audit-upgrade", action="store_true", help="只读核对五端受管文件差异与旧资产残留并输出 JSON")

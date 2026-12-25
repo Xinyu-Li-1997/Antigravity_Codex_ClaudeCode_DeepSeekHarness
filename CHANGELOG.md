@@ -2,6 +2,35 @@
 
 版本号以 `template/user-guard/plugin.json` 为准。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
 
+## [7.0.0] - 2026-12-24
+
+### 三层按需规则预算、五端子代理零压缩轻分片、五项受管技能与四端原生净室卡片
+
+- **常驻规则体积预算与五端子代理零压缩轻分片（`global_rules.tmpl`、`AGENTS.md`、`charter_check.py`）**：将五客户端常驻全局规则精简为核心不变量（20 种客户端、平台与安装模式组合渲染后的 `global_rules` 均不超过 `2,560` UTF-8 字节），将仓库根目录 `AGENTS.md` 收敛至 `3,584` 字节以内，其余架构与规程通过相对链接回指 `CHARTER.md` 与 `docs/architecture-and-hooks.md`；补入本端与跨端子代理统一按目标模型自身上下文窗口不超过 `40%` 划分零压缩短生命周期分片（主控会话直传文件白名单与精确行号线索，不输入长篇原始会话日志），以及五端条件编译原生子代理说明（DSH 采用内置子代理，不注入外部卡片名称）。
+- **新增第五项受管按需技能 `cae-numerical` 与全技能负向触发边界（`template/skills/*`、`deploy.py`、`charter_check.py`）**：将科学计算算子逐行核查、五项定量验收判据（单调收敛阶、保界全程极值、未归一化绝对守恒残差、端到端真实墙钟与峰值内存、机制触发与物理可行性）、纯数学定理与可选建模假设区分、三类偏差边界及重负载计算环境隔离抽离为第五项受管按需技能 `cae-numerical`；完整模式分发五项核心技能（`cae-interop`、`cae-history`、`cae-writing`、`cae-numerical`、`cae-axioms`），`--runtime-only` 模式仅分发 `cae-interop` 与 `cae-history` 并在模式切换时自动回收其余三项；全部受管技能 `description` 均控制在 `480` 字符以内（`cae-numerical` 不超过 `240` 字符）且声明显式负向不触发边界。
+- **退役 `peer-*` 跨端包装卡片、四端原生 `readonly-*` 净室渲染与 Antigravity 插件严格规范（`agents_spec.json`、`render.py`、`deploy.py`、`plugin.json`、`clean-review.md`）**：退役全部 `peer-*` 跨端包装卡片并在升级时自动清理四端旧版卡片文件；四端统一由 `agents_spec.json` 单源渲染 `readonly-auditor`、`readonly-collaborator`、`readonly-reader` 与 `readonly-clean`（Antigravity 移除未映射的 `"finish"` 工具名，统一启用 `subagent: true`、`mainAgent: false` 及 `readonly-clean.md` 的 `inheritCustomizations: false`、`inheritMcp: false`；Codex `readonly-clean.toml` 启用 `skip_host_skill_discovery = true`；Claude Code `readonly-clean.md` 启用 `omitClaudeMd: true` 并由 `/clean-review` 委派；OpenCode `readonly-clean.md` 启用 `skill: deny`）；Antigravity 插件 `hooks.json` 采用相对路径 `./hooks/uguard_hook.py`，新增 `disable-model-invocation: true` 的手动斜杠技能 `skills/self-check/SKILL.md`，重写分发态 `author-inquiry-checklist.md` 相对链接，收敛 `plugin.json`（描述不超过 `160` 字符、`suggestedPrompts` 保留 3 项）通过 `agy plugin validate --strict`，保留 `state/handoff/policy.json`，并通过 `.user-guard-antigravity.json` 保护用户 `config.json`。
+
+### L0 单源原语、L1 连续性零干扰快速路径与 Codex 0.180.0 历史归档六项修复
+
+- **L0 末行结论解析、本机回执状态目录与只读 SQLite 快照防护（`runtime/l0_core/core.py`）**：新增 `parse_terminal_verdict`（仅匹配末非空行并校验首尾对称包裹标记）与 `local_state_receipt_dir`；`readonly_sqlite_snapshot` 补充对非空传统回滚日志 `-journal` 的拒绝保护，并在 `BaseException` 异常分支确保关闭数据库连接。
+- **L1 连续性零干扰快速路径、分级健康提示与提取边界修复（`runtime/l1_continuity/`）**：移除零压缩场景下的 `phase-reanchor` 周期性重注入；Antigravity `PreInvocation`（`invocationNum != 0`）启用全区间流式 `checkpoint` 预筛快速路径，分级会话健康提示仅写入 `injectSteps[0].systemMessage.metadata.user_markdown`（模型侧 `systemMessage` 为空串，保持零模型上下文消耗）；将 `handoff` 计数迁至独立子目录 `state/handoff/counts/`；修复 `Stop` 阶段助手回复污染用户原话、正文普通提及 `/grill-me` 误触发续接以及课题活档案开头 YAML 分隔线引起的 Setext 二级标题粘连；`uguard_hook.py` 顶层统一执行 `transcript.is_subagent_payload` 短路放行与插件根目录 `Stop` 过滤。
+- **Codex `0.180.0` `.jsonl.zst` 归档、重跑分片合并、超大库只读流式查询与 `stop-cwds.json` 扩容（`transcript.py`、`runtime/history/`）**：基于 Python 3.14 标准库 `compression.zstd` 支持 `.jsonl.zst` 有界流式读取；同 `sid` 重跑分片（`<sid>_<epoch_id>`，涵盖中间分片内部 `sid` 偏移与 `on-stop` 同源分片自动发现）按时间顺序与跨分片多重集去重合并入主归档（`revision=False`）；剥离 Codex `<skill>` 技能注入块并结构化格式化 `<send_user_message_question_reply>` 问答；超大 `thread_history_1.sqlite`（L1 超过 `256 MiB`、私人历史库超过 `512 MiB`）自动切换为只读 URI 流式查询（零字节 WAL 时附加 `?mode=ro&immutable=1` 以保持宿主机旁文件零残留）；`stop-cwds.json` 上限扩充至 `8,192` 条，优先保留命中 `exclude` 规则的条目与活跃尾部会话并持久化 `excluded_evicted` 粘滞标记。
+
+### L2 跨端协议精简、五端无头流式水位遥测与双侧客户端基线同步
+
+- **L2 跨端协议精简、前端参数校验与五端无头流式水位遥测（`runtime/l2_interop/peer_agent.py`）**：移除 `--outer-sandbox`、`--sandbox-sentinel` 与旧版启发式否决正则，统一委托 `core.parse_terminal_verdict` 与 `core.local_state_receipt_dir`，拒绝在前台交互或只读模式下附加 `--verify-cmd`；适配 Codex `0.180.0` 无头 `exec --effort` 与前台交互 `-c model_reasoning_effort=...` 参数差异，加固 `_parse_opencode_frontmatter` 的 Unicode 行分隔符校验；在五端无头事件流中以 $O(1)$ 内存提取峰值输入水位 `peak_input_tokens` 与内部压缩标记 `compaction_detected` 记入回执（完整统计含 `tool_use` 的 Claude `assistant` 帧，修正 OpenCode `step_finish` 缓存差值扣减以及未恢复 `part.error` 与 `retry` 事件中 `429`、`402` 状态码的配额耗尽归类，只读预设下若检出内部压缩且末行给出 `APPROVE` 则自动降级为 `needs_evidence`）。
+- **Windows Codex 新默认安装路径探测、官方窗口差异只读建议与双侧客户端基线同步（`catalog.py`、`fleet_profile.json`、`evolve.py`、`cae-interop/SKILL.md`）**：补齐 Windows Codex 新默认安装路径 `%LOCALAPPDATA%/Programs/OpenAI/Codex/bin/codex.exe` 探测，提取 Codex `models_cache.json` 官方窗口元数据并在 `--full-scan` 只读输出 `context_window_drifts` 窗口差异建议，将 Claude `--autocompact` 纳入标志监控，校准 Antigravity `512000` 本端窗口审计基线与 Claude `deepseek-flash[1m]` 子代理基线并补充跨端有效窗口折算说明，同时将双侧已测客户端基线同步至 `agy 1.6.4`（桌面端 `2.43.1`）、`codex 0.180.0`、`claude 2.1.358`、`dsh 0.3.0-rc.5`（WSL 侧 `0.3.0-rc.4`）与 `opencode 2.6.7`（`subscription_matrix` 保持零改动）。
+
+### 公理机器数学逻辑修订、子区域分域隔离与 Lean 4.36.0 内核重放加固
+
+- **受控词表精确量化、关系引擎单调性修复与物理子区域互斥隔离（`concepts.jsonl`、`grammar_core.json`、`lexicon_core.py`、`lexicon_engine.py`、`sequent_engine.py`）**：补齐界面反对称对偶通量守恒的双子域外部源汇参数绑定，移除正权凸组合极值界的冗余超级累加器前提，将局部层粘合与汇合概念统一正名为“局部层重叠粘合定理”（`h_62bb7117a0ce`）与“局部层斯托克斯与全局连续参考空间汇合定理”（`h_c7d4b3cda35e`）并全称量化任意局部片截面对（级联更新 8 条关联概念 `cid`）；修复 `query_relation` 增强前提下的单调性反转与自反路径判定，将无推导路径且无冲突状态重命名为 `UNPROVEN_NO_GRAPH_PATH`；支持 `domain_scope` 物理子区域互斥隔离与纯字符串全局父假设保护，消除 `audit-doc` 对未覆盖文本的纯数学背书。
+- **Lean 4.36.0 内核元审计、耦合定理、案例专栏修订与空时间窗重整修复（`KernelAudit.lean`、`CoreSignatures.lean`、`GeneratedLexicon.lean`、`CaseWitnesses.lean`、`cases/packs/*`、`docs/axiom-column/*`、`cae-axioms/SKILL.md`、`cae-history/SKILL.md`）**：修复 `KernelAudit.lean` 对 `Exists` 与 `Subtype` 的对称恒真及恒假判定；为 `OrderedValueDomain` 补齐正增量严格保序公理 `add_pos_lt`（排除幂等退化模型）并证明同轨线混沌放大与全域收缩互斥定理 `positive_lyapunov_and_global_contraction_inconsistent`；新增系统类二阶唯一性谓词 `HasUniqueSolution`、待定定理 `dae_pde_system_class_uniqueness_undetermined` 及构造性见证；为 `SheafOverlapGluingSpec` 补齐预层限制交换相容公理 `overlap_compat` 并直连界面跳变阻断见证；更正“四斜率分片线性凹齐次熵”定性，同步修订 `CAE-AX-0075`、`CAE-AX-0083`、`CAE-AX-0084` 与 `CAE-AX-0146`、参考手册及十篇公理汇编专栏（内置三模块合计 **451** 条公开定理：`CoreSignatures` 248 条、`GeneratedLexicon` 105 条、`CaseWitnesses` 98 条），并解除 `cae-axioms` 与 `cae-history` 在双端有效空时间窗（`no_match`）下的活档案重整死锁。
+
+### 工作区扫描边界与迁移说明
+
+- **工作区忽略目录对偶校验（`.gitignore`、`charter_check.py`、`tests/test_repo_hygiene.py`）**：建立 `.gitignore` 与 `charter_check.py` 忽略目录集合的对偶一致性校验，自动拦截已纳入 Git 跟踪的文件混入受忽略目录，以及正式 Markdown 文档指向受忽略目录的断链。
+- **从 `V6.5.2` 升级至 `V7.0.0` 的迁移要点**：（1）公理标识与结构体符号更新：8 条重算的受控概念 `cid` 为 `h_1196b428112c`、`h_af47721e20d8`、`h_18cdd9c2892c`、`h_a5bc13fbd35a`、`h_62bb7117a0ce`、`h_c7d4b3cda35e`、`h_2d2545723cd0` 与 `h_e9c5d1edf05c`，相关层粘合结构体符号已更新为 `SheafOverlapGluingSpec`，引用旧标识的课题 `.lexlock.json`、`cases.local.jsonl`、`check-ir` 推导图或外部 Lean 模块须同步更新并重跑校验；（2）跨端卡片与参数退役：升级时自动清理四端 `peer-*` 卡片并部署四张 `readonly-*` 原生只读与净室卡片，`peer_agent.py` 已移除 `--outer-sandbox` 与 `--sandbox-sentinel` 参数且禁止在只读或前台交互模式下附加 `--verify-cmd`；（3）五技能完整分发与精简回收：默认完整安装分发五项按需技能，切换 `--runtime-only` 时仅保留 `cae-interop` 与 `cae-history` 并自动回收其余三项科研域技能。
+
 ## [6.5.2] - 2026-12-22
 
 ### 任务模式外层沙盒协同、全链路最高档模型锁定与 Windows 作业对象进程树回收

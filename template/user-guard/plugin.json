@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "6.5.2",
-  "description": "Shared engineering workflows for Antigravity, Codex, Claude Code, DeepSeek Harness, and OpenCode. Includes session recovery, cross-client reviews, optional private history, scientific writing, and a decoupled 14-sector 3D unidirectional axiom graph with global C0 continuous reference spaces verified by Lean 4.36.0.",
+  "version": "7.0.0",
+  "description": "Engineering and CAE workflows: continuity hooks, cross-client interop, private history, numerical verification, writing, and Lean 4.36.0 axioms.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
     "url": "https://github.com/Xinyu-Li-1997"
@@ -15,8 +15,7 @@
   "suggestedPrompts": [
     "运行 peer_agent.py --card 在本机选择协作客户端和模型",
     "检查本机 cae-history 私人历史归档状态与定时补扫任务",
-    "按 cae-writing 规范起草或审校科学计算技术文档",
-    "运行 cae_axioms.py verify 与 verify-cases 核验词表和案例，再用 audit-lean --run-lean 重放证明"
+    "按 cae-numerical 与 cae-writing 规范核对算例判据并运行 cae_axioms.py verify 核验公理"
   ],
   "keywords": [
     "scientific-computing",

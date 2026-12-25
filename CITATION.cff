@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的五客户端配置、历史归档与形式化公理核验套件"
 message: "If you use this software or workflow specification in academic research or engineering projects, please cite it using the metadata below."
 type: software
-version: "6.5.2"
-date-released: "2026-12-22"
+version: "7.0.0"
+date-released: "2026-12-24"
 authors:
   - family-names: Li
     given-names: Xinyu
@@ -12,21 +12,26 @@ url: "https://doi.org/10.5281/zenodo.24293507"
 doi: 10.5281/zenodo.24293507
 license: Apache-2.0
 abstract: >-
-  This toolkit distributes engineering rules, silent session continuity hooks,
-  non-destructive client configuration and slash commands, zero-context
-  cross-client selection cards with stateless background invocation, and a
-  standalone private cloud history archiver across Antigravity, Codex, Claude
-  Code, DeepSeek Harness, and OpenCode. Built on a single-repo dual-domain
-  architecture, all runtime utilities rely exclusively on the Python 3.14
-  standard library on Windows and Linux. They support Lean-free --runtime-only
-  self-tests, read-only SQLite snapshots, Windows extended-length paths, and
-  managed cross-release asset retirement while preserving user customizations.
-  The decoupled scientific axiom domain is organized into 11 flat modules and
-  models a 3D unidirectional acyclic axiom graph spanning 14 disciplinary
-  sectors arranged in a multi-ring architecture with three-tier anti-backflow
-  rules and global C0 continuous reference spaces. It also provides a
-  multi-state logical relation verifier, a ten-pack mechanism case library
-  across five categories, and a multi-step typed sequent DAG engine verified
+  This toolkit distributes a compact always-on global rule budget, five
+  on-demand skills (cae-interop, cae-history, cae-writing, cae-numerical, and
+  cae-axioms), native read-only and cleanroom subagent specifications
+  (readonly-*) across four card-capable clients, silent session continuity
+  hooks, non-destructive client configurations and slash commands,
+  zero-context cross-client selection cards with headless context-watermark
+  and compaction telemetry, and a standalone private cloud history archiver
+  across Antigravity, Codex, Claude Code, DeepSeek Harness, and OpenCode.
+  Built on a single-repo dual-domain architecture, all runtime utilities rely
+  exclusively on the Python 3.14 standard library on Windows and Linux. They
+  support Lean-free --runtime-only deployment and self-tests, read-only SQLite
+  snapshots, Windows extended-length paths, and managed cross-release asset
+  retirement while preserving user customizations. The decoupled scientific
+  domain provides quantitative numerical operator and solver verification
+  criteria, academic and engineering writing specifications, and a modular
+  formal axiom engine that models a 3D unidirectional acyclic axiom graph
+  spanning 14 disciplinary sectors in a multi-ring architecture with
+  three-tier anti-backflow rules and global C0 continuous reference spaces,
+  together with a multi-state logical relation verifier, a ten-pack mechanism
+  case library across five categories, and a typed sequent DAG engine verified
   through Lean 4.36.0 KernelAudit replay (Init only).
 keywords:
   - scientific-computing

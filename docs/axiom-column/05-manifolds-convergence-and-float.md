@@ -54,8 +54,8 @@ concept_cids:
   - h_45323f9c3fa4
   - h_bd28e41287db
   - h_e7e831d9bee6
-  - h_d323f1ba6e22
-  - h_d7ffdf6d496b
+  - h_a5bc13fbd35a
+  - h_2d2545723cd0
 case_ids:
   - CAE-AX-0032
   - CAE-AX-0033
@@ -102,6 +102,8 @@ lean_theorems:
   - CaeAxioms.Witnesses.nlp_local_stationary_trap_vs_lower_bound_cert_witness
   - CaeAxioms.Generated.thm_h_b1aee88d80fa
   - CaeAxioms.Core.dae_pde_zero_residual_uniqueness_undetermined
+  - CaeAxioms.Core.dae_pde_system_class_uniqueness_undetermined
+  - CaeAxioms.Witnesses.dae_pde_system_class_uniqueness_undetermined_witness
   - CaeAxioms.Core.orthog_decomp_induces_approx_lower_bound
   - CaeAxioms.Core.subspace_approx_not_below_best_bound
   - CaeAxioms.Witnesses.span_sampling_trapped_in_subspace_orthogonal_complement
@@ -176,7 +178,7 @@ verification_status: "KERNEL_VERIFIED"
 | `CAE-AX-0038` | `counterexample` | `target_claim` | 逐项逆有界增益发散不收敛：`CaeAxioms.Core.uniform_family_error_bound` 与 `CaeAxioms.Core.per_index_bound_not_uniform_family_convergence`——逐项残差 $r_k = \frac{1}{k+1} \to 0$，增益因子 $C_k = k + 1$ 随 $k$ 发散，误差恒为 $e_k = 1$ 不趋零 |
 | `CAE-AX-0073` | `positive` | `—` | 精确整数格点超累加器：`CaeAxioms.Core.exact_lattice_superaccumulator_order_and_grouping_invariant` 与 `CaeAxioms.Generated.thm_h_42520a141954`——经单射嵌入可消去交换加法群后，归约恢复严格交换律与结合律 |
 | `CAE-AX-0074` | `fallacy` | `inference_leap` | 广义非线性规划驻点陷阱与全局下界证书：`CaeAxioms.Core.local_stationarity_many_to_one_unmeasurable_global_opt`、`CaeAxioms.Core.global_lower_bound_cert_bounds_optimality_gap`、`CaeAxioms.Witnesses.nlp_local_stationary_trap_vs_lower_bound_cert_witness` 与 `CaeAxioms.Generated.thm_h_b1aee88d80fa`——局部一阶驻点残差归零属多对一折叠，须由全局下界证书控住最优性间隙 |
-| `CAE-AX-0075` | `counterexample` | `target_claim` | 连续 DAE/PDE 零残差解唯一性待定：`CaeAxioms.Core.dae_pde_zero_residual_uniqueness_undetermined`——演化残差与代数约束归零同时存在多解与单解模型，解唯一性保持语义待定 |
+| `CAE-AX-0075` | `counterexample` | `target_claim` | 连续 DAE/PDE 零残差解唯一性双层语义待定：`CaeAxioms.Core.dae_pde_zero_residual_uniqueness_undetermined`、`CaeAxioms.Core.dae_pde_system_class_uniqueness_undetermined`、`CaeAxioms.Witnesses.dae_pde_system_class_uniqueness_undetermined_witness`——在同一残差规格下区分非空可解系统类层面的二阶全局解唯一性（`CaeAxioms.Core.HasUniqueSolution`，线性单解对比双根分岔）语义待定与单个多解系统内部的一阶特定解点态身份待定 |
 | `CAE-AX-0147` | `paradox` | `limit_exchange` | 奇异摄动参数与离散步长双极限不对易引发跨区制收敛阶退化：`CaeAxioms.Core.singular_perturbation_double_limit_noncommuting`、`CaeAxioms.Generated.thm_h_e7e831d9bee6`、`CaeAxioms.Witnesses.singular_perturbation_double_limit_order_collapse_witness`——有理误差族 $E\bigl(\frac{1}{n+1}, \frac{1}{m+1}\bigr)$ 的步长减半收缩比最近整数在固定 $n$ 且 $m \ge 3n+2$ 尾部恒稳定于二阶比率 $4$，在固定 $m$ 且 $n \ge 3m+3$ 尾部恒稳定于一阶比率 $2$，真累次极限差 $-2 \neq 0$，耦合有向渐近序 `CaeAxioms.Core.DoubleLimitNonCommutingSpec` 证否统一双极限存在 |
 
 ### 4. 核验判据
@@ -250,7 +252,7 @@ $$C\bigl(\mathrm{retract}(u, d)\bigr) = C\bigl(\mathrm{tangentStep}(u, d)\bigr) 
 | --- | --- | --- | --- |
 | `CAE-AX-0041` | `paradox` | `carrier_exact_vs_float` | 精确算术与有限舍入截断载体消解：`CaeAxioms.Core.approx_add_nonzero_gap_breaks_assoc`、`CaeAxioms.Core.approx_nonassoc_clamped_witness` 与 `CaeAxioms.Witnesses.nonassoc_rounding_breaks_reflection_symmetry`——在 $[-4, 4]$ 饱和截断加法 $\oplus$ 上，精确整数 $((3 + 3) + (-3)) = (3 + (3 + (-3))) = 3$，而截断算术 $(3 \oplus 3) \oplus (-3) = 4 \oplus (-3) = 1 \neq 3 = 3 \oplus (3 \oplus (-3))$ |
 | `CAE-AX-0044` | `positive` | `—` | 网格族一致逆稳定与非精确算术扰动误差上界：`CaeAxioms.Core.uniform_inverse_family_error_bound`、`CaeAxioms.Core.inexact_arithmetic_perturbed_error_bound`——由一致增益 `InverseStability` 族与精确残差加舍入误差上界导出统一解误差界 |
-| `CAE-AX-0146` | `counterexample` | `target_claim` | 高阶无逆多项式矩阵符号迭代原点大导数放大近零奇异微扰：`CaeAxioms.Core.origin_large_slope_amplifies_small_perturbation`、`CaeAxioms.Core.uniform_value_approx_two_point_diff_bound`、`CaeAxioms.Core.inexact_arithmetic_perturbed_error_bound`、`CaeAxioms.Witnesses.high_order_poly_sign_origin_slope_amplification_witness`——五阶奇次符号多项式 $p_5(x) = \frac{1}{8}(15x - 10x^3 + 3x^5)$ 固定 $0, \pm 1$，却因原点导数 $\frac{15}{8} > 1$ 将微扰 $\frac{1}{4} = \frac{2048}{8192}$ 严格放大至 $\frac{3683}{8192}$ |
+| `CAE-AX-0146` | `counterexample` | `target_claim` | 高阶无逆多项式矩阵符号迭代原点大导数放大近零奇异微扰：`CaeAxioms.Core.origin_large_slope_amplifies_small_perturbation`、`CaeAxioms.Core.uniform_value_approx_two_point_diff_bound`、`CaeAxioms.Core.inexact_arithmetic_perturbed_error_bound`、`CaeAxioms.Witnesses.high_order_poly_sign_origin_slope_amplification_witness`——在达到 $m$ 阶局部收敛的唯一最低次数（$2m-1$ 次）奇次多项式族内提升局部收敛阶必增大原点导数斜率；三阶最低次五次奇次符号多项式 $p_5(x) = \frac{1}{8}(15x - 10x^3 + 3x^5)$ 固定 $0, \pm 1$（放宽次数约束下其原点导数 $\frac{15}{8} < 2$ 小于非最低次二阶五次多项式，但仍严格大于 $1$），将微扰 $\frac{1}{4} = \frac{2048}{8192}$ 严格放大至 $\frac{3683}{8192}$ |
 
 ### 4. 核验判据
 

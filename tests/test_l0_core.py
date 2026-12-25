@@ -933,5 +933,184 @@ class TestL0Core(unittest.TestCase):
                 self.assertEqual(chmod_race, [], "中间层身份异常时严禁调用跟随符号链接的 os.chmod")
 
 
+class TestV700Wave1ACore(unittest.TestCase):
+    def test_parse_terminal_verdict_strict_last_line_and_symmetric_markdown(self) -> None:
+        valid_cases = [
+            ("VERDICT: APPROVE", "APPROVE"),
+            ("verdict:\treject\n\n   \n", "REJECT"),
+            ("前置分析完毕。\n**VERDICT: NEEDS_EVIDENCE**  ", "NEEDS_EVIDENCE"),
+            ("结论如下：\n`VERDICT: approve`\n", "APPROVE"),
+            ("上轮结论，暂不建议封版；本轮全部原文行号与反例样例均已核实无误。\nVERDICT: APPROVE", "APPROVE"),
+            ("示例：VERDICT: REJECT\n**VERDICT: APPROVE**", "APPROVE"),
+        ]
+        for text, expected in valid_cases:
+            with self.subTest(valid=text):
+                self.assertEqual(core.parse_terminal_verdict(text), expected)
+
+        invalid_cases = [
+            "",
+            "   \n\t\n",
+            "**VERDICT: APPROVE`",
+            "`VERDICT: APPROVE**",
+            "``VERDICT: APPROVE`",
+            "`VERDICT: APPROVE``",
+            "**VERDICT: APPROVE*",
+            "*VERDICT: APPROVE**",
+            "*VERDICT: APPROVE*",
+            "VERDICT: APPROVE\n补充一句收尾备注。",
+            "VERDICT: REJECT\n以上是原文。",
+            "> VERDICT: APPROVE",
+            "- VERDICT: APPROVE",
+            "示例：VERDICT: APPROVE",
+            "VERDICT: APPROVE (附条件)",
+            "```text\nVERDICT: APPROVE\n```",
+            "VERDICT: UNKNOWN_TOKEN",
+        ]
+        for text in invalid_cases:
+            with self.subTest(invalid=text):
+                self.assertIsNone(core.parse_terminal_verdict(text))
+
+    def test_local_state_receipt_dir_single_source_and_create_modes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l0-rcpt-dir-") as tmp:
+            root = Path(tmp).resolve()
+            proj = root / "project_a"
+            proj.mkdir()
+            state_override = root / "receipt_state"
+            with mock.patch.dict(os.environ, {"UGUARD_RECEIPT_STATE_DIR": str(state_override)}, clear=False):
+                ro_dir = core.local_state_receipt_dir(proj)
+                self.assertIsNotNone(ro_dir)
+                assert ro_dir is not None
+                self.assertEqual(ro_dir.parent, state_override)
+                self.assertFalse(ro_dir.exists(), "默认只读查询不得创建目录")
+
+                rw_dir = core.local_state_receipt_dir(proj, create=True)
+                self.assertEqual(rw_dir, ro_dir)
+                self.assertTrue(ro_dir.is_dir(), "create=True 须创建目录")
+
+            bad_state = root / "unsafe_link_state"
+            with (
+                mock.patch.dict(os.environ, {"UGUARD_RECEIPT_STATE_DIR": str(bad_state)}, clear=False),
+                mock.patch.object(core, "is_safe_local_path", return_value=False),
+            ):
+                self.assertIsNone(core.local_state_receipt_dir(proj))
+                with self.assertRaises(ValueError):
+                    core.local_state_receipt_dir(proj, create=True)
+
+    def test_readonly_sqlite_snapshot_rejects_nonempty_or_unsafe_journal(self) -> None:
+        import contextlib
+        import sqlite3
+
+        with tempfile.TemporaryDirectory(prefix="test-l0-journal-") as tmp:
+            root = Path(tmp).resolve()
+            db = root / "classic.db"
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE items (k INTEGER PRIMARY KEY, v TEXT)")
+                conn.execute("INSERT INTO items VALUES (1, 'committed')")
+                conn.commit()
+
+            journal = Path(str(db) + "-journal")
+            # 1. PERSIST 模式下残留的 0 字节独立普通文件允许只读快照
+            journal.touch()
+            with core.readonly_sqlite_snapshot(db) as conn:
+                self.assertEqual(conn.execute("SELECT k, v FROM items").fetchall(), [(1, "committed")])
+            journal.unlink()
+
+            # 2. 复制前与复制后出现非空 -journal、目录或硬链接均须拒绝并清理临时目录
+            orig_copy = core._copy_sqlite_member
+            orig_mkdtemp = tempfile.mkdtemp
+
+            for stage in ("before", "after"):
+                for kind in ("nonempty", "directory"):
+                    with self.subTest(stage=stage, kind=kind):
+                        created_dirs: list[Path] = []
+
+                        def _spy_mkdtemp(*args, **kwargs) -> str:
+                            d = orig_mkdtemp(*args, **kwargs)
+                            created_dirs.append(Path(d))
+                            return d
+
+                        def _make_journal() -> None:
+                            if kind == "nonempty":
+                                journal.write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + b"\x00" * 64)
+                            else:
+                                journal.mkdir()
+
+                        if stage == "before":
+                            _make_journal()
+
+                        def _copy_hook(src: Path, dst: Path, **kwargs):
+                            n = orig_copy(src, dst, **kwargs)
+                            if stage == "after" and src == db and not journal.exists():
+                                _make_journal()
+                            return n
+
+                        try:
+                            with (
+                                mock.patch("tempfile.mkdtemp", side_effect=_spy_mkdtemp),
+                                mock.patch.object(core, "_copy_sqlite_member", side_effect=_copy_hook),
+                            ):
+                                with self.assertRaises(ValueError):
+                                    with core.readonly_sqlite_snapshot(db):
+                                        self.fail("存在热回滚日志 -journal 时不得返回脏快照")
+                            self.assertTrue(all(not d.exists() for d in created_dirs), "失败后须清理快照临时目录")
+                        finally:
+                            if journal.is_dir():
+                                journal.rmdir()
+                            else:
+                                journal.unlink(missing_ok=True)
+
+    def test_readonly_sqlite_snapshot_closes_connection_on_base_exception(self) -> None:
+        import contextlib
+        import sqlite3
+
+        with tempfile.TemporaryDirectory(prefix="test-l0-baseexc-") as tmp:
+            root = Path(tmp).resolve()
+            db = root / "baseexc.db"
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE items (k INTEGER PRIMARY KEY, v TEXT)")
+                conn.execute("INSERT INTO items VALUES (1, 'ok')")
+                conn.commit()
+
+            real_connect = sqlite3.connect
+            orig_mkdtemp = tempfile.mkdtemp
+            created_dirs: list[Path] = []
+            closed_flags: list[bool] = []
+
+            def _spy_mkdtemp(*args, **kwargs) -> str:
+                d = orig_mkdtemp(*args, **kwargs)
+                created_dirs.append(Path(d))
+                return d
+
+            class _InterruptingConnProxy:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                def execute(self, sql: str, *args, **kwargs):
+                    if "sqlite_master" in sql:
+                        raise KeyboardInterrupt("模拟只读快照校验中途中断")
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def close(self) -> None:
+                    closed_flags.append(True)
+                    self._inner.close()
+
+            def _interrupting_connect(*args, **kwargs):
+                return _InterruptingConnProxy(real_connect(*args, **kwargs))
+
+            with (
+                mock.patch("tempfile.mkdtemp", side_effect=_spy_mkdtemp),
+                mock.patch("sqlite3.connect", side_effect=_interrupting_connect),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    with core.readonly_sqlite_snapshot(db):
+                        self.fail("校验阶段抛出 KeyboardInterrupt 时不应进入上下文体")
+
+            self.assertEqual(closed_flags, [True], "_open_ro_validated 在 BaseException 时必须关闭连接释放句柄")
+            self.assertTrue(
+                created_dirs and all(not d.exists() for d in created_dirs),
+                f"句柄关闭后临时快照目录须在 Windows 上完整清理: {created_dirs}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

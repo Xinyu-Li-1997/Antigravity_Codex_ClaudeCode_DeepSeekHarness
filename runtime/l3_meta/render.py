@@ -22,6 +22,8 @@ MANAGED_START = "<!-- user-guard:managed:start -->"
 MANAGED_END = "<!-- user-guard:managed:end -->"
 MANAGED_COMMAND_MARKER = "<!-- user-guard:managed-command -->"
 OPENCODE_OWNERSHIP_FILE = ".user-guard-opencode.json"
+AGY_OWNERSHIP_FILE = ".user-guard-antigravity.json"
+REPO_GITHUB_URL = "https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness"
 ZOTERO_ENV = {"ZOTERO_LOCAL": "true", "PYTHON_DOTENV_DISABLED": "1", "NO_PROXY": "localhost,127.0.0.1"}
 MANAGED_COMMAND_FILES: tuple[str, ...] = (
     "grill-me.md",
@@ -227,7 +229,9 @@ def _managed_bounds(text: str) -> tuple[int, int] | None:
     start = text.find(MANAGED_START)
     end = text.find(MANAGED_END) + len(MANAGED_END)
     if (text.count(MANAGED_START) != 1 or text.count(MANAGED_END) != 1 or end <= start
-            or (start and text[start - 1] not in "\r\n\ufeff")
+            or (start and text[:start] != "\ufeff" and text[start - 1] not in "\r\n")
+            or (start + len(MANAGED_START) >= len(text) or text[start + len(MANAGED_START)] not in "\r\n")
+            or text[end - len(MANAGED_END) - 1] not in "\r\n"
             or (end < len(text) and text[end] not in "\r\n")):
         raise ValueError("规则文件的受管标记不完整、重复或顺序错误")
     return start, end
@@ -239,7 +243,7 @@ def merge_managed_fence(existing_text: str | None, managed_block: str) -> str:
     bounds = _managed_bounds(original)
     line_end = re.search(r"\r\n|\r|\n", original)
     nl = line_end.group() if line_end else "\n"
-    block = managed_block.strip().replace("\r\n", "\n").replace("\n", nl)
+    block = managed_block.strip("\r\n").replace("\r\n", "\n").replace("\n", nl)
     if _managed_bounds(block) != (0, len(block)):
         raise ValueError("规则模板缺少完整的受管区段")
     if bounds:
@@ -302,24 +306,18 @@ def _format_opencode_permissions_yaml(perms: list[dict[str, Any]]) -> list[str]:
 
 
 def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> dict[str, str]:
-    """从唯一基准文件 agents_spec.json 动态生成各端代理卡片，按目标环境渲染命令并校验 TOML 合法性。"""
+    """从唯一基准文件 agents_spec.json 动态生成四端原生只读与净室代理卡片，并校验 TOML 语法与权限边界。"""
     ctx = _as_context(client_or_ctx)
     client = ctx.client
     if client == "dsh":
         return {}
     spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
     agents: dict[str, Any] = spec.get("agents") or {}
-    self_peer = {
-        "antigravity": "peer-agy",
-        "codex": "peer-codex",
-        "claude": "peer-claude",
-        "opencode": "peer-opencode",
-    }[client]
     files: dict[str, str] = {}
 
     for name, cfg in agents.items():
-        if name == self_peer:
-            continue
+        if name.startswith("peer-"):
+            raise ValueError(f"禁止渲染已退役的跨端包装卡片: {name}")
         summary = render_text(str(cfg.get("summary") or "").strip(), ctx).strip()
         intro = render_text(str(cfg.get("role_intro") or "").strip(), ctx).strip()
         invariants = [
@@ -331,17 +329,25 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
 
         if client == "antigravity":
             cmeta = cfg.get("antigravity") or {}
-            tools = cmeta.get("tools") or []
+            tools = list(cmeta.get("tools") or [])
+            if "finish" in tools:
+                raise ValueError(f"Antigravity 子代理卡片禁止声明未映射挂起工具 finish: {name}")
             fm = [
                 "---",
                 f"name: {name}",
                 f"description: {json.dumps(summary, ensure_ascii=False)}",
                 f"subagent: {'true' if cmeta.get('subagent', True) else 'false'}",
-                f"mainAgent: {'true' if cmeta.get('mainAgent', True) else 'false'}",
+                f"mainAgent: {'true' if cmeta.get('mainAgent', False) else 'false'}",
+            ]
+            if "inheritCustomizations" in cmeta:
+                fm.append(f"inheritCustomizations: {'true' if cmeta['inheritCustomizations'] else 'false'}")
+            if "inheritMcp" in cmeta:
+                fm.append(f"inheritMcp: {'true' if cmeta['inheritMcp'] else 'false'}")
+            fm.extend([
                 f"tools: {json.dumps(tools, ensure_ascii=False)}",
                 "---",
                 "",
-            ]
+            ])
             files[f"{name}.md"] = "\n".join(fm) + body
 
         elif client == "claude":
@@ -362,6 +368,8 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
                 fm.append(f"maxTurns: {cmeta['maxTurns']}")
             if cmeta.get("model"):
                 fm.append(f"model: {cmeta['model']}")
+            if cmeta.get("omitClaudeMd") is True:
+                fm.append("omitClaudeMd: true")
             fm.extend(["---", ""])
             files[f"{name}.md"] = "\n".join(fm) + body
 
@@ -406,39 +414,6 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
             fm.extend(["---", ""])
             files[f"{name}.md"] = "\n".join(fm) + body
 
-    if client == "opencode":
-        clean_desc = "零技能净室只读核查。拒绝文件写入、技能加载、命令行执行与嵌套子代理，仅依据原始文件执行独立缺陷排查"
-        clean_perms = [
-            {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "read", "resource": "*", "effect": "allow"},
-            {"action": "read", "resource": "*.env", "effect": "deny"},
-            {"action": "read", "resource": "*.env.*", "effect": "deny"},
-            {"action": "read", "resource": "*.env.example", "effect": "allow"},
-            {"action": "grep", "resource": "*", "effect": "allow"},
-            {"action": "glob", "resource": "*", "effect": "allow"},
-            {"action": "edit", "resource": "*", "effect": "deny"},
-            {"action": "subagent", "resource": "*", "effect": "deny"},
-            {"action": "shell", "resource": "*", "effect": "deny"},
-            {"action": "skill", "resource": "*", "effect": "deny"},
-        ]
-        clean_fm = [
-            "---",
-            f"description: {json.dumps(clean_desc, ensure_ascii=False)}",
-            "mode: all",
-            "hidden: true",
-            *_format_opencode_permissions_yaml(clean_perms),
-            "---",
-            "",
-        ]
-        clean_body = (
-            "你是严格零技能先验、零写入的净室只读审查代理。\n\n"
-            "- 仅凭目标源码、公式推导、配置文件与测试原文开展第一性原理缺陷排查，不加载任何外部技能包或上游模板先验。\n"
-            "- 严禁创建、修改或删除任何文件，严禁运行命令行脚本或派发子代理；需要编译、运行测试或算例才能确认的事项统一列入“未验证”清单交回调用方。\n"
-            "- 每条审查结论必须附带精确文件路径与行号范围（如 #L10-L25）及原文摘录，严格区分逻辑或守恒律硬缺陷、显式前提下的工程近似与未验证边界。\n"
-            "- 统一使用准确平实的简体中文及所属领域的标准专业术语返回结构化审查报告。\n"
-        )
-        files["readonly-clean.md"] = "\n".join(clean_fm) + clean_body
-
     return files
 
 
@@ -481,6 +456,67 @@ def parse_command_template(raw_text: str, source_name: str = "") -> tuple[dict[s
     return meta, body_raw
 
 
+_DEPLOYED_MD_LINK_RE = re.compile(
+    r"""(`[^`]*`)|(\[[^\]]+\]\()(?P<url><[^>\n]+>|[^)\s]+)(?P<tail>(?:\s+(?:"[^"]*"|'[^']*'))?\))"""
+)
+
+
+def rewrite_deployed_checklist_links(
+    raw_markdown: str,
+    *,
+    plugin_version: str = "7.0.0",
+    active_skills: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    """将 docs/author-inquiry-checklist.md 中的仓内相对链接重写为受管技能相对路径或固定版本仓库链接。"""
+    ver_clean = (plugin_version or "7.0.0").strip().lstrip("vV") or "7.0.0"
+    tag_ref = f"V{ver_clean}"
+    out_lines: list[str] = []
+    in_fence = False
+
+    def _replace_link(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(1)
+        raw_url = match.group("url")
+        wrapped = raw_url.startswith("<") and raw_url.endswith(">")
+        inner = raw_url[1:-1] if wrapped else raw_url
+        if inner.startswith(("http://", "https://", "mailto:", "file://", "conversation://", "#")):
+            return match.group(0)
+        path_part, sep, frag = inner.partition("#")
+        suffix = f"#{frag}" if sep else ""
+        repo_parts: list[str] = ["docs"]
+        for seg in path_part.split("/"):
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                if repo_parts:
+                    repo_parts.pop()
+            else:
+                repo_parts.append(seg)
+        if len(repo_parts) >= 4 and repo_parts[0] == "template" and repo_parts[1] == "skills" and repo_parts[2] in active_skills:
+            rewritten = "../../" + "/".join(repo_parts[2:]) + suffix
+        else:
+            rewritten = f"{REPO_GITHUB_URL}/blob/{tag_ref}/{'/'.join(repo_parts)}{suffix}"
+        final_url = f"<{rewritten}>" if wrapped else rewritten
+        return f"{match.group(2)}{final_url}{match.group('tail')}"
+
+    for line in raw_markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.strip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out_lines.append(line)
+            continue
+        out_lines.append(line if in_fence else _DEPLOYED_MD_LINK_RE.sub(_replace_link, line))
+    return "\n".join(out_lines)
+
+
+def is_managed_command_file(raw: bytes) -> bool:
+    """仅识别模板末尾独占一行的受管注释，保留正文中引用标记的私人命令。"""
+    try:
+        text = raw.decode("utf-8-sig").rstrip("\r\n")
+    except UnicodeDecodeError:
+        return False
+    return text.endswith(("\n" + MANAGED_COMMAND_MARKER, "\r" + MANAGED_COMMAND_MARKER)) or text == MANAGED_COMMAND_MARKER
+
+
 def render_command_templates(commands_dir: Path, client_or_ctx: str | RenderContext) -> dict[str, str]:
     """为 OpenCode（完整 V2 frontmatter）与 Claude Code 渲染受管自定义斜杠命令模板。"""
     ctx = _as_context(client_or_ctx)
@@ -492,7 +528,10 @@ def render_command_templates(commands_dir: Path, client_or_ctx: str | RenderCont
         if not fpath.is_file():
             raise ValueError(f"缺少受管命令模板: {fpath}")
         meta, body_raw = parse_command_template(fpath.read_text(encoding="utf-8-sig"), fname)
-        rendered_body = render_text(body_raw, ctx)
+        rendered_body = render_text(body_raw, ctx).replace(
+            "(../../docs/author-inquiry-checklist.md)",
+            "(../skills/cae-interop/references/author-inquiry-checklist.md)",
+        )
         desc_json = json.dumps(str(meta["description"]).strip(), ensure_ascii=False)
         if ctx.client == "opencode":
             fm = [
@@ -513,6 +552,31 @@ def render_command_templates(commands_dir: Path, client_or_ctx: str | RenderCont
         body_norm = rendered_body if rendered_body.endswith("\n") else (rendered_body + "\n")
         out[fname] = "\n".join(fm) + body_norm + "\n" + MANAGED_COMMAND_MARKER + "\n"
     return out
+
+
+def render_agy_self_check_skill(commands_dir: Path, client_or_ctx: str | RenderContext) -> str:
+    """为 Antigravity 渲染带 disable-model-invocation: true 的手动 /self-check 斜杠技能并重写清单相对链接。"""
+    ctx = _as_context(client_or_ctx)
+    fpath = commands_dir / "self-check.md"
+    if not fpath.is_file():
+        raise ValueError(f"缺少受管命令模板: {fpath}")
+    meta, body_raw = parse_command_template(fpath.read_text(encoding="utf-8-sig"), "self-check.md")
+    rendered_body = render_text(body_raw, ctx).replace(
+        "(../../docs/author-inquiry-checklist.md)",
+        "(../cae-interop/references/author-inquiry-checklist.md)",
+    )
+    base_desc = str(meta["description"]).strip().rstrip("。.")
+    full_desc = f"{base_desc}。仅在用户显式输入斜杠命令时手动触发；常规自动推理回合勿加载。"
+    fm = [
+        "---",
+        "name: self-check",
+        f"description: {json.dumps(full_desc, ensure_ascii=False)}",
+        "disable-model-invocation: true",
+        "---",
+        "",
+    ]
+    body_norm = rendered_body if rendered_body.endswith("\n") else (rendered_body + "\n")
+    return "\n".join(fm) + "# 维护者元思维自检（手动斜杠技能）\n\n" + body_norm
 
 
 _UNSAFE_CMD_PATH_CHARS = frozenset({"\x00", "\r", "\n", '"'})
@@ -543,7 +607,7 @@ def render_hooks_json(client: str, python_exe: str, client_home: Path | None = N
     if client_home is not None:
         _validate_cmd_path(str(client_home), "客户端目录路径")
     if client == "antigravity":
-        agy_hook = f"{client_home.as_posix()}/hooks/uguard_hook.py" if client_home else "./hooks/uguard_hook.py"
+        agy_hook = "./hooks/uguard_hook.py"
         return {
             "user-guard-lifecycle": {
                 "SessionStart": [
@@ -745,53 +809,56 @@ def _strip_defaults_dict(target: dict[str, Any], defaults: dict[str, Any]) -> di
     return out
 
 
-def merge_opencode_config(existing_text: str | None, *, strip: bool = False) -> str:
-    """非破坏性合并或精确剥离 OpenCode opencode.json 受管基线（保留用户 MCP、自定义供应商与显式覆盖值，零密钥写入）。"""
+def _read_opencode_config(existing_text: str | None) -> dict[str, Any]:
     data = _read_settings(existing_text)
     if "plugins" in data and (
         not isinstance(data["plugins"], list) or not all(isinstance(x, str) for x in data["plugins"])
     ):
         raise ValueError("opencode.json 的 plugins 必须为字符串列表")
-    if "experimental" in data and not isinstance(data["experimental"], dict):
-        raise ValueError("opencode.json 的 experimental 必须为 JSON 对象")
-    if "compaction" in data and not isinstance(data["compaction"], dict):
-        raise ValueError("opencode.json 的 compaction 必须为 JSON 对象")
-    if "providers" in data and not isinstance(data["providers"], dict):
-        raise ValueError("opencode.json 的 providers 必须为 JSON 对象")
+    for name in ("experimental", "compaction", "providers"):
+        if name in data and not isinstance(data[name], dict):
+            raise ValueError(f"opencode.json 的 {name} 必须为 JSON 对象")
+    for obj in (data, data.get("experimental", {})):
+        if "subagent_depth" in obj and type(obj["subagent_depth"]) is not int:
+            raise ValueError("opencode.json 的 subagent_depth 必须为整数")
+    return data
 
-    if strip:
-        if existing_text is None:
-            return "{}\n"
-        result = _strip_defaults_dict(data, _OPENCODE_MANAGED_DEFAULTS)
-        if type(result.get("subagent_depth")) is int and result.get("subagent_depth") == 1:
-            result.pop("subagent_depth", None)
-        if "plugins" in result and isinstance(result["plugins"], list):
-            if _OPENCODE_MANAGED_PLUGIN in result["plugins"]:
-                kept_plugins = [p for p in result["plugins"] if p != _OPENCODE_MANAGED_PLUGIN]
-                if kept_plugins:
-                    result["plugins"] = kept_plugins
-                else:
-                    result.pop("plugins")
-        if data == result:
-            return existing_text
-        return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
 
-    migrated_in = copy.deepcopy(data)
-    if type(migrated_in.get("subagent_depth")) is int:
-        legacy_depth = migrated_in.pop("subagent_depth")
-        exp_obj = migrated_in.get("experimental")
-        if not isinstance(exp_obj, dict):
-            exp_obj = {}
-            migrated_in["experimental"] = exp_obj
-        exp_obj.setdefault("subagent_depth", legacy_depth)
-    result = _merge_defaults_dict(migrated_in, _OPENCODE_MANAGED_DEFAULTS)
-    plugins = list(result.get("plugins") or [])
-    if _OPENCODE_MANAGED_PLUGIN not in plugins:
-        plugins.append(_OPENCODE_MANAGED_PLUGIN)
-    result["plugins"] = plugins
-    if existing_text is not None and data == result:
+def merge_opencode_config(existing_text: str | None, *, strip: bool = False) -> str:
+    """合并或比对默认配置。实际卸载应按归属清单调用 strip_opencode_config_with_ownership。"""
+    if not strip:
+        return build_opencode_ownership(existing_text)[0]
+    if existing_text is None:
+        return "{}\n"
+    data = _read_opencode_config(existing_text)
+    result = _strip_defaults_dict(data, _OPENCODE_MANAGED_DEFAULTS)
+    if result.get("subagent_depth") == 1:
+        result.pop("subagent_depth")
+    if _OPENCODE_MANAGED_PLUGIN in result.get("plugins", []):
+        result["plugins"].remove(_OPENCODE_MANAGED_PLUGIN)
+        if not result["plugins"]:
+            result.pop("plugins")
+    if data == result:
         return existing_text
     return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+
+
+def _migrate_opencode_depth(data: dict[str, Any], owned: set[tuple[str, ...]]) -> None:
+    """先确定两处字段的归属，再迁移用户值。旧受管默认值由后续补齐步骤统一处理。"""
+    old = ("subagent_depth",)
+    new = ("experimental", "subagent_depth")
+    legacy = data.pop("subagent_depth", None)
+    current = data.get("experimental", {}).get("subagent_depth")
+    managed_legacy = old in owned and legacy == 1
+    owned.discard(old)
+    if current != _OPENCODE_MANAGED_DEFAULTS["experimental"]["subagent_depth"]:
+        owned.discard(new)
+    if legacy is None or managed_legacy:
+        return
+    if current is not None and new not in owned and current != legacy:
+        raise ValueError("opencode.json 的 subagent_depth 与 experimental.subagent_depth 用户设置冲突")
+    data.setdefault("experimental", {})["subagent_depth"] = legacy
+    owned.discard(new)
 
 
 def _collect_all_leaf_paths(defaults: dict[str, Any], prefix: tuple[str, ...] = ()) -> list[list[str]]:
@@ -808,6 +875,7 @@ def _collect_all_leaf_paths(defaults: dict[str, Any], prefix: tuple[str, ...] = 
 def _collect_added_leaf_paths(
     existing: dict[str, Any],
     defaults: dict[str, Any],
+    preserved_empty: set[tuple[str, ...]],
     prefix: tuple[str, ...] = (),
 ) -> list[list[str]]:
     out: list[list[str]] = []
@@ -817,13 +885,17 @@ def _collect_added_leaf_paths(
             if key not in existing:
                 out.extend(_collect_all_leaf_paths(def_val, cur))
             elif isinstance(existing[key], dict):
-                out.extend(_collect_added_leaf_paths(existing[key], def_val, cur))
+                if not existing[key]:
+                    preserved_empty.add(cur)
+                out.extend(_collect_added_leaf_paths(existing[key], def_val, preserved_empty, cur))
         elif key not in existing:
             out.append(list(cur))
     return sorted(out)
 
 
 def _lookup_default_leaf(path_segs: list[str]) -> tuple[bool, Any]:
+    if path_segs == ["subagent_depth"]:
+        return True, 1  # 旧版清单可直接用于卸载，只回退其原位置的受管默认值。
     cur: Any = _OPENCODE_MANAGED_DEFAULTS
     for seg in path_segs:
         if not isinstance(cur, dict) or seg not in cur:
@@ -839,59 +911,61 @@ def parse_opencode_ownership(raw_text: str | None) -> dict[str, Any] | None:
     if raw_text is None:
         return None
     obj = _read_settings(raw_text)
+    if type(obj.get("schema")) is not int or obj["schema"] != 1:
+        raise ValueError("OpenCode 归属清单版本无效")
     created_file = obj.get("created_file")
     added_plugin = obj.get("added_plugin")
-    added_paths = obj.get("added_paths")
-    if type(created_file) is not bool or type(added_plugin) is not bool or not isinstance(added_paths, list):
+    if type(created_file) is not bool or type(added_plugin) is not bool:
         raise ValueError("OpenCode 归属清单字段类型无效")
-    norm_paths: list[list[str]] = []
-    seen: set[tuple[str, ...]] = set()
-    for entry in added_paths:
-        if not isinstance(entry, list) or not entry or not all(isinstance(s, str) and s for s in entry):
-            raise ValueError("OpenCode 归属清单 added_paths 条目格式无效")
-        key = tuple(entry)
-        if key not in seen:
-            seen.add(key)
-            norm_paths.append(list(entry))
-    norm_paths.sort()
-    return {
-        "schema": 1,
-        "created_file": created_file,
-        "added_paths": norm_paths,
-        "added_plugin": added_plugin,
-    }
+    result: dict[str, Any] = {"schema": 1, "created_file": created_file, "added_plugin": added_plugin}
+    for field in ("added_paths", "preserved_empty"):
+        if field == "preserved_empty" and field not in obj:
+            continue
+        entries = obj.get(field)
+        if not isinstance(entries, list):
+            raise ValueError(f"OpenCode 归属清单 {field} 必须为列表")
+        seen: set[tuple[str, ...]] = set()
+        for entry in entries:
+            if not isinstance(entry, list) or not entry or not all(isinstance(s, str) and s for s in entry):
+                raise ValueError(f"OpenCode 归属清单 {field} 条目格式无效")
+            seen.add(tuple(entry))
+        result[field] = [list(p) for p in sorted(seen)]
+    return result
 
 
 def build_opencode_ownership(
     existing_oc_raw: str | None,
     existing_ownership_raw: str | None = None,
 ) -> tuple[str, str]:
-    """合并 opencode.json 并生成或增量并集更新独立归属清单（绝不向 opencode.json 写入未知键）。"""
-    existing_data = _read_settings(existing_oc_raw)
-    merged_oc = merge_opencode_config(existing_oc_raw, strip=False)
-    new_paths = _collect_added_leaf_paths(existing_data, _OPENCODE_MANAGED_DEFAULTS)
-    existing_plugins = existing_data.get("plugins") or []
-    new_plugin = _OPENCODE_MANAGED_PLUGIN not in existing_plugins
-
+    """先迁移用户配置，再以迁移后缺失的默认项更新归属清单。"""
+    original = _read_opencode_config(existing_oc_raw)
     prev = parse_opencode_ownership(existing_ownership_raw)
-    if prev is None or existing_oc_raw is None:
-        ownership_obj = {
-            "schema": 1,
-            "created_file": existing_oc_raw is None,
-            "added_paths": new_paths,
-            "added_plugin": new_plugin,
-        }
-    else:
-        union_set = {tuple(p) for p in prev["added_paths"]} | {tuple(p) for p in new_paths}
-        if ("subagent_depth",) in union_set:
-            union_set.discard(("subagent_depth",))
-            union_set.add(("experimental", "subagent_depth"))
-        ownership_obj = {
-            "schema": 1,
-            "created_file": prev["created_file"],
-            "added_paths": [list(p) for p in sorted(union_set)],
-            "added_plugin": prev["added_plugin"] or new_plugin,
-        }
+    if existing_oc_raw is None:
+        prev = None
+    owned = {tuple(p) for p in prev["added_paths"]} if prev else set()
+    # 旧清单无空容器记录。仅保存本次补入默认值的空对象和空插件列表的路径。
+    preserved_empty = {tuple(p) for p in prev.get("preserved_empty", [])} if prev else set()
+    if original.get("plugins") == []:
+        preserved_empty.add(("plugins",))
+    data = copy.deepcopy(original)
+    _migrate_opencode_depth(data, owned)
+    result = _merge_defaults_dict(data, _OPENCODE_MANAGED_DEFAULTS)
+    owned.update(tuple(p) for p in _collect_added_leaf_paths(data, _OPENCODE_MANAGED_DEFAULTS, preserved_empty))
+    plugins = result.setdefault("plugins", [])
+    new_plugin = _OPENCODE_MANAGED_PLUGIN not in plugins
+    if new_plugin:
+        plugins.append(_OPENCODE_MANAGED_PLUGIN)
+    merged_oc = existing_oc_raw if original == result and existing_oc_raw is not None else (
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+    )
+    ownership_obj = {
+        "schema": 1,
+        "created_file": prev["created_file"] if prev else existing_oc_raw is None,
+        "added_paths": [list(p) for p in sorted(owned)],
+        "added_plugin": new_plugin or bool(prev and prev["added_plugin"]),
+    }
+    if preserved_empty:
+        ownership_obj["preserved_empty"] = [list(p) for p in sorted(preserved_empty)]
     if existing_ownership_raw is not None and _read_settings(existing_ownership_raw) == ownership_obj:
         return merged_oc, existing_ownership_raw
     return merged_oc, json.dumps(ownership_obj, ensure_ascii=False, indent=2) + "\n"
@@ -902,40 +976,12 @@ def strip_opencode_config_with_ownership(
     ownership_raw: str | None,
 ) -> tuple[str, bool]:
     """按独立归属清单精确剥离本安装器写入的默认字段与插件；缺失归属清单时保留用户自配项且不误删文件。"""
-    data = _read_settings(existing_text)
-    if "plugins" in data and (
-        not isinstance(data["plugins"], list) or not all(isinstance(x, str) for x in data["plugins"])
-    ):
-        raise ValueError("opencode.json 的 plugins 必须为字符串列表")
-    if "experimental" in data and not isinstance(data["experimental"], dict):
-        raise ValueError("opencode.json 的 experimental 必须为 JSON 对象")
-    if "compaction" in data and not isinstance(data["compaction"], dict):
-        raise ValueError("opencode.json 的 compaction 必须为 JSON 对象")
-    if "providers" in data and not isinstance(data["providers"], dict):
-        raise ValueError("opencode.json 的 providers 必须为 JSON 对象")
-
-    if ownership_raw is None:
-        plugins_cur = data.get("plugins") if isinstance(data.get("plugins"), list) else []
-        if _OPENCODE_MANAGED_PLUGIN not in plugins_cur:
-            return existing_text, False
-        safe_fallback_defaults = {
-            k: v for k, v in _OPENCODE_MANAGED_DEFAULTS.items() if k not in ("share", "warming", "$schema")
-        }
-        res_fb = _strip_defaults_dict(data, safe_fallback_defaults)
-        if type(res_fb.get("subagent_depth")) is int and res_fb.get("subagent_depth") == 1:
-            res_fb.pop("subagent_depth", None)
-        kept_p = [p for p in plugins_cur if p != _OPENCODE_MANAGED_PLUGIN]
-        if kept_p:
-            res_fb["plugins"] = kept_p
-        else:
-            res_fb.pop("plugins", None)
-        if res_fb == data:
-            return existing_text, False
-        return json.dumps(res_fb, ensure_ascii=False, indent=2) + "\n", False
-
+    data = _read_opencode_config(existing_text)
     own = parse_opencode_ownership(ownership_raw)
-    assert own is not None
+    if own is None:
+        return existing_text, False
 
+    preserved_empty = {tuple(p) for p in own.get("preserved_empty", [])}
     result = copy.deepcopy(data)
     for path_segs in own["added_paths"]:
         ok_def, def_val = _lookup_default_leaf(path_segs)
@@ -956,7 +1002,10 @@ def strip_opencode_config_with_ownership(
         cur_val = cur[leaf_key]
         if type(cur_val) is type(def_val) and cur_val == def_val:
             cur.pop(leaf_key)
-            for parent_dict, parent_key in reversed(trail):
+            for index in reversed(range(len(trail))):
+                if tuple(path_segs[:index + 1]) in preserved_empty:
+                    break
+                parent_dict, parent_key = trail[index]
                 if isinstance(parent_dict.get(parent_key), dict) and not parent_dict[parent_key]:
                     parent_dict.pop(parent_key)
                 else:
@@ -965,7 +1014,7 @@ def strip_opencode_config_with_ownership(
     if own["added_plugin"] and "plugins" in result and isinstance(result["plugins"], list):
         if _OPENCODE_MANAGED_PLUGIN in result["plugins"]:
             kept_plugins = [p for p in result["plugins"] if p != _OPENCODE_MANAGED_PLUGIN]
-            if kept_plugins:
+            if kept_plugins or ("plugins",) in preserved_empty:
                 result["plugins"] = kept_plugins
             else:
                 result.pop("plugins")

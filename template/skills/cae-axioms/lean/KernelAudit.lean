@@ -282,10 +282,7 @@ private def isTrivialTrueExpr : Nat → Expr → Bool
       else if fn.constName? == some ``Not && args.size == 1 then
         isDefinitelyFalseExpr fuel args[0]!
       else if fn.constName? == some ``Exists && args.size == 2 then
-        match args[1]!.consumeMData with
-        | .lam _ _ b _ =>
-          isTrivialTrueExpr fuel b || (collectTopLeafConjuncts fuel b).any (fun c => isTrivialTrueExpr fuel c)
-        | _ => false
+        false
       else if (fn.constName? == some ``id || fn.constName? == some ``Id) && args.size >= 2 then
         isTrivialTrueExpr fuel args[args.size - 1]!
       else
@@ -316,6 +313,16 @@ private def isDefinitelyFalseExpr : Nat → Expr → Bool
       else if fn.constName? == some ``Iff && args.size == 2 then
         (isTrivialTrueExpr fuel args[0]! && isDefinitelyFalseExpr fuel args[1]!)
           || (isDefinitelyFalseExpr fuel args[0]! && isTrivialTrueExpr fuel args[1]!)
+      else if (fn.constName? == some ``Exists || fn.constName? == some ``Subtype) && args.size == 2 then
+        if isDefinitelyFalseExpr fuel args[0]! then
+          true
+        else
+          match args[1]!.consumeMData with
+          | .lam _ dom body _ =>
+            isDefinitelyFalseExpr fuel dom || isDefinitelyFalseExpr fuel body
+          | pred =>
+            let applied := betaNormalize 32 (.app (pred.liftLooseBVars 0 1) (.bvar 0))
+            isDefinitelyFalseExpr fuel applied
       else if (fn.constName? == some ``id || fn.constName? == some ``Id) && args.size >= 2 then
         isDefinitelyFalseExpr fuel args[args.size - 1]!
       else

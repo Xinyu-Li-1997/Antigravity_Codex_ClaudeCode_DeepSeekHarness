@@ -244,12 +244,12 @@ theorem thm_h_5e82f1579c20 (Idx : Type u0) (X : Type u1) (R : Type u2) (C : CaeA
     ¬ (∀ (x : X), (∀ (i : Idx), checkers i x) ↔ C.target x) :=
   CaeAxioms.Core.same_repr_multi_checker_nonseparable Idx X R C checkers hEach
 
-/-- [rational_mechanics|Z=5/H 可选建模假设] 不交剖分控制体广延量可加平衡假设 (h_0058269026a7)；开放待定项：界面交换通量表达式、内部源项表达式 -/
-structure Hyp_h_0058269026a7 (Pt : Type u0) (V : Type u1) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type u2) (A : CaeAxioms.Core.AdditiveCancelGroup G) where
+/-- [rational_mechanics|Z=5/H 可选建模假设] 不交剖分控制体广延量可加平衡假设 (h_1196b428112c)；开放待定项：界面交换通量表达式、内部源项表达式 -/
+structure Hyp_h_1196b428112c (Pt : Type u0) (V : Type u1) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type u2) (A : CaeAxioms.Core.AdditiveCancelGroup G) where
   balance : CaeAxioms.Core.PartitionedAdditiveBalanceHyp Pt V O G A
 
-theorem hyp_h_0058269026a7_nonempty :
-    Nonempty (Hyp_h_0058269026a7 Bool Int CaeAxioms.Core.intOrderedValueDomain Int CaeAxioms.Core.intAdditiveCancelGroup) :=
+theorem hyp_h_1196b428112c_nonempty :
+    Nonempty (Hyp_h_1196b428112c Bool Int CaeAxioms.Core.intOrderedValueDomain Int CaeAxioms.Core.intAdditiveCancelGroup) :=
   match CaeAxioms.Core.partitionedAdditiveBalanceHyp_nonempty with
   | ⟨b⟩ => ⟨{ balance := b }⟩
 
@@ -267,8 +267,8 @@ theorem thm_h_f67b41ef584f (State : Type u0) (Obs : Type u1) (hRo : Hyp_h_b1fbad
     CaeAxioms.Core.runDiagnosticSchedule State Obs hRo.ro.channel sched s0 = CaeAxioms.Core.iterateEvolution State hRo.ro.channel.evolve sched.length s0 :=
   CaeAxioms.Core.readonly_schedule_trajectory_invariance State Obs hRo.ro sched s0
 
-/-- [rational_mechanics|Z=6/T 定理] 相邻控制体界面通量抵消定理 (h_964a359c6c06)；传递前提假设锥：不交剖分控制体广延量可加平衡假设、正体积有限控制区域假设 -/
-theorem thm_h_964a359c6c06 (Pt : Type u0) (V : Type u1) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type u2) (A : CaeAxioms.Core.AdditiveCancelGroup G) (hBal : Hyp_h_0058269026a7 Pt V O G A) :
+/-- [rational_mechanics|Z=6/T 定理] 相邻控制体界面通量抵消定理 (h_af47721e20d8)；传递前提假设锥：不交剖分控制体广延量可加平衡假设、正体积有限控制区域假设 -/
+theorem thm_h_af47721e20d8 (Pt : Type u0) (V : Type u1) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type u2) (A : CaeAxioms.Core.AdditiveCancelGroup G) (hBal : Hyp_h_1196b428112c Pt V O G A) :
     hBal.balance.reg1.samplePt ≠ hBal.balance.reg2.samplePt ∧ hBal.balance.reg1.volOf hBal.balance.reg1.inRegion ≠ O.zero ∧ hBal.balance.reg2.volOf hBal.balance.reg2.inRegion ≠ O.zero ∧ A.add hBal.balance.bal1 hBal.balance.bal2 = A.add (hBal.balance.extOf (CaeAxioms.Core.DisjointUnion Pt hBal.balance.reg1.inRegion hBal.balance.reg2.inRegion)) (A.add hBal.balance.extSupply1 hBal.balance.extSupply2) :=
   CaeAxioms.Core.adjacent_control_volume_flux_cancels Pt V O G A hBal.balance
 
@@ -361,8 +361,8 @@ theorem hyp_h_e6c89b70a379_nonempty :
   match CaeAxioms.Core.convexEntropyDissipationHyp_nonempty with
   | ⟨e⟩ => ⟨{ entropy := e }⟩
 
-/-- [rational_mechanics|Z=7/T 定理] 开放端口本构插入与强制桥接误差界定理 (h_dfe7d9373465)；传递前提假设锥：不交剖分控制体广延量可加平衡假设、半正定耗散输运符号假设、正体积有限控制区域假设、凸数学熵对单步耗散假设 -/
-theorem thm_h_dfe7d9373465 (Pt : Type u0) (X : Type u1) (V : Type u2) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type u3) (A : CaeAxioms.Core.AdditiveCancelGroup G) (hReg1 : Hyp_h_89630f8982a9 Pt V O) (hReg2 : Hyp_h_89630f8982a9 Pt V O) (hDisj : CaeAxioms.Core.Disjoint Pt hReg1.region.inRegion hReg2.region.inRegion) (extOf : CaeAxioms.Core.AbstractRegion Pt → G) (hAdd : extOf (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion) = A.add (extOf hReg1.region.inRegion) (extOf hReg2.region.inRegion)) (fluxLaw : X → G) (hTrans : Hyp_h_43e7967df328 Pt V O) (hTransSub : CaeAxioms.Core.Subset Pt hTrans.transport.region.inRegion (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion)) (hEnt : Hyp_h_e6c89b70a379 X V O) (hBridge : CaeAxioms.Core.CoerciveBridge X V O) (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → hTrans.transport.region.inRegion p) (hDomEq : hBridge.dom = hEnt.entropy.convexEntropy.inDom) (hPhiEq : hBridge.phi = hEnt.entropy.convexEntropy.phi) :
+/-- [rational_mechanics|Z=7/T 定理] 开放端口本构插入与强制桥接误差界定理 (h_18cdd9c2892c)；传递前提假设锥：不交剖分控制体广延量可加平衡假设、半正定耗散输运符号假设、正体积有限控制区域假设、凸数学熵对单步耗散假设 -/
+theorem thm_h_18cdd9c2892c (Pt : Type u0) (X : Type u1) (V : Type u2) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type u3) (A : CaeAxioms.Core.AdditiveCancelGroup G) (hReg1 : Hyp_h_89630f8982a9 Pt V O) (hReg2 : Hyp_h_89630f8982a9 Pt V O) (hDisj : CaeAxioms.Core.Disjoint Pt hReg1.region.inRegion hReg2.region.inRegion) (extOf : CaeAxioms.Core.AbstractRegion Pt → G) (hAdd : extOf (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion) = A.add (extOf hReg1.region.inRegion) (extOf hReg2.region.inRegion)) (fluxLaw : X → G) (hTrans : Hyp_h_43e7967df328 Pt V O) (hTransSub : CaeAxioms.Core.Subset Pt hTrans.transport.region.inRegion (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion)) (hEnt : Hyp_h_e6c89b70a379 X V O) (hBridge : CaeAxioms.Core.CoerciveBridge X V O) (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → hTrans.transport.region.inRegion p) (hDomEq : hBridge.dom = hEnt.entropy.convexEntropy.inDom) (hPhiEq : hBridge.phi = hEnt.entropy.convexEntropy.phi) :
     A.add (CaeAxioms.Core.plugOpenFluxPort Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hEnt.entropy.u1).bal1 (CaeAxioms.Core.plugOpenFluxPort Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hEnt.entropy.u1).bal2 = extOf (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion) ∧ O.le O.zero (CaeAxioms.Core.sumList V O (List.map hTrans.transport.dissRate pts)) ∧ (∀ (q : Pt), List.Mem q pts → O.le (hTrans.transport.dissRate q) (CaeAxioms.Core.sumList V O (List.map hTrans.transport.dissRate pts))) ∧ (∀ (q : Pt), List.Mem q pts → CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion q) ∧ CaeAxioms.Core.SublevelStep X V O hEnt.entropy.convexEntropy.inDom hEnt.entropy.convexEntropy.phi hEnt.entropy.u1 hEnt.entropy.u0 ∧ O.le (hBridge.err hEnt.entropy.u1) (hBridge.gap (hEnt.entropy.convexEntropy.phi hEnt.entropy.u0)) :=
   CaeAxioms.Core.coupled_balance_transport_entropy_error_bound Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hTrans.transport hTransSub hEnt.entropy hBridge pts hPts hDomEq hPhiEq
 
@@ -468,12 +468,12 @@ theorem thm_h_42520a141954 (F : Type u0) (G : Type u1) (A : CaeAxioms.Core.Addit
     CaeAxioms.Core.Injective F G S.embed ∧ S.accAdd (S.accAdd (S.embed a) (S.embed b)) (S.embed c) = S.accAdd (S.embed a) (S.accAdd (S.embed b) (S.embed c)) ∧ S.accAdd (S.embed a) (S.embed b) = S.accAdd (S.embed b) (S.embed a) :=
   CaeAxioms.Core.exact_lattice_superaccumulator_order_and_grouping_invariant F G A S a b c
 
-/-- [carrier_poly_vv|Z=5/H 可选建模假设] 正权离散求积载体假设 (h_d323f1ba6e22)；开放待定项：具体离散求积载体拓扑类型（网格、宏元点云、切割单元、紧支集时空管或谱基）与多项式精度阶 -/
-structure Hyp_h_d323f1ba6e22 (Pt : Type u0) (V : Type u1) (O : CaeAxioms.Core.OrderedValueDomain V) where
+/-- [carrier_poly_vv|Z=4/H 可选建模假设] 正权离散求积载体假设 (h_a5bc13fbd35a)；开放待定项：具体离散求积载体拓扑类型（网格、宏元点云、切割单元、紧支集时空管或谱基）与多项式精度阶 -/
+structure Hyp_h_a5bc13fbd35a (Pt : Type u0) (V : Type u1) (O : CaeAxioms.Core.OrderedValueDomain V) where
   carrier : CaeAxioms.Core.PositiveQuadratureCarrierHyp Pt V O
 
-theorem hyp_h_d323f1ba6e22_nonempty :
-    Nonempty (Hyp_h_d323f1ba6e22 Int Int CaeAxioms.Core.intOrderedValueDomain) :=
+theorem hyp_h_a5bc13fbd35a_nonempty :
+    Nonempty (Hyp_h_a5bc13fbd35a Int Int CaeAxioms.Core.intOrderedValueDomain) :=
   match CaeAxioms.Core.positiveQuadratureCarrierHyp_nonempty with
   | ⟨c⟩ => ⟨{ carrier := c }⟩
 
@@ -487,10 +487,10 @@ theorem thm_h_bac94053843b (R : Type u0) (OD : CaeAxioms.Core.OrderedIntegralDom
     OD.ord.le B.ciLower B.ciUpper ∧ OD.ord.lt OD.ord.zero B.sysBias ∧ OD.ord.lt B.ciUpper B.qTrue ∧ ¬ OD.ord.le B.qTrue (OD.domain.add B.qEst B.halfWidth) :=
   CaeAxioms.Core.unmeasured_bias_exceeding_halfwidth_escapes_confidence_interval R OD B
 
-/-- [algebra_operator|Z=3/T 定理] 局部预层重叠粘合定理 (h_1936cd49c0c0)；传递前提假设锥：无（纯逻辑或纯数学定理） -/
-theorem thm_h_1936cd49c0c0 (Sec : Type u0) (Patch : Type u1) (Ov : Type u2) (P : CaeAxioms.Core.PresheafOverlapGluingSpec Sec Patch Ov) (hAgree : P.ov1 P.s1 = P.ov2 P.s2) :
-    P.restrict1 (P.glue P.s1 P.s2) = P.s1 ∧ P.restrict2 (P.glue P.s1 P.s2) = P.s2 ∧ P.ov1 (P.restrict1 (P.glue P.s1 P.s2)) = P.ov2 (P.restrict2 (P.glue P.s1 P.s2)) ∧ (∀ (g : Sec), P.restrict1 g = P.s1 → P.restrict2 g = P.s2 → g = P.glue P.s1 P.s2) :=
-  CaeAxioms.Core.presheaf_overlap_agreement_glues_unique_global_section Sec Patch Ov P hAgree
+/-- [algebra_operator|Z=3/T 定理] 局部层重叠粘合定理 (h_62bb7117a0ce)；传递前提假设锥：无（纯逻辑或纯数学定理） -/
+theorem thm_h_62bb7117a0ce (Sec : Type u0) (Patch : Type u1) (Ov : Type u2) (S : CaeAxioms.Core.SheafOverlapGluingSpec Sec Patch Ov) (s1 : Patch) (s2 : Patch) (hAgree : S.ov1 s1 = S.ov2 s2) :
+    S.restrict1 (S.glue s1 s2) = s1 ∧ S.restrict2 (S.glue s1 s2) = s2 ∧ S.ov1 (S.restrict1 (S.glue s1 s2)) = S.ov2 (S.restrict2 (S.glue s1 s2)) ∧ (∀ (g : Sec), S.restrict1 g = s1 → S.restrict2 g = s2 → g = S.glue s1 s2) :=
+  CaeAxioms.Core.sheaf_overlap_agreement_glues_unique_global_section Sec Patch Ov S s1 s2 hAgree
 
 /-- [algebra_operator|Z=4/T 定理] 交换整环莱布尼茨导子平方切律定理 (h_45323f9c3fa4)；传递前提假设锥：无（纯逻辑或纯数学定理） -/
 theorem thm_h_45323f9c3fa4 (R : Type u0) (D : CaeAxioms.Core.IntegralDomain R) (L : CaeAxioms.Core.LeibnizDerivationSpec R D) (a : R) :
@@ -545,10 +545,10 @@ theorem thm_h_a95efa9e9d7e (G : Type u0) (A : CaeAxioms.Core.AdditiveCancelGroup
     O.lt O.zero hB.brownian.quadVar ∧ hB.brownian.quadVar ≠ O.zero ∧ hB.brownian.itoSecondOrderDrift ≠ A.zero ∧ A.add (A.add firstOrderInc hB.brownian.itoSecondOrderDrift) (A.neg firstOrderInc) = hB.brownian.curvatureMap hB.brownian.quadVar ∧ A.add (A.add firstOrderInc hB.brownian.stratToItoShift) (A.neg firstOrderInc) = hB.brownian.stratCouplingMap hB.brownian.quadVar :=
   CaeAxioms.Core.brownian_positive_qv_forces_nonzero_ito_correction G A V O hB.brownian firstOrderInc
 
-/-- [carrier_poly_vv|Z=6/T 定理] 预层斯托克斯与全局连续参考空间汇合定理 (h_809714943905)；传递前提假设锥：无（纯逻辑或纯数学定理） -/
-theorem thm_h_809714943905 (Form0 : Type u0) (Form1 : Type u1) (Form2 : Type u2) (Chain1 : Type u3) (Chain2 : Type u4) (Sec : Type u5) (Patch : Type u6) (G : Type u7) (A : CaeAxioms.Core.AdditiveCancelGroup G) (V : Type u8) (O : CaeAxioms.Core.OrderedValueDomain V) (P : CaeAxioms.Core.PresheafOverlapGluingSpec Sec Patch G) (E : CaeAxioms.Core.ExteriorStokesDualitySpec Form0 Form1 Form2 Chain1 Chain2 G A) (f : Form0) (w : Form1) (cIface : Chain2) (R : CaeAxioms.Core.ContinuousC0ProjectedReferenceSpec G A V O) (hLeftLink : P.ov1 P.s1 = R.refLeft) (hRightLink : P.ov2 P.s2 = R.refRight) (hStokesFluxLink : E.pair1 w (E.bdry2 cIface) = A.add (P.ov1 (P.restrict1 (P.glue P.s1 P.s2))) (A.neg (P.ov2 (P.restrict2 (P.glue P.s1 P.s2))))) (uLevel : G) (uFinest : G) (uPlus : G) (uMinus : G) (hJump : A.add uPlus (A.neg uMinus) ≠ A.zero) :
-    P.restrict1 (P.glue P.s1 P.s2) = P.s1 ∧ P.restrict2 (P.glue P.s1 P.s2) = P.s2 ∧ P.ov1 (P.restrict1 (P.glue P.s1 P.s2)) = R.refLeft ∧ P.ov2 (P.restrict2 (P.glue P.s1 P.s2)) = R.refRight ∧ (∀ (g : Sec), P.restrict1 g = P.s1 → P.restrict2 g = P.s2 → g = P.glue P.s1 P.s2) ∧ E.pair1 (E.d0 f) (E.bdry2 cIface) = A.zero ∧ E.pair2 (E.d1 w) cIface = E.pair1 w (E.bdry2 cIface) ∧ E.pair2 (E.d1 w) cIface = A.zero ∧ A.add R.refLeft (A.neg R.refRight) = A.zero ∧ O.le O.zero R.refResidual ∧ O.le R.refResidual R.deltaFloor ∧ ¬ (A.add uPlus (A.neg R.refLeft) = A.zero ∧ A.add uMinus (A.neg R.refRight) = A.zero) ∧ A.add uLevel (A.neg R.uRef) = A.add (A.add uLevel (A.neg uFinest)) (A.neg (A.add R.uRef (A.neg uFinest))) :=
-  CaeAxioms.Core.presheaf_stokes_c0_single_valued_synthesis Form0 Form1 Form2 Chain1 Chain2 Sec Patch G A V O P E f w cIface R hLeftLink hRightLink hStokesFluxLink uLevel uFinest uPlus uMinus hJump
+/-- [carrier_poly_vv|Z=6/T 定理] 局部层斯托克斯与全局连续参考空间汇合定理 (h_c7d4b3cda35e)；传递前提假设锥：无（纯逻辑或纯数学定理） -/
+theorem thm_h_c7d4b3cda35e (Form0 : Type u0) (Form1 : Type u1) (Form2 : Type u2) (Chain1 : Type u3) (Chain2 : Type u4) (Sec : Type u5) (Patch : Type u6) (G : Type u7) (A : CaeAxioms.Core.AdditiveCancelGroup G) (V : Type u8) (O : CaeAxioms.Core.OrderedValueDomain V) (S : CaeAxioms.Core.SheafOverlapGluingSpec Sec Patch G) (s1 : Patch) (s2 : Patch) (E : CaeAxioms.Core.ExteriorStokesDualitySpec Form0 Form1 Form2 Chain1 Chain2 G A) (f : Form0) (w : Form1) (cIface : Chain2) (R : CaeAxioms.Core.ContinuousC0ProjectedReferenceSpec G A V O) (hLeftLink : S.ov1 s1 = R.refLeft) (hRightLink : S.ov2 s2 = R.refRight) (hStokesFluxLink : E.pair1 w (E.bdry2 cIface) = A.add (S.ov1 (S.restrict1 (S.glue s1 s2))) (A.neg (S.ov2 (S.restrict2 (S.glue s1 s2))))) (uLevel : G) (uFinest : G) (uPlus : G) (uMinus : G) (hJump : A.add uPlus (A.neg uMinus) ≠ A.zero) :
+    S.restrict1 (S.glue s1 s2) = s1 ∧ S.restrict2 (S.glue s1 s2) = s2 ∧ S.ov1 (S.restrict1 (S.glue s1 s2)) = R.refLeft ∧ S.ov2 (S.restrict2 (S.glue s1 s2)) = R.refRight ∧ (∀ (g : Sec), S.restrict1 g = s1 → S.restrict2 g = s2 → g = S.glue s1 s2) ∧ E.pair1 (E.d0 f) (E.bdry2 cIface) = A.zero ∧ E.pair2 (E.d1 w) cIface = E.pair1 w (E.bdry2 cIface) ∧ E.pair2 (E.d1 w) cIface = A.zero ∧ A.add R.refLeft (A.neg R.refRight) = A.zero ∧ O.le O.zero R.refResidual ∧ O.le R.refResidual R.deltaFloor ∧ ¬ (A.add uPlus (A.neg R.refLeft) = A.zero ∧ A.add uMinus (A.neg R.refRight) = A.zero) ∧ A.add uLevel (A.neg R.uRef) = A.add (A.add uLevel (A.neg uFinest)) (A.neg (A.add R.uRef (A.neg uFinest))) :=
+  CaeAxioms.Core.sheaf_stokes_c0_single_valued_synthesis Form0 Form1 Form2 Chain1 Chain2 Sec Patch G A V O S s1 s2 E f w cIface R hLeftLink hRightLink hStokesFluxLink uLevel uFinest uPlus uMinus hJump
 
 /-- [logic_identifiability|Z=3/T 定理] 单向必要条件反例必存与选支充要补齐定理 (h_fa2d3717dd50)；传递前提假设锥：无（纯逻辑或纯数学定理） -/
 theorem thm_h_fa2d3717dd50 (M : Type u0) (C : M → Prop) (T : M → Prop) (G : M → Prop) (hNec : CaeAxioms.Core.RoleNecessaryOnly M C T) :
@@ -640,8 +640,8 @@ theorem thm_h_d0cbb1b4e66e (V : Type u0) (O : CaeAxioms.Core.OrderedValueDomain 
     ∀ (k : Nat), O.le (hContr.contr.errAt k) (hContr.contr.errAt 0) :=
   CaeAxioms.Core.global_contraction_bounds_all_steps V O hContr.contr
 
-/-- [carrier_poly_vv|Z=6/T 定理] 正权离散求积总测度非负定理 (h_d7ffdf6d496b)；传递前提假设锥：正权离散求积载体假设 -/
-theorem thm_h_d7ffdf6d496b (Pt : Type u0) (V : Type u1) (O : CaeAxioms.Core.OrderedValueDomain V) (hQuad : Hyp_h_d323f1ba6e22 Pt V O) :
+/-- [carrier_poly_vv|Z=5/T 定理] 正权离散求积总测度非负定理 (h_2d2545723cd0)；传递前提假设锥：正权离散求积载体假设 -/
+theorem thm_h_2d2545723cd0 (Pt : Type u0) (V : Type u1) (O : CaeAxioms.Core.OrderedValueDomain V) (hQuad : Hyp_h_a5bc13fbd35a Pt V O) :
     (∃ (p : Pt), List.Mem p hQuad.carrier.nodes ∧ hQuad.carrier.region p ∧ O.lt O.zero (hQuad.carrier.weight p)) ∧ O.lt O.zero (CaeAxioms.Core.sumList V O (List.map hQuad.carrier.weight hQuad.carrier.nodes)) ∧ O.le O.zero (CaeAxioms.Core.sumList V O (List.map hQuad.carrier.weight hQuad.carrier.nodes)) :=
   CaeAxioms.Core.positive_quadrature_carrier_total_measure_nonneg Pt V O hQuad.carrier
 
@@ -696,12 +696,12 @@ theorem hyp_h_575cdbf8a7e4_nonempty :
   match CaeAxioms.Core.zeroMeasurePointwiseConstitutiveHyp_nonempty with
   | ⟨z⟩ => ⟨{ ptLimit := z }⟩
 
-/-- [continuous_dae_pde|Z=6/H 可选建模假设] 宏观正测度闭合连续框架相对完备价值取舍假设 (h_ba322920d44a)；开放待定项：微观多体截断引入的残余模型形式偏差具体幅值、宏观计算代价与模型精度取舍的工程阈值 -/
-structure Hyp_h_ba322920d44a (Pt : Type u0) (State : Type u1) (V : Type u2) (O : CaeAxioms.Core.OrderedValueDomain V) where
+/-- [continuous_dae_pde|Z=6/H 可选建模假设] 宏观正测度闭合连续框架相对完备价值取舍假设 (h_e9c5d1edf05c)；开放待定项：微观多体截断引入的残余模型形式偏差具体幅值、宏观计算代价与模型精度取舍的工程阈值 -/
+structure Hyp_h_e9c5d1edf05c (Pt : Type u0) (State : Type u1) (V : Type u2) (O : CaeAxioms.Core.OrderedValueDomain V) where
   macroFrame : CaeAxioms.Core.MacroRelativeCompleteClosureHyp Pt State V O
 
-theorem hyp_h_ba322920d44a_nonempty :
-    Nonempty (Hyp_h_ba322920d44a Int Int Int CaeAxioms.Core.intOrderedValueDomain) :=
+theorem hyp_h_e9c5d1edf05c_nonempty :
+    Nonempty (Hyp_h_e9c5d1edf05c Int Int Int CaeAxioms.Core.intOrderedValueDomain) :=
   match CaeAxioms.Core.macroRelativeCompleteClosureHyp_nonempty with
   | ⟨m⟩ => ⟨{ macroFrame := m }⟩
 

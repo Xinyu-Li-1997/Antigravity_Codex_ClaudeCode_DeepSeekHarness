@@ -1,11 +1,7 @@
 ---
 name: cae-axioms
-description: >
-  面向数理逻辑、纯数学基础、测度论与随机分析、时空相对论、量子非对易、理性力学、平衡统计热力学、混沌跨尺度、有限计算机器与晚绑定离散求积载体的按需受控术语与公理核验技能。
-  提供无仓库层号绑定的三维单向无环公理图（14 学科扇区 `1+5+6+2` 四环架构 × 4 贯穿底线）、带类型相继式推导图前提赤字与爆炸原理阻断演算核（`check-ir` 与 `export-packet`）、
-  五元十分册机制案例库、离线交互式三维可拖动全貌视图（支持单节点上下游锥体展开折叠与自定义合并检查）、科研文稿前提与反例作用域核对、课题 `.cae/project_anchors.md` 四节单源指针审计（`audit-anchors`），
-  以及零外部依赖的 Lean 4.36.0 三模块及外部目标内核重放审计。
-  在用户要求形式化核验、核心推导审查或点名重整课题活档案时按需调用。
+description: >-
+  面向数理逻辑、纯数学基础、测度随机、时空相对论、量子非对易、理性力学、平衡统计热力学、混沌跨尺度与有限机器求积载体的受控术语与三维单向无环公理图核验技能（14 扇区 `1+5+6+2` 四环架构 × 4 贯穿底线），提供带类型相继式前提赤字与爆炸阻断演算（`check-ir`、`export-packet`）、五元十分册案例库、离线三维全貌视图、文稿前提审计、课题 `.cae/project_anchors.md` 四节指针核验（`audit-anchors`）及 Lean 4.36.0 内核重放。仅在形式化核验、核心推导审查或点名重整课题活档案时加载；常规软件工程维护与非公理核验任务勿加载。
 ---
 
 # 受控术语、三维单向公理图与活档案治理技能
@@ -129,7 +125,7 @@ Schema v2 机制案例库按**五元互斥形态（`kind`）**组织为十个平
    {{HISTORY_CMD}} status
    {{HISTORY_CMD}} since --after 2026-12-01T00:00:00Z --until 2026-12-17T00:00:00Z --cwd . --with-user-turns --limit 30
    ```
-   任一命令状态非 `ok` 或 `since` 返回 `truncated: true` 或 `cwd_unmatched` 时严禁推进 `last_reorganized_at`。
+   仅当 `sync` 与 `status` 顶层状态均为 `ok`（前者的 `index.current` 与后者的 `index_current` 均为 `true`），且 `since` 返回 `ok` 或有效空时间窗（`status` 与 `reason` 均为 `no_match`），同时结果满足 `truncated: false` 与 `omitted_sessions: 0` 时，方允许推进 `last_reorganized_at`；若 `sync` 或 `status` 非 `ok`、索引非最新，或 `since` 返回 `truncated: true`、`omitted_sessions > 0`、`cwd_unmatched` 或其他异常状态，严禁推进 `last_reorganized_at`。
 2. **单向分流**：剥离课题路径与批次号的普适案例先入本机 `cases/cases.local.jsonl`，经审批后方升格至上游 `cases/packs/01..10_*.jsonl`；课题具体假设、现役数据批次与单源相对指针（相对 `.cae/` 解析）整篇重写至 `.cae/project_anchors.draft.md`。
 3. **分级核验与原子替换**：按改动范围运行 `audit-anchors`、`verify-cases` 或完整上游核验，经用户确认后原子替换 `.cae/project_anchors.md`。
 

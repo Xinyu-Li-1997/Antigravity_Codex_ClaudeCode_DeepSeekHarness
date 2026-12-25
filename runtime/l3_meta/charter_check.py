@@ -121,8 +121,18 @@ _PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github_pat_token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b")),
 )
 
-_IGNORE_DIRS = {".git", "__pycache__", ".timestamps", ".agents", "state", "tmp_handoff"}
+_IGNORE_DIRS = {
+    ".git",
+    "__pycache__",
+    ".timestamps",
+    ".agents",
+    "state",
+    "tmp_handoff",
+    ".integration-evidence",
+    "codex临时计划",
+}
 _TEXT_EXTS = {".py", ".md", ".tmpl", ".json", ".jsonl", ".tsv", ".lean", ".yml", ".yaml", ".ps1", ".sh", ".cff", ".toml", ".svg", ".html"}
+_PRIVACY_TEXT_EXTS = _TEXT_EXTS | {".log", ".txt", ".out", ".csv"}
 _EXTENSIONLESS_TEXT_FILES = frozenset({"NOTICE", "LICENSE"})
 _CLI_ENTRYPOINTS = (
     "install.py",
@@ -135,6 +145,17 @@ _ALLOWED_SOURCE_EXTS = frozenset({".py", ".lean", ".ps1", ".sh"})
 _LEAN_VERSION_HEADER_RE = re.compile(r"^\s*Lean\s*\(\s*version\s+([0-9A-Za-z.+_-]+)(?:[,\s)]|$)")
 _ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _SVG_2M_RE = re.compile(r"(?:^|[^0-9a-z])l?2m(?![a-z])", re.I)
+
+
+def is_in_ignored_dir(
+    rel_parts: tuple[str, ...] | list[str],
+    ignore_dirs: set[str] | frozenset[str] = _IGNORE_DIRS,
+    *,
+    is_dir: bool = False,
+) -> bool:
+    """判断相对路径是否位于受忽略目录内（文件仅检查父目录层级，目录检查全部目录层级）。"""
+    dir_parts = rel_parts if is_dir else rel_parts[:-1]
+    return any(part in ignore_dirs for part in dir_parts)
 
 
 def _has_cli_token(text: str, token: str) -> bool:
@@ -365,7 +386,9 @@ def _check_one_way_ast_layers(repo: Path) -> dict[str, Any]:
 
     # 递归核查仓库内其余全部受管 .py 文件（含 tests/ 等）的标准库纯洁性
     for pf in sorted(repo.rglob("*.py")):
-        if any(part in _IGNORE_DIRS for part in pf.relative_to(repo).parts):
+        if not pf.is_file():
+            continue
+        if is_in_ignored_dir(pf.relative_to(repo).parts, _IGNORE_DIRS):
             continue
         if pf.resolve() in checked_files:
             continue
@@ -378,14 +401,47 @@ def _check_one_way_ast_layers(repo: Path) -> dict[str, Any]:
             if "sys.dont_write_bytecode = True" not in ep_txt:
                 issues.append(f"CLI 入口脚本缺少字节码禁写防护 (sys.dont_write_bytecode = True): {rel_entry}")
 
-    caches = [p.relative_to(repo).as_posix() for p in repo.rglob("__pycache__") if ".git" not in p.parts]
+    pycache_parent_ignore = _IGNORE_DIRS - {"__pycache__"}
+    caches = [
+        p.relative_to(repo).as_posix()
+        for p in repo.rglob("__pycache__")
+        if not is_in_ignored_dir(p.relative_to(repo).parts, pycache_parent_ignore)
+    ]
     if caches:
         issues.append(f"仓库残留 __pycache__: {caches[:5]}")
     return {"ok": not issues, "issues": issues}
 
 
+def _extract_skill_frontmatter_description(raw_text: str) -> str | None:
+    norm = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    m_fm = re.match(r"^---\n([\s\S]*?)\n---\n", norm)
+    if not m_fm:
+        return None
+    desc_lines: list[str] = []
+    in_desc = False
+    for ln in m_fm.group(1).splitlines():
+        if ln.startswith("description:"):
+            in_desc = True
+            tail = ln.split(":", 1)[1].strip()
+            if tail not in ("", ">", ">-", "|", "|-"):
+                if tail.startswith('"') and tail.endswith('"'):
+                    try:
+                        desc_lines.append(str(json.loads(tail)))
+                    except ValueError:
+                        desc_lines.append(tail.strip('"'))
+                else:
+                    desc_lines.append(tail.strip("'"))
+        elif in_desc:
+            if ln.startswith((" ", "\t")):
+                desc_lines.append(ln.strip())
+            else:
+                in_desc = False
+    joined = " ".join(x for x in desc_lines if x).strip()
+    return joined or None
+
+
 def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
-    """在内存中校验 5 客户端 × 2 平台 × 2 模式（20 组合，含空格路径）的全部渲染产物，强制零斜杠命令与五向对称隔离。"""
+    """在内存中校验 5 客户端 × 2 平台 × 2 模式（20 组合，含空格路径）的全部渲染产物，强制零斜杠命令、字节预算与五向对称隔离。"""
     issues: list[str] = []
     rel_script_re = re.compile(r"(?<![/\w.-])(?:skills/cae-(?:interop|history|axioms)|scripts/cae_axioms\.py)")
     slash_cmd_re = re.compile(
@@ -407,6 +463,12 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
         "`Stop`",
         "自动注入的历轮原话",
         "连续性钩子与子代理卡片",
+    )
+    dsh_forbidden_card_tokens = (
+        "readonly-clean",
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader",
     )
     self_cli_map = {
         "antigravity": "agy",
@@ -490,6 +552,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                     required_rels.extend([
                         "skills/cae-writing/SKILL.md",
                         "skills/cae-writing/references/prose-baseline.md",
+                        "skills/cae-numerical/SKILL.md",
                         "skills/cae-axioms/SKILL.md",
                         "skills/cae-axioms/scripts/core.py",
                         *expected_axiom_scripts,
@@ -517,7 +580,8 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         )
                 else:
                     leaked_research = [
-                        rel for rel in cfiles if rel.startswith(("skills/cae-writing/", "skills/cae-axioms/"))
+                        rel for rel in cfiles
+                        if rel.startswith(("skills/cae-writing/", "skills/cae-numerical/", "skills/cae-axioms/"))
                     ]
                     if leaked_research:
                         issues.append(f"--runtime-only 禁止分发科研技能文件 ({client}/{plat}): {leaked_research[:5]}")
@@ -531,6 +595,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         "hooks/_lib/transcript.py",
                         "hooks/_lib/recovery.py",
                         "hooks/_lib/handoff.py",
+                        "skills/self-check/SKILL.md",
                     ])
                 elif client == "codex":
                     required_rels.extend([
@@ -563,6 +628,11 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                 for req_rel in required_rels:
                     if req_rel not in cfiles:
                         issues.append(f"渲染产物缺少必需文件 ({client}/{plat}/{mode_tag}): {req_rel}")
+
+                if rules_rel in cfiles and len(cfiles[rules_rel]) > 2560:
+                    issues.append(
+                        f"常驻全局规则超出 2560 字节预算 ({client}/{plat}/{mode_tag}/{rules_rel}): {len(cfiles[rules_rel])} B"
+                    )
 
                 if client == "dsh":
                     bad_dsh = [rel for rel in cfiles if rel == "hooks.json" or rel.startswith(("hooks/", "agents/", "commands/"))]
@@ -608,23 +678,52 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                                 issues.append(f"OpenCode 只读卡片缺少默认全拒或 *.env 凭据读取保护 ({plat}/{mode_tag}/{ro_rel})")
                             if ro_rel in ("agents/readonly-auditor.md", "agents/readonly-clean.md") and "\nmode: all\n" not in ro_txt:
                                 issues.append(f"OpenCode 顶层可调用只读卡片须声明 mode: all ({plat}/{mode_tag}/{ro_rel})")
+                        oc_clean_txt = cfiles.get("agents/readonly-clean.md", b"").decode("utf-8", errors="replace")
+                        if '  - action: skill\n    resource: "*"\n    effect: deny\n' not in oc_clean_txt:
+                            issues.append(f"OpenCode readonly-clean.md 必须声明 skill: deny ({plat}/{mode_tag})")
                     elif client in ("antigravity", "codex"):
                         leaked_cmds = [rel for rel in cfiles if rel.startswith("commands/")]
                         if leaked_cmds:
                             issues.append(f"{client} 不应分发 commands/*.md ({plat}/{mode_tag}): {leaked_cmds}")
 
-                    agent_cards = [rel for rel in cfiles if rel.startswith("agents/")]
-                    min_cards = 8 if client == "opencode" else 7
-                    if len(agent_cards) < min_cards:
-                        issues.append(f"{client}/{plat}/{mode_tag} 代理卡片数量不足: {len(agent_cards)} < {min_cards}")
-                    self_card = {
-                        "antigravity": "agents/peer-agy.md",
-                        "codex": "agents/peer-codex.toml",
-                        "claude": "agents/peer-claude.md",
-                        "opencode": "agents/peer-opencode.md",
-                    }[client]
-                    if self_card in cfiles:
-                        issues.append(f"{client}/{plat}/{mode_tag} 禁止分发指向自身的跨端卡片: {self_card}")
+                    card_ext = ".toml" if client == "codex" else ".md"
+                    expected_cards = {
+                        f"agents/readonly-auditor{card_ext}",
+                        f"agents/readonly-collaborator{card_ext}",
+                        f"agents/readonly-reader{card_ext}",
+                        f"agents/readonly-clean{card_ext}",
+                    }
+                    agent_cards = {rel for rel in cfiles if rel.startswith("agents/")}
+                    leaked_peers = sorted(rel for rel in agent_cards if Path(rel).name.startswith("peer-"))
+                    if leaked_peers:
+                        issues.append(f"{client}/{plat}/{mode_tag} 禁止分发已退役的 peer-* 包装卡片: {leaked_peers}")
+                    if agent_cards != expected_cards:
+                        issues.append(
+                            f"{client}/{plat}/{mode_tag} 代理卡片集合须恰为四张原生只读与净室卡: actual={sorted(agent_cards)}"
+                        )
+                    if client == "antigravity":
+                        for crel in sorted(expected_cards):
+                            ctxt = cfiles.get(crel, b"").decode("utf-8", errors="replace")
+                            if '"finish"' in ctxt:
+                                issues.append(f"Antigravity 卡片禁止包含未映射挂起工具 finish ({plat}/{mode_tag}/{crel})")
+                            if "\nsubagent: true\n" not in ctxt or "\nmainAgent: false\n" not in ctxt:
+                                issues.append(f"Antigravity 卡片须声明 subagent: true 与 mainAgent: false ({plat}/{mode_tag}/{crel})")
+                        agy_clean_txt = cfiles.get("agents/readonly-clean.md", b"").decode("utf-8", errors="replace")
+                        if "\ninheritCustomizations: false\n" not in agy_clean_txt or "\ninheritMcp: false\n" not in agy_clean_txt:
+                            issues.append(f"Antigravity readonly-clean.md 须声明 inheritCustomizations: false 与 inheritMcp: false ({plat}/{mode_tag})")
+                        agy_sc_txt = cfiles.get("skills/self-check/SKILL.md", b"").decode("utf-8", errors="replace")
+                        if "\ndisable-model-invocation: true\n" not in agy_sc_txt:
+                            issues.append(f"Antigravity skills/self-check/SKILL.md 须声明 disable-model-invocation: true ({plat}/{mode_tag})")
+                        if "plugin.json" in cfiles:
+                            try:
+                                pj_obj = json.loads(cfiles["plugin.json"].decode("utf-8"))
+                                if len(str(pj_obj.get("description") or "")) > 160:
+                                    issues.append(f"Antigravity plugin.json description 超出 160 字符 ({plat}/{mode_tag})")
+                                sp_list = pj_obj.get("suggestedPrompts")
+                                if not isinstance(sp_list, list) or len(sp_list) > 3:
+                                    issues.append(f"Antigravity plugin.json suggestedPrompts 须不超过 3 条 ({plat}/{mode_tag})")
+                            except ValueError as exc:
+                                issues.append(f"Antigravity plugin.json 解析失败 ({plat}/{mode_tag}): {exc}")
                     if client == "codex":
                         for rel, raw in cfiles.items():
                             if rel.startswith("agents/") and rel.endswith(".toml"):
@@ -649,7 +748,10 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                                 else:
                                     if f'"{py_sim}"' not in sample_cmd:
                                         issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 未正确引用带空格 Python 3.14 路径")
-                                    if f'"{croot.as_posix()}/hooks/uguard_hook.py"' not in sample_cmd:
+                                    if client == "antigravity":
+                                        if " ./hooks/uguard_hook.py " not in sample_cmd or croot.as_posix() in sample_cmd:
+                                            issues.append(f"antigravity/{plat}/{mode_tag}/hooks.json 必须采用相对路径 ./hooks/uguard_hook.py")
+                                    elif f'"{croot.as_posix()}/hooks/uguard_hook.py"' not in sample_cmd:
                                         issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 未正确引用带空格钩子脚本路径")
 
                 for rel, raw in cfiles.items():
@@ -658,6 +760,38 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                     txt = raw.decode("utf-8", errors="replace")
                     if render._LEFTOVER_DIRECTIVE_RE.search(txt) or render._LEFTOVER_PLACEHOLDER_RE.search(txt):
                         issues.append(f"渲染产物残留条件标记或占位符 ({client}/{plat}/{mode_tag}/{rel})")
+
+                    if rel.endswith(".md"):
+                        in_fence = False
+                        parent_parts = list(Path(rel).parent.parts)
+                        for md_ln in txt.splitlines():
+                            if md_ln.strip().startswith(("```", "~~~")):
+                                in_fence = not in_fence
+                                continue
+                            if in_fence:
+                                continue
+                            for m_lnk in _MD_INLINE_OR_CODE_RE.finditer(md_ln):
+                                lnk_target = m_lnk.group(1) or m_lnk.group(2)
+                                if not lnk_target or lnk_target.startswith(("http://", "https://", "mailto:", "file://", "conversation://", "#")):
+                                    continue
+                                path_part = unquote(lnk_target.split("#", 1)[0])
+                                if not path_part:
+                                    continue
+                                norm_parts = list(parent_parts)
+                                escaped = False
+                                for seg in path_part.split("/"):
+                                    if not seg or seg == ".":
+                                        continue
+                                    if seg == "..":
+                                        if not norm_parts:
+                                            escaped = True
+                                            break
+                                        norm_parts.pop()
+                                    else:
+                                        norm_parts.append(seg)
+                                resolved_rel = "/".join(norm_parts)
+                                if escaped or resolved_rel not in cfiles:
+                                    issues.append(f"分发态 Markdown 仓外断链 ({client}/{plat}/{mode_tag}/{rel}) -> {lnk_target}")
 
                     is_rules_doc = rel in ("rules/AGENTS.md", "AGENTS.md", "CLAUDE.md")
                     is_rendered_doc = is_rules_doc or rel.endswith("/SKILL.md") or rel.startswith(("agents/", "commands/"))
@@ -681,7 +815,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                             issues.append(f"全局规则禁止硬编码客户端斜杠命令 '{m_slash.group(0)}' ({client}/{plat}/{mode_tag}/{rel})")
                         if "GOAL_CANCELLED" in txt:
                             issues.append(f"全局规则禁止硬编码宿主内部标记 GOAL_CANCELLED ({client}/{plat}/{mode_tag}/{rel})")
-                        if runtime_only and ("cae-writing" in txt or "cae-axioms" in txt):
+                        if runtime_only and ("cae-writing" in txt or "cae-numerical" in txt or "cae-axioms" in txt):
                             issues.append(f"--runtime-only 全局规则残留未安装技能引用 ({client}/{plat}/{rel})")
 
                     # 五向对称跨端专属词隔离检查
@@ -696,6 +830,10 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         for tok in no_hook_forbidden_tokens:
                             if tok in txt:
                                 issues.append(f"{client} 全局规则泄露外部钩子承诺 '{tok}' ({plat}/{mode_tag}/{rel})")
+                    if client == "dsh" and rel == "AGENTS.md":
+                        for card_tok in dsh_forbidden_card_tokens:
+                            if card_tok in txt:
+                                issues.append(f"dsh 全局规则禁止泄漏外部代理卡片名 '{card_tok}' ({plat}/{mode_tag}/{rel})")
 
                     if rel == "skills/cae-interop/SKILL.md":
                         self_cli = self_cli_map[client]
@@ -755,7 +893,8 @@ def _check_cli_and_preset_contracts(repo: Path) -> dict[str, Any]:
         if not (repo / required_script).is_file():
             issues.append(f"缺少核心入口脚本 {required_script}")
 
-    if deploy.ACTIVE_SKILLS != ("cae-interop", "cae-history", "cae-writing", "cae-axioms"):
+    expected_active_skills = ("cae-interop", "cae-history", "cae-writing", "cae-numerical", "cae-axioms")
+    if deploy.ACTIVE_SKILLS != expected_active_skills:
         issues.append(f"deploy.ACTIVE_SKILLS 与总纲不一致: {deploy.ACTIVE_SKILLS}")
     if (repo / "template" / "skills" / "cae-harness").exists():
         issues.append("template/skills/ 下禁止保留已退役的 cae-harness 目录")
@@ -771,6 +910,22 @@ def _check_cli_and_preset_contracts(repo: Path) -> dict[str, Any]:
             issues.append(
                 f"template/skills/ 子目录集合须严格等于 deploy.ACTIVE_SKILLS（多出: {extra_skills}，缺少: {missing_skills}）"
             )
+        else:
+            neg_boundary_re = re.compile(r"(?:勿加载|切勿加载|严禁加载|勿在|Don't use|Do not use)")
+            for sname in deploy.ACTIVE_SKILLS:
+                sm_file = skills_tpl_root / sname / "SKILL.md"
+                if not sm_file.is_file():
+                    issues.append(f"缺少受管技能入口文件: template/skills/{sname}/SKILL.md")
+                    continue
+                sdesc = _extract_skill_frontmatter_description(sm_file.read_text(encoding="utf-8-sig", errors="replace"))
+                if not sdesc:
+                    issues.append(f"template/skills/{sname}/SKILL.md 缺少有效的 YAML description")
+                    continue
+                max_desc_len = 240 if sname == "cae-numerical" else 480
+                if len(sdesc) > max_desc_len:
+                    issues.append(f"template/skills/{sname}/SKILL.md description 超过 {max_desc_len} 字符上限: {len(sdesc)}")
+                if not neg_boundary_re.search(sdesc):
+                    issues.append(f"template/skills/{sname}/SKILL.md description 缺少显式负向排除句")
 
     commands_tpl_root = repo / "template" / "commands"
     if not commands_tpl_root.is_dir():
@@ -802,7 +957,9 @@ def _check_cli_and_preset_contracts(repo: Path) -> dict[str, Any]:
 
     # 校验全仓所有 .md 文档零未渲染 HTML 条件块残留（防止预览五端混排）
     for md in sorted(repo.rglob("*.md")):
-        if any(part in _IGNORE_DIRS for part in md.relative_to(repo).parts):
+        if not md.is_file():
+            continue
+        if is_in_ignored_dir(md.relative_to(repo).parts, _IGNORE_DIRS):
             continue
         rel = md.relative_to(repo).as_posix()
         if rel in ("CHARTER.md", "CHANGELOG.md") or rel.startswith("tests/"):
@@ -1533,9 +1690,10 @@ def _check_terminology_and_retired_residue(repo: Path) -> dict[str, Any]:
     for f in sorted(repo.rglob("*")):
         if not f.is_file():
             continue
-        rel = f.relative_to(repo).as_posix()
-        if any(part in _IGNORE_DIRS for part in f.relative_to(repo).parts):
+        rel_parts = f.relative_to(repo).parts
+        if is_in_ignored_dir(rel_parts, _IGNORE_DIRS):
             continue
+        rel = f.relative_to(repo).as_posix()
         if f.suffix.lower() not in _TEXT_EXTS and f.name not in _EXTENSIONLESS_TEXT_FILES:
             continue
         txt = f.read_text(encoding="utf-8-sig", errors="replace")
@@ -1621,12 +1779,20 @@ _MD_REF_DEF_RE = re.compile(r"""^\s*\[[^\]]+\]:\s*(?:<([^>\n]+)>|([^\s>]+))""")
 
 def _check_docs_links_and_svgs(repo: Path) -> dict[str, Any]:
     issues: list[str] = []
+    root_agents = repo / "AGENTS.md"
+    if root_agents.is_file():
+        root_agents_bytes = len(root_agents.read_bytes())
+        if root_agents_bytes > 3584:
+            issues.append(f"根目录 AGENTS.md UTF-8 字节数超限: {root_agents_bytes} > 3584")
     anchor_cache: dict[Path, set[str]] = {}
+    repo_resolved = repo.resolve()
     docs_ignore = _IGNORE_DIRS - {".timestamps"}
     for md in sorted(repo.rglob("*.md")):
-        rel = md.relative_to(repo).as_posix()
-        if any(part in docs_ignore for part in md.relative_to(repo).parts):
+        if not md.is_file():
             continue
+        if is_in_ignored_dir(md.relative_to(repo).parts, docs_ignore):
+            continue
+        rel = md.relative_to(repo).as_posix()
         txt = md.read_text(encoding="utf-8-sig", errors="replace")
         in_fence = False
         for line in txt.splitlines():
@@ -1657,6 +1823,13 @@ def _check_docs_links_and_svgs(repo: Path) -> dict[str, Any]:
                 target = (md.parent / decoded_path).resolve() if decoded_path else md.resolve()
                 if not target.exists():
                     issues.append(f"断裂链接 [{rel}] -> {raw}")
+                    continue
+                if target.is_relative_to(repo_resolved) and is_in_ignored_dir(
+                    target.relative_to(repo_resolved).parts,
+                    docs_ignore,
+                    is_dir=target.is_dir(),
+                ):
+                    issues.append(f"链接指向受忽略的临时或运行态目录 [{rel}] -> {raw}")
                     continue
                 if frag and target.suffix.lower() == ".md":
                     anchors = anchor_cache.get(target)
@@ -1703,7 +1876,7 @@ def _check_docs_links_and_svgs(repo: Path) -> dict[str, Any]:
 
     svgs = [
         p for p in sorted(repo.rglob("*.svg"))
-        if not any(part in docs_ignore for part in p.relative_to(repo).parts)
+        if p.is_file() and not is_in_ignored_dir(p.relative_to(repo).parts, docs_ignore)
     ]
     for svg in svgs:
         rel = svg.relative_to(repo).as_posix()
@@ -1755,7 +1928,44 @@ def _check_version_and_asset_manifest(repo: Path) -> dict[str, Any]:
     if not (repo / "CHARTER.md").is_file():
         issues.append("缺少根目录总纲 CHARTER.md")
 
-    plugin_ver = json.loads((repo / "template/user-guard/plugin.json").read_text(encoding="utf-8-sig"))["version"]
+    repo_resolved = repo.resolve()
+    active_ignore = _IGNORE_DIRS - {".timestamps"}
+    if (repo_resolved / ".git").exists():
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git_env["GIT_CEILING_DIRECTORIES"] = str(repo_resolved.parent)
+        try:
+            raw_tracked = subprocess.check_output(
+                ["git", "--no-optional-locks", "ls-files", "--cached", "-z"],
+                cwd=repo_resolved,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                env=git_env,
+            )
+            tracked: set[str] = set()
+            for entry in raw_tracked.split(b"\0"):
+                if not entry:
+                    continue
+                rel_str = entry.decode("utf-8", errors="backslashreplace")
+                rel_parts = tuple(part for part in rel_str.split("/") if part)
+                if is_in_ignored_dir(rel_parts, active_ignore, is_dir=(repo_resolved / rel_str).is_dir()):
+                    tracked.add(rel_str)
+            if tracked:
+                issues.append(f"临时或私有证据目录文件已纳入版本控制: {sorted(tracked)}")
+        except subprocess.CalledProcessError as exc:
+            err_detail = (exc.stderr or b"").decode("utf-8", errors="backslashreplace").strip()
+            suffix = f" ({err_detail})" if err_detail else ""
+            issues.append(f"无法核查临时或私有证据目录的 Git 跟踪状态: {exc}{suffix}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            issues.append(f"无法核查临时或私有证据目录的 Git 跟踪状态: {exc}")
+
+    plugin_obj = json.loads((repo / "template/user-guard/plugin.json").read_text(encoding="utf-8-sig"))
+    plugin_ver = plugin_obj["version"]
+    p_desc = plugin_obj.get("description")
+    if isinstance(p_desc, str) and len(p_desc) > 160:
+        issues.append(f"template/user-guard/plugin.json description 超过 160 字符上限: {len(p_desc)}")
+    p_prompts = plugin_obj.get("suggestedPrompts")
+    if isinstance(p_prompts, list) and len(p_prompts) > 3:
+        issues.append(f"template/user-guard/plugin.json suggestedPrompts 超过 3 条上限: {len(p_prompts)}")
     changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8-sig")
     citation = (repo / "CITATION.cff").read_text(encoding="utf-8-sig")
     first_ver_m = re.search(r"(?m)^##\s+\[([^\]]+)\]", changelog)
@@ -1775,12 +1985,11 @@ def _check_version_and_asset_manifest(repo: Path) -> dict[str, Any]:
     for p in repo.rglob("*"):
         if not p.is_file():
             continue
-        rel = p.relative_to(repo).as_posix()
-        if any(part in _IGNORE_DIRS - {".timestamps"} for part in p.relative_to(repo).parts):
+        if is_in_ignored_dir(p.relative_to(repo).parts, active_ignore):
             continue
         if p.suffix.lower() in src_exts:
             continue
-        actual_non_src.add(rel)
+        actual_non_src.add(p.relative_to(repo).as_posix())
 
     missing = sorted(actual_non_src - listed)
     stale = sorted(listed - actual_non_src)
@@ -1825,14 +2034,20 @@ def _check_privacy_and_redaction(repo: Path) -> dict[str, Any]:
     for f in sorted(repo.rglob("*")):
         if not f.is_file():
             continue
-        if any(part in privacy_ignore for part in f.relative_to(repo).parts):
+        if is_in_ignored_dir(f.relative_to(repo).parts, privacy_ignore):
             continue
         rel = f.relative_to(repo).as_posix()
         if rel in skip_rel_paths or (f.name == "fleet_profile.local.json" and not rel.startswith("template/")):
             continue
-        if f.suffix.lower() not in _TEXT_EXTS and f.name not in _EXTENSIONLESS_TEXT_FILES:
-            continue
-        txt = f.read_text(encoding="utf-8-sig", errors="replace")
+        if f.suffix:
+            if f.suffix.lower() not in _PRIVACY_TEXT_EXTS:
+                continue
+            txt = f.read_text(encoding="utf-8-sig", errors="replace")
+        else:
+            raw = f.read_bytes()
+            if b"\x00" in raw:
+                continue
+            txt = raw.decode("utf-8-sig", errors="replace")
         for label, pat in _PRIVACY_PATTERNS:
             if pat.search(txt):
                 issues.append(f"脱敏违规 [{rel}]: {label}")

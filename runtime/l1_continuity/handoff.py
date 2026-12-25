@@ -70,7 +70,7 @@ def load_handoff_policy(state_dir: Path) -> tuple[str, int]:
         return "advisory", DEFAULT_COMPACT_LIMIT
     try:
         data = json.loads(core.read_bounded_bytes(policy_file, 16384).decode("utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return "advisory", 0
     if not isinstance(data, dict):
         return "advisory", 0
@@ -81,46 +81,67 @@ def load_handoff_policy(state_dir: Path) -> tuple[str, int]:
     return mode, limit if type(limit) is int and limit >= 0 else 0
 
 
+def _counter_file(state_dir: Path, sid: str) -> Path:
+    key = hashlib.sha256(sid.encode("utf-8")).hexdigest()
+    return state_dir / "handoff" / "counts" / f"{key}.json"
+
+
+def _read_count(path: Path, sid: str) -> int:
+    clean = core.strip_win_extended_drive(path).expanduser().absolute()
+    if not (core.is_safe_local_path(clean) and core.win_fs_path(clean).is_file()):
+        raise FileNotFoundError(str(clean))
+    record = json.loads(core.read_bounded_bytes(clean, 16384).decode("utf-8-sig"))
+    if not isinstance(record, dict) or record.get("session_id") != sid:
+        raise ValueError("交接计数的会话标识不符")
+    count = record.get("compactions")
+    if type(count) is not int or count < 0:
+        raise ValueError("交接计数无效")
+    return count
+
+
+def _previous_count(state_dir: Path, sid: str) -> int:
+    try:
+        return _read_count(_counter_file(state_dir, sid), sid)
+    except FileNotFoundError:
+        if sid.casefold() != "policy":
+            try:
+                return _read_count(state_dir / "handoff" / f"{sid}.json", sid)
+            except (OSError, ValueError, RecursionError):
+                pass
+        return 0
+
+
 def get_compaction_count(state_dir: Path, session_id: str) -> int:
-    """只读查询本会话已记录的压缩次数（未记录或异常时返回 0）。"""
+    """只读查询本会话已记录的压缩次数（旧平铺计数仅在新路径缺失且会话标识一致时只读兼容）。"""
     if not transcript.valid_session_id(session_id):
         return 0
-    counter_file = core.strip_win_extended_drive(state_dir / "handoff" / f"{session_id}.json").expanduser().absolute()
-    if not (core.is_safe_local_path(counter_file) and core.win_fs_path(counter_file).is_file()):
-        return 0
     try:
-        prev = json.loads(core.read_bounded_bytes(counter_file, 16384).decode("utf-8-sig"))
-    except (OSError, ValueError):
+        return _previous_count(state_dir, session_id)
+    except (OSError, ValueError, RecursionError):
         return 0
-    if isinstance(prev, dict) and type(prev.get("compactions")) is int and prev["compactions"] >= 0:
-        return prev["compactions"]
-    return 0
 
 
 def record_compaction(state_dir: Path, session_id: str) -> tuple[int, str]:
-    """记录本会话压缩次数；达到阈值时返回温和的交接建议。"""
+    """记录本会话压缩次数至隔离目录 state/handoff/counts/<sha256>.json，绝不触碰 policy.json。"""
     mode, limit = load_handoff_policy(state_dir)
     if mode == "off" or not transcript.valid_session_id(session_id):
         return 0, ""
-    counter_file = core.strip_win_extended_drive(state_dir / "handoff" / f"{session_id}.json").expanduser().absolute()
-    lock_file = state_dir / "handoff" / f".{session_id}.lock"
-    count = 1
+    counter_file = _counter_file(state_dir, session_id)
+    lock_file = counter_file.with_suffix(".lock")
     try:
         with core.advisory_file_lock(lock_file, timeout_sec=1.0, dir_mode=0o700):
-            if core.is_safe_local_path(counter_file) and core.win_fs_path(counter_file).is_file():
-                try:
-                    prev = json.loads(core.read_bounded_bytes(counter_file, 16384).decode("utf-8-sig"))
-                    if isinstance(prev, dict) and type(prev.get("compactions")) is int and prev["compactions"] >= 0:
-                        count = prev["compactions"] + 1
-                except (OSError, ValueError):
-                    count = 1
+            try:
+                prev = _previous_count(state_dir, session_id)
+            except (OSError, ValueError, RecursionError):
+                prev = 0
+            count = prev + 1
             core.atomic_write_json(
                 counter_file,
                 {"session_id": session_id, "compactions": count},
                 reject_hardlink=True,
                 dir_mode=0o700,
             )
-    except (TimeoutError, OSError):
+    except (TimeoutError, OSError, ValueError, RecursionError):
         return 0, ""
     if limit > 0 and count >= limit:
         return count, f"【user-guard】当前会话已压缩 {count} 次（阈值 {limit}），建议适时整理交接摘要并开启新会话。"
@@ -139,10 +160,12 @@ def _claim_single_stop_nudge(
     """记录单次 Stop 续接状态；同类型同一轮次指纹已提醒过则返回 False，数学上杜绝循环。"""
     nudge_dir = state_dir / "stop_nudge"
     safe = transcript.safe_session_key(sid, transcript_path)
-    marker = core.strip_win_extended_drive(nudge_dir / f"{client}_{safe}_{kind}.json").expanduser().absolute()
     lock_file = nudge_dir / f".{client}_{safe}_{kind}.lock"
     try:
         with core.advisory_file_lock(lock_file, timeout_sec=1.0, dir_mode=0o700):
+            marker = core.strip_win_extended_drive(
+                recovery._session_file(nudge_dir / f"{client}_{safe}_{kind}.json")
+            ).expanduser().absolute()
             if core.is_safe_local_path(marker) and core.win_fs_path(marker).is_file():
                 try:
                     prev = json.loads(core.read_bounded_bytes(marker, 8192).decode("utf-8-sig"))
@@ -152,7 +175,7 @@ def _claim_single_stop_nudge(
                     pass
             core.atomic_write_json(marker, {"turn_sig": turn_sig, "kind": kind}, reject_hardlink=True, dir_mode=0o700)
             return True
-    except OSError:
+    except (OSError, ValueError, RecursionError):
         return False
 
 
@@ -177,6 +200,7 @@ def check_stop_incomplete_reply(
             break
 
     tp_visible = ""
+    sid = recovery._extract_session_id(payload)
     has_reasoning = False
     has_tool_call = bool(payload.get("tool_calls") or payload.get("toolCalls"))
     interrupted = False
@@ -185,16 +209,16 @@ def check_stop_incomplete_reply(
 
     tp_raw = payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript")
     if isinstance(tp_raw, str) and tp_raw.strip():
-        cand = core.strip_win_extended_drive(Path(tp_raw)).expanduser().absolute()
-        fs_cand = core.win_fs_path(cand)
-        if core.is_safe_local_path(cand) and fs_cand.is_file():
-            tp_path = cand
+        resolved_tp = transcript.resolve_transcript_target(Path(tp_raw))
+        if resolved_tp is not None:
+            tp_path = resolved_tp
             try:
-                tp_size = fs_cand.stat().st_size
+                tp_size = core.win_fs_path(tp_path).stat().st_size
             except OSError:
                 tp_size = 0
             tp_visible, has_reasoning, tp_tool, interrupted = transcript.inspect_last_assistant_turn(
                 tp_path,
+                sid,
                 _path_verified=True,
             )
             has_tool_call = has_tool_call or tp_tool
@@ -207,26 +231,27 @@ def check_stop_incomplete_reply(
     reminder = ""
     turn_sig = ""
     user_off = -1
-    sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
     tp_key_source = str(tp_path) if tp_path is not None else (tp_raw if isinstance(tp_raw, str) else "")
     not_fully_idle = payload.get("fullyIdle") is False
     if not visible and has_reasoning:
         kind = "empty_reply"
         reminder = EMPTY_REPLY_REMINDER
         if tp_path is not None:
-            user_off = transcript.latest_user_turn_offset(tp_path, _path_verified=True)
+            user_off = transcript.latest_user_turn_offset(tp_path, sid, _path_verified=True)
             if user_off >= 0:
                 turn_sig = f"uoff_{user_off}"
     elif client == "antigravity" and visible:
         fence_balanced = visible.count("```") % 2 == 0
+        quoted = visible.splitlines()[-1].lstrip().startswith(">")
         has_grill_me = False
         called_ask_q = False
         if tp_path is not None:
             has_grill_me, called_ask_q, user_off = transcript.inspect_agy_question_obligation(
                 tp_path,
+                sid,
                 _path_verified=True,
             )
-        if fence_balanced and _TRAILING_COLON_RE.search(visible):
+        if not quoted and fence_balanced and _TRAILING_COLON_RE.search(visible):
             kind = "trailing_colon"
             reminder = TRAILING_COLON_REMINDER
             if tp_path is not None and user_off >= 0:
@@ -236,12 +261,19 @@ def check_stop_incomplete_reply(
             reminder = QUESTION_CARD_REMINDER
             if user_off >= 0:
                 turn_sig = f"uoff_{user_off}"
-        elif fence_balanced and not _CARD_LINK_RE.search(visible[-260:]) and _DANGLING_QUESTION_LEAD_RE.search(visible[-180:]):
+        elif (
+            not not_fully_idle
+            and not called_ask_q
+            and not quoted
+            and fence_balanced
+            and not _CARD_LINK_RE.search(visible[-260:])
+            and _DANGLING_QUESTION_LEAD_RE.search(visible[-180:])
+        ):
             kind = "dangling_question_lead"
             reminder = QUESTION_CARD_REMINDER
             if tp_path is not None and user_off >= 0:
                 turn_sig = f"uoff_{user_off}"
-        elif fence_balanced and _DANGLING_PLAN_EXIT_RE.search(visible[-400:]):
+        elif not not_fully_idle and not quoted and fence_balanced and _DANGLING_PLAN_EXIT_RE.search(visible[-400:]):
             kind = "dangling_plan_exit"
             reminder = PLAN_EXIT_REMINDER
             if tp_path is not None and user_off >= 0:
@@ -277,8 +309,12 @@ def check_stop_incomplete_reply(
                             transcript_path=tp_key_source,
                         ):
                             cwd = Path(str(payload.get("cwd") or payload.get("workspace") or ".")).expanduser()
-                            suppress_health = bool(st.get("saturation_advisory_emitted", False))
-                            if act.get("cursor_reset") and not sid:
+                            suppress_health = (
+                                True
+                                if client == "antigravity"
+                                else bool(st.get("saturation_advisory_emitted", False))
+                            )
+                            if client != "antigravity" and act.get("cursor_reset") and not sid:
                                 suppress_health = False
                             ledger = recovery.build_phase_reconcile_context(
                                 cwd,
@@ -288,6 +324,7 @@ def check_stop_incomplete_reply(
                                 max_total_chars=1400,
                                 _activity=act,
                                 _suppress_health=suppress_health,
+                                _submitted="",
                             )
                             if ledger:
                                 if sid or tp_key_source:

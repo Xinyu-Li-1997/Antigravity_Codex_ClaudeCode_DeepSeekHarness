@@ -504,7 +504,7 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
             "readonly": bool(is_readonly),
             "skills": bool(with_skills),
             "dsh_supported": True,
-            "dsh_note": "DSH 经临时 --patch 禁用技能插件，OpenCode 经 readonly-clean 净室隔离（仅前台交互拒绝无技能）" if not with_skills else "五端均支持",
+            "dsh_note": "五端无头均支持（DSH 经临时 --patch 禁用技能，四端经 readonly-clean 净室隔离；仅前台交互拒绝无技能）" if not with_skills else "五端均支持",
         }
         for pname, (is_headless, is_readonly, with_skills) in peer_agent.PRESETS.items()
     ]

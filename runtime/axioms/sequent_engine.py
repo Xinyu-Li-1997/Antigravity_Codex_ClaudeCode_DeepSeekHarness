@@ -56,7 +56,7 @@ _STEP_SOURCES = frozenset({"standard_sig", "object_proof", "open_premise"})
 _STEP_KEYS = frozenset({
     "id", "context", "inputs", "output", "source", "rule", "input_steps",
     "instantiations", "witness_term", "schema_var", "schema_pattern",
-    "def_name", "def_args", "proof", "concept_cids",
+    "def_name", "def_args", "proof", "concept_cids", "domain_scope",
 })
 _STANDARD_RULES = frozenset({
     "id", "and_intro", "and_elim_left", "and_elim_right",
@@ -541,6 +541,40 @@ def _check_standard_rule(
     return f"未知标准签名规则: {rule!r}"
 
 
+def _require_ir_domain_scope(
+    raw: Any,
+    label: str,
+    *,
+    default: str = lexicon_core.DEFAULT_DOMAIN_SCOPE,
+) -> str:
+    parsed = lexicon_core.normalize_domain_scope(raw, default=default)
+    if parsed is None:
+        raise SequentError("INVALID_DOMAIN_SCOPE", f"{label} domain_scope 必须为非空字符串")
+    return parsed
+
+
+def _check_scoped_chain_explosion(
+    scoped_hyps: dict[str, set[str]],
+    catalog: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    if not scoped_hyps or not catalog:
+        return []
+    conflicts, isolated = lexicon_core.analyze_scoped_mutex_conflicts(
+        scoped_hyps,
+        {"mutex_hypotheses": catalog.get("mutex_hypotheses") or []},
+    )
+    if conflicts:
+        by_cid = catalog.get("by_cid") or {}
+        c0 = conflicts[0]
+        na = str((by_cid.get(c0["cid_a"]) or {}).get("name_zh") or c0["cid_a"])
+        nb = str((by_cid.get(c0["cid_b"]) or {}).get("name_zh") or c0["cid_b"])
+        raise SequentError(
+            "CHAIN_HYPOTHESIS_CONTRADICTION",
+            f"推导链在重叠作用域 {c0['overlap_scopes']} 内同时包含互斥前提 {na} ({c0['cid_a']}) 与 {nb} ({c0['cid_b']})，触发爆炸原理: {c0.get('reason_zh', '')}",
+        )
+    return isolated
+
+
 def evaluate_sequent_ir(
     ir: dict[str, Any],
     project_root: Path,
@@ -557,7 +591,7 @@ def evaluate_sequent_ir(
         eff_lean_dir, eff_lexicon_dir = _resolve_axiom_dirs(lean_dir, lexicon_dir)
         allowed_top = {
             "schema", "subject", "logic_root_only", "pure_math_only", "allowed_hypotheses",
-            "concept_cids", "sorts", "operators", "definitions",
+            "concept_cids", "domain_scope", "sorts", "operators", "definitions",
             "claimed_premises", "steps", "target_step_id", "refutation_probes",
             "source_files", "finite_model",
         }
@@ -567,6 +601,7 @@ def evaluate_sequent_ir(
             if not isinstance(ir.get(lkey, []), list):
                 raise SequentError("INVALID_SCHEMA", f"顶层字段 {lkey!r} 必须为数组")
 
+        ir_domain_scope = _require_ir_domain_scope(ir.get("domain_scope"), "顶层 IR")
         logic_root_only = ir.get("logic_root_only", False)
         if not isinstance(logic_root_only, bool):
             raise SequentError("INVALID_SCHEMA", "logic_root_only 必须为布尔值")
@@ -575,10 +610,33 @@ def evaluate_sequent_ir(
             raise SequentError("INVALID_SCHEMA", "pure_math_only 必须为布尔值")
         raw_allowed_hyps = ir.get("allowed_hypotheses")
         allowed_hypotheses: set[str] | None = None
+        raw_allowed_entries: list[tuple[str, str | None]] = []
         if raw_allowed_hyps is not None:
-            if not isinstance(raw_allowed_hyps, list) or not all(isinstance(x, str) and x.strip() for x in raw_allowed_hyps):
-                raise SequentError("INVALID_SCHEMA", "allowed_hypotheses 必须为非空字符串 CID 数组或空数组")
-            allowed_hypotheses = {x.strip() for x in raw_allowed_hyps}
+            if not isinstance(raw_allowed_hyps, list):
+                raise SequentError("INVALID_SCHEMA", "allowed_hypotheses 必须为数组")
+            allowed_hypotheses = set()
+            for entry in raw_allowed_hyps:
+                if isinstance(entry, str) and entry.strip():
+                    h_clean = entry.strip()
+                    allowed_hypotheses.add(h_clean)
+                    raw_allowed_entries.append((h_clean, ir_domain_scope if "domain_scope" in ir else None))
+                elif isinstance(entry, dict) and set(entry.keys()) <= {"cid", "domain_scope"} and "cid" in entry:
+                    raw_c = entry.get("cid")
+                    if not isinstance(raw_c, str) or not raw_c.strip():
+                        raise SequentError("INVALID_SCHEMA", "allowed_hypotheses 对象元素 cid 必须为非空字符串")
+                    e_scope = _require_ir_domain_scope(
+                        entry.get("domain_scope"),
+                        "allowed_hypotheses[]",
+                        default=ir_domain_scope,
+                    )
+                    h_clean = raw_c.strip()
+                    allowed_hypotheses.add(h_clean)
+                    raw_allowed_entries.append((h_clean, e_scope))
+                else:
+                    raise SequentError(
+                        "INVALID_SCHEMA",
+                        "allowed_hypotheses 元素必须为非空字符串 CID 或 {cid, domain_scope} 对象",
+                    )
 
         needs_catalog = ("concept_cids" in ir) or (allowed_hypotheses is not None) or any(
             isinstance(st, dict)
@@ -595,13 +653,22 @@ def evaluate_sequent_ir(
         catalog: dict[str, Any] | None = (
             _load_axiom_catalog(eff_lean_dir, eff_lexicon_dir) if needs_catalog else None
         )
+        explicit_allowed_scopes: dict[str, set[str]] = {}
         if allowed_hypotheses is not None:
             assert catalog is not None
             for hcid in sorted(allowed_hypotheses):
                 hnode = (catalog.get("by_cid") or {}).get(hcid)
                 if hnode is None or hnode.get("cat") != "H":
                     raise SequentError("INVALID_ALLOWED_HYPOTHESIS", f"allowed_hypotheses 含未知或非 H 类词条: {hcid!r}")
-            # 传递展开允许假设锥，并在入口立即阻断直接或跨层级互斥冲突
+            for hcid, opt_sc in raw_allowed_entries:
+                eff_sc = opt_sc if opt_sc is not None else ir_domain_scope
+                for exp_h in lexicon_core.expand_hypothesis_cone(
+                    [hcid],
+                    catalog.get("closure") or {},
+                    catalog.get("by_cid") or {},
+                ):
+                    explicit_allowed_scopes.setdefault(exp_h, set()).add(eff_sc)
+            # 传递展开允许假设锥；若显式作用域内已出现重叠互斥则立即阻断
             allowed_hypotheses = set(
                 lexicon_core.expand_hypothesis_cone(
                     allowed_hypotheses,
@@ -609,12 +676,15 @@ def evaluate_sequent_ir(
                     catalog.get("by_cid") or {},
                 )
             )
-            _check_chain_explosion(allowed_hypotheses, catalog)
+            if explicit_allowed_scopes:
+                _check_scoped_chain_explosion(explicit_allowed_scopes, catalog)
         referenced_facets: set[str] = set()
         referenced_hyps: set[str] = set()
+        scoped_hyps: dict[str, set[str]] = {}
         validated_cids: set[str] = set()
         if "concept_cids" in ir:
             assert catalog is not None
+            top_hyps: set[str] = set()
             validated_cids.update(
                 _validate_concept_cids(
                     ir["concept_cids"],
@@ -624,9 +694,21 @@ def evaluate_sequent_ir(
                     pure_math_only=pure_math_only,
                     allowed_hypotheses=allowed_hypotheses,
                     referenced_facets=referenced_facets,
-                    referenced_hyps=referenced_hyps,
+                    referenced_hyps=top_hyps,
                 )
             )
+            for h in top_hyps:
+                if (
+                    h in explicit_allowed_scopes
+                    and lexicon_core.DEFAULT_DOMAIN_SCOPE not in explicit_allowed_scopes[h]
+                    and ir_domain_scope not in explicit_allowed_scopes[h]
+                ):
+                    raise SequentError(
+                        "UNDECLARED_HYPOTHESIS_CONE",
+                        f"顶层 IR 在作用域 {ir_domain_scope!r} 引用假设 {h!r}，越出 allowed_hypotheses 允许的作用域 {sorted(explicit_allowed_scopes[h])}",
+                    )
+                scoped_hyps.setdefault(h, set()).add(ir_domain_scope)
+                referenced_hyps.add(h)
 
         sorts: set[str] = set()
         for s_item in ir.get("sorts", []):
@@ -764,6 +846,7 @@ def evaluate_sequent_ir(
             raise SequentError("EMPTY_STEPS", "推导图至少需要一个步骤节点")
         steps_by_id: dict[str, dict[str, Any]] = {}
         step_ctxs: dict[str, dict[str, str]] = {}
+        step_dscopes: dict[str, str] = {}
         for st in raw_steps:
             if not isinstance(st, dict) or (set(st.keys()) - _STEP_KEYS):
                 raise SequentError("INVALID_STEP", f"步骤节点结构或字段非法: {st!r}")
@@ -774,10 +857,13 @@ def evaluate_sequent_ir(
                 raise SequentError("INVALID_STEP", f"步骤 {sid!r} ID 重复或 source 非法")
             if raw_rule is not None and not isinstance(raw_rule, str):
                 raise SequentError("INVALID_STEP", f"步骤 {sid!r} rule 必须为字符串")
+            st_dscope = _require_ir_domain_scope(st.get("domain_scope"), f"步骤 {sid!r}", default=ir_domain_scope)
+            step_dscopes[sid] = st_dscope
             steps_by_id[sid] = st
             step_ctxs[sid] = parse_ctx(st.get("context", []), sorts, f"步骤 {sid}")
             if "concept_cids" in st:
                 assert catalog is not None
+                step_c_hyps: set[str] = set()
                 validated_cids.update(
                     _validate_concept_cids(
                         st["concept_cids"],
@@ -787,10 +873,22 @@ def evaluate_sequent_ir(
                         pure_math_only=pure_math_only,
                         allowed_hypotheses=allowed_hypotheses,
                         referenced_facets=referenced_facets,
-                        referenced_hyps=referenced_hyps,
+                        referenced_hyps=step_c_hyps,
                     )
                 )
-        _check_chain_explosion(referenced_hyps | (allowed_hypotheses or set()), catalog)
+                for h in step_c_hyps:
+                    if (
+                        h in explicit_allowed_scopes
+                        and lexicon_core.DEFAULT_DOMAIN_SCOPE not in explicit_allowed_scopes[h]
+                        and st_dscope not in explicit_allowed_scopes[h]
+                    ):
+                        raise SequentError(
+                            "UNDECLARED_HYPOTHESIS_CONE",
+                            f"步骤 {sid!r} 在作用域 {st_dscope!r} 引用假设 {h!r}，越出 allowed_hypotheses 允许的作用域 {sorted(explicit_allowed_scopes[h])}",
+                        )
+                    scoped_hyps.setdefault(h, set()).add(st_dscope)
+                    referenced_hyps.add(h)
+        _check_scoped_chain_explosion({**explicit_allowed_scopes, **{k: scoped_hyps[k] | explicit_allowed_scopes.get(k, set()) for k in scoped_hyps}}, catalog)
 
         target_id = chk_id(ir.get("target_step_id"), "目标步骤 ID")
         if target_id not in steps_by_id:
@@ -1105,6 +1203,7 @@ def evaluate_sequent_ir(
                     or bool(step_open_cones[df["uniqueness_step_id"]])
                     or bool(step_finite_cones.get(df["uniqueness_step_id"]))
                 }
+                step_op_hyps: set[str] = set()
                 op_gap, compiled_ok = _verify_object_proof_step(
                     sid, st, rec, proj, builtin_hashes,
                     run_lean=run_lean, lean_runner=lean_runner,
@@ -1113,8 +1212,21 @@ def evaluate_sequent_ir(
                     pure_math_only=pure_math_only,
                     allowed_hypotheses=allowed_hypotheses,
                     referenced_facets=referenced_facets,
-                    referenced_hyps=referenced_hyps,
+                    referenced_hyps=step_op_hyps,
                 )
+                st_dscope = step_dscopes[sid]
+                for h in step_op_hyps:
+                    if (
+                        h in explicit_allowed_scopes
+                        and lexicon_core.DEFAULT_DOMAIN_SCOPE not in explicit_allowed_scopes[h]
+                        and st_dscope not in explicit_allowed_scopes[h]
+                    ):
+                        raise SequentError(
+                            "UNDECLARED_HYPOTHESIS_CONE",
+                            f"步骤 {sid!r} 在作用域 {st_dscope!r} 引用假设 {h!r}，越出 allowed_hypotheses 允许的作用域 {sorted(explicit_allowed_scopes[h])}",
+                        )
+                    scoped_hyps.setdefault(h, set()).add(st_dscope)
+                    referenced_hyps.add(h)
                 if op_gap is not None:
                     unbridged_gaps.append(op_gap)
                     cone.add(sid)
@@ -1123,7 +1235,18 @@ def evaluate_sequent_ir(
             step_open_cones[sid] = cone
             step_finite_cones[sid] = f_cone
 
-        _check_chain_explosion(referenced_hyps | (allowed_hypotheses or set()), catalog)
+        def _merged_ir_hyp_scopes() -> dict[str, set[str]]:
+            merged: dict[str, set[str]] = {}
+            for hk, sset in scoped_hyps.items():
+                merged.setdefault(hk, set()).update(sset)
+            for hk, sset in explicit_allowed_scopes.items():
+                merged.setdefault(hk, set()).update(sset)
+            for hk in (allowed_hypotheses or set()):
+                if hk not in merged:
+                    merged[hk] = {ir_domain_scope}
+            return merged
+
+        domain_isolated_pairs = _check_scoped_chain_explosion(_merged_ir_hyp_scopes(), catalog)
 
         claimed_specs: list[tuple[set[tuple[str, str]], tuple[Any, ...]]] = []
         claimed_list: list[dict[str, Any]] = []
@@ -1175,6 +1298,7 @@ def evaluate_sequent_ir(
             dag_cae_consts = dag_res.get("used_cae_constants") or ()
             if dag_cae_consts:
                 dag_catalog = catalog if catalog is not None else _load_axiom_catalog(eff_lean_dir, eff_lexicon_dir)
+                dag_hyps: set[str] = set()
                 for used_c in dag_cae_consts:
                     sym_fac, sym_hyps = sequent_lean._resolve_cae_symbol_meta(used_c, dag_catalog)
                     sequent_lean._enforce_policy_on_symbol(
@@ -1186,10 +1310,22 @@ def evaluate_sequent_ir(
                         pure_math_only=pure_math_only,
                         allowed_hypotheses=allowed_hypotheses,
                         referenced_facets=referenced_facets,
-                        referenced_hyps=referenced_hyps,
+                        referenced_hyps=dag_hyps,
                         catalog=dag_catalog,
                     )
-                _check_chain_explosion(referenced_hyps | (allowed_hypotheses or set()), dag_catalog)
+                for dh in dag_hyps:
+                    if (
+                        dh in explicit_allowed_scopes
+                        and lexicon_core.DEFAULT_DOMAIN_SCOPE not in explicit_allowed_scopes[dh]
+                        and ir_domain_scope not in explicit_allowed_scopes[dh]
+                    ):
+                        raise SequentError(
+                            "UNDECLARED_HYPOTHESIS_CONE",
+                            f"组合 DAG 内核重放在作用域 {ir_domain_scope!r} 引用假设 {dh!r}，越出 allowed_hypotheses 允许的作用域 {sorted(explicit_allowed_scopes[dh])}",
+                        )
+                    referenced_hyps.add(dh)
+                    scoped_hyps.setdefault(dh, set()).add(ir_domain_scope)
+                domain_isolated_pairs = _check_scoped_chain_explosion(_merged_ir_hyp_scopes(), dag_catalog)
             if logic_root_only and dag_res.get("used_arith_carriers"):
                 raise SequentError(
                     "LOGIC_ROOT_CARRIER_LEAK",
@@ -1253,6 +1389,12 @@ def evaluate_sequent_ir(
             result["referenced_facets"] = sorted(referenced_facets)
         if referenced_hyps:
             result["inherited_hypotheses"] = sorted(referenced_hyps)
+            result["hypothesis_domain_scopes"] = {
+                h: sorted(scoped_hyps.get(h, {ir_domain_scope}))
+                for h in sorted(referenced_hyps)
+            }
+        if domain_isolated_pairs:
+            result["domain_isolated_mutex_pairs"] = domain_isolated_pairs
         if result.get("refuted_steps"):
             result["countermodel_scope"] = compute_countermodel_scope(ir, result)
         return result
@@ -1318,7 +1460,7 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
     ir = load_strict_json(ir_raw, label="IR 文件")
     allowed_top = {
         "schema", "subject", "logic_root_only", "pure_math_only", "allowed_hypotheses",
-        "concept_cids", "sorts", "operators", "definitions",
+        "concept_cids", "domain_scope", "sorts", "operators", "definitions",
         "claimed_premises", "steps", "target_step_id", "refutation_probes",
         "source_files", "finite_model",
     }
@@ -1346,7 +1488,7 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
     kept_step_keys = (
         "id", "context", "inputs", "output", "source", "rule", "input_steps",
         "instantiations", "witness_term", "schema_var", "schema_pattern",
-        "def_name", "def_args", "concept_cids",
+        "def_name", "def_args", "concept_cids", "domain_scope",
     )
     pkt_sorts: set[str] = set()
     norm_sorts: list[dict[str, str]] = []
@@ -1405,6 +1547,8 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
     for st in ir["steps"]:
         if set(st.keys()) - _STEP_KEYS:
             raise SequentError("INVALID_STEP", f"步骤 {st.get('id')!r} 包含未允许字段")
+        if "domain_scope" in st:
+            _require_ir_domain_scope(st.get("domain_scope"), f"步骤 {st.get('id')!r}")
         norm_steps.append({k: v for k, v in st.items() if k in kept_step_keys})
 
     public_ir: dict[str, Any] = {
@@ -1416,17 +1560,38 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
         "target_step_id": target,
         "steps": norm_steps,
     }
+    if "domain_scope" in ir:
+        public_ir["domain_scope"] = _require_ir_domain_scope(ir.get("domain_scope"), "顶层 IR")
     for bool_k in ("logic_root_only", "pure_math_only"):
         if bool_k in ir:
             if not isinstance(ir[bool_k], bool):
                 raise SequentError("INVALID_SCHEMA", f"{bool_k} 必须为布尔值")
             public_ir[bool_k] = ir[bool_k]
-    for list_k in ("allowed_hypotheses", "concept_cids"):
-        if list_k in ir:
-            val = ir[list_k]
-            if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
-                raise SequentError("INVALID_SCHEMA", f"{list_k} 必须为非空字符串数组")
-            public_ir[list_k] = [x.strip() for x in val]
+    if "allowed_hypotheses" in ir:
+        val_ah = ir["allowed_hypotheses"]
+        if not isinstance(val_ah, list):
+            raise SequentError("INVALID_SCHEMA", "allowed_hypotheses 必须为数组")
+        norm_ah: list[Any] = []
+        for entry in val_ah:
+            if isinstance(entry, str) and entry.strip():
+                norm_ah.append(entry.strip())
+            elif isinstance(entry, dict) and set(entry.keys()) <= {"cid", "domain_scope"} and "cid" in entry:
+                rc = entry.get("cid")
+                if not isinstance(rc, str) or not rc.strip():
+                    raise SequentError("INVALID_SCHEMA", "allowed_hypotheses 对象元素 cid 必须为非空字符串")
+                if "domain_scope" in entry:
+                    esc = _require_ir_domain_scope(entry.get("domain_scope"), "allowed_hypotheses[]")
+                    norm_ah.append({"cid": rc.strip(), "domain_scope": esc})
+                else:
+                    norm_ah.append({"cid": rc.strip()})
+            else:
+                raise SequentError("INVALID_SCHEMA", "allowed_hypotheses 元素格式非法")
+        public_ir["allowed_hypotheses"] = norm_ah
+    if "concept_cids" in ir:
+        val = ir["concept_cids"]
+        if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+            raise SequentError("INVALID_SCHEMA", "concept_cids 必须为非空字符串数组")
+        public_ir["concept_cids"] = [x.strip() for x in val]
     if "finite_model" in ir:
         fm_obj = FiniteModel(ir["finite_model"], sorts=sorted(pkt_sorts), operators=pkt_symbols)
         public_ir["finite_model"] = fm_obj.canonical

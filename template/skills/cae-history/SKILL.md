@@ -1,8 +1,7 @@
 ---
 name: cae-history
-description: >
-  将 Antigravity、Codex、Claude Code、DeepSeek Harness 和 OpenCode 的可见对话归档到私人云盘。
-  支持本机全文检索、按时间窗口盘点、离线诊断及 Windows、Linux 和 WSL 定时补扫。
+description: >-
+  将 Antigravity、Codex、Claude Code、DeepSeek Harness 和 OpenCode 的可见对话归档到私人云盘，支持本机全文检索、按时间窗口增量盘点（`since`）、离线诊断及 Windows、Linux 和 WSL 定时补扫。仅在跨设备历史对话检索、课题时间窗盘点或排查历史归档与定时补扫时加载；日常代码实现与无需查阅历史会话的任务勿加载。
 ---
 
 # 私人历史归档（cae-history）
@@ -47,10 +46,12 @@ description: >
 {{HISTORY_CMD}} disable
 ```
 
-只有 Antigravity、Codex 和 Claude Code 配有会话结束钩子。DSH 和 OpenCode 依靠手动或定时补扫。当前会话尚未归档的决定须另行核对。重整课题前，依次运行获准的 `sync`、`status` 和 `since`。推进时间基准前，逐项确认以下条件。
+只有 Antigravity、Codex 和 Claude Code 配有会话结束钩子。DSH 与 OpenCode 依靠手动或定时补扫。当前会话尚未归档的决定须另行核对。遇 `deferred_to_sync` 时检查常规补扫结果。遇 `invalid_stop_cwds` 或 `stop_cwds_full` 时保留本机目录登记表，按[会话归属、附件与回执](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/docs/private-history.md#会话归属附件与回执)核查排除条件与尚未归档的来源。
+
+重整课题前，依次运行获准的 `sync`、`status` 和 `since`。推进时间基准前，逐项确认以下条件。
 
 1. `sync` 和 `status` 顶层状态均为 `ok`，前者的 `index.current` 与后者的 `index_current` 均为 `true`。
-2. `since` 返回 `ok`，或状态和原因均为 `no_match`。结果须满足 `truncated: false` 和 `omitted_sessions: 0`。
+2. `since` 返回 `ok`，或有效空时间窗（`status` 和 `reason` 均为 `no_match`），且结果须同时满足 `truncated: false` 和 `omitted_sessions: 0`；若返回 `truncated: true`、`cwd_unmatched` 或其他异常状态则严禁推进 `last_reorganized_at`。
 
 退出码 `0` 也可能表示跳过、离线或部分完成。遇 `unsupported_sqlite` 时核查来源库结构。遇 `sqlite_orphan_session`、`sqlite_orphan_text_part` 或 `sqlite_unresolved_message` 时，核查 OpenCode 会话、消息和正文的关联。遇 `unavailable_manifest` 或清单回退时，先向来源设备核实版本，勿用空清单替代。显式 `reindex` 不发布云盘回执。
 

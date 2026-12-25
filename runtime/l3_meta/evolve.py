@@ -60,6 +60,7 @@ REQUIRED_CLI_FLAGS: dict[str, tuple[tuple[str, ...], ...]] = {
         ("--json",),
         ("--ephemeral",),
         ("--skip-git-repo-check",),
+        ("--effort",),
     ),
     "claude": (
         ("--output-format",),
@@ -89,8 +90,8 @@ REQUIRED_CLI_FLAGS: dict[str, tuple[tuple[str, ...], ...]] = {
 
 MONITORED_CLI_FLAGS: dict[str, tuple[str, ...]] = {
     "agy": ("--input-format", "--output-format", "--print-timeout", "--disable-slash-commands", "--mode", "--sandbox", "--model", "--effort"),
-    "codex": ("-a", "--ask-for-approval", "exec", "--json", "-s", "--sandbox", "-c", "--config", "--skip-git-repo-check", "-C", "-m", "--model", "--enable", "--disable", "--ephemeral", "-p", "--profile", "--strict-config", "-o", "--output-last-message"),
-    "claude": ("-p", "--output-format", "--verbose", "--disable-slash-commands", "--permission-mode", "--permission-prompts", "--tools", "--model", "--effort", "--no-session-persistence", "--desktop"),
+    "codex": ("-a", "--ask-for-approval", "exec", "--json", "-s", "--sandbox", "-c", "--config", "--skip-git-repo-check", "-C", "-m", "--model", "--enable", "--disable", "--ephemeral", "-p", "--profile", "--strict-config", "-o", "--output-last-message", "--effort"),
+    "claude": ("-p", "--output-format", "--verbose", "--disable-slash-commands", "--permission-mode", "--permission-prompts", "--tools", "--model", "--effort", "--no-session-persistence", "--desktop", "--autocompact"),
     "dsh": ("--profile", "--patch", "--json", "--permission-mode", "--approval-policy", "web", "--dump-config", "--dump-default-config", "--dump-config-schema"),
     "opencode": ("--standalone", "--auto", "--model", "--prompt", "run", "--agent", "--format", "--archived", "--worktree", "session"),
 }
@@ -98,7 +99,7 @@ MONITORED_CLI_FLAGS: dict[str, tuple[str, ...]] = {
 BUILTIN_WATCH_SIGNALS: dict[str, tuple[str, ...]] = {
     "agy": ("--dangerously-skip-permissions",),
     "codex": ("--effort", "--reasoning-effort", "--no-skills", "--disable-skills", "--strict-config", "--ignore-user-config", "--output-last-message", "--dangerously-bypass-hook-trust", "remote-control"),
-    "claude": ("--safe-mode", "--restricted", "--include-hook-events", "--strict-mcp-config", "ultrareview"),
+    "claude": ("--safe-mode", "--restricted", "--include-hook-events", "--strict-mcp-config", "ultrareview", "--autocompact"),
     "dsh": ("--from-default-profile", "--session-id", "--add-dir", "rescue"),
     "opencode": ("--hooks", "--sandbox", "--readonly", "--no-skills"),
 }
@@ -823,6 +824,8 @@ def audit_client_adaptation(
     breaking_changes: list[dict[str, Any]] = []
     new_signals: list[dict[str, Any]] = []
     deprecated_signals: list[dict[str, Any]] = []
+    sys_name = _detect_system_name()
+    use_wsl_baseline = sys_name in ("wsl", "linux") or (os.name != "nt" and sys_name != "windows")
 
     for canon, bname in canon_to_base.items():
         cinfo = (fleet.get("clients") or {}).get(canon, {})
@@ -870,10 +873,17 @@ def audit_client_adaptation(
         documented_cmds = (base.get("documented_commands") or {}).get("cli") or []
         missing_in_guide = [cmd for cmd in documented_cmds if (not guide_text) or (cmd not in guide_text)]
 
+        wsl_tested_ver = str(base.get("tested_wsl_cli_version") or "").strip()
+        tested_baseline_ver = (
+            wsl_tested_ver
+            if (use_wsl_baseline and wsl_tested_ver)
+            else str(base.get("tested_cli_version") or "")
+        )
+
         per_client[bname] = {
             "cli_inspected": bool(help_txt),
             "installed_version": cinfo.get("cli_version") or "",
-            "tested_baseline_version": base.get("tested_cli_version") or "",
+            "tested_baseline_version": tested_baseline_ver,
             "missing_required_flags": missing_required,
             "deprecated_flags": client_deprecated,
             "new_capability_signals": detected_new,
@@ -898,6 +908,11 @@ def build_llm_recommendations(
 ) -> dict[str, Any]:
     """汇总本机目录、CC Switch 卡片与官方模型文档，生成待用户审定的模型更新建议。"""
     matrix_models = (profile.get("subscription_matrix") or {}).get("models") or {}
+    matrix_by_lower = {
+        str(k).strip().casefold(): v
+        for k, v in matrix_models.items()
+        if isinstance(v, dict)
+    }
     known_slugs = {k.casefold() for k in matrix_models}
     for m_cfg in matrix_models.values():
         if isinstance(m_cfg, dict) and m_cfg.get("served_version"):
@@ -939,6 +954,8 @@ def build_llm_recommendations(
 
     unregistered_local: list[dict[str, str]] = []
     retiring_detected: list[dict[str, str]] = []
+    context_window_drifts: list[dict[str, Any]] = []
+    seen_window_drifts: set[tuple[str, str]] = set()
     for canon, cinfo in (fleet.get("clients") or {}).items():
         skip_unregistered = (canon == "agy" and agy_api_override)
         for m in cinfo.get("models") or []:
@@ -950,6 +967,31 @@ def build_llm_recommendations(
                 unregistered_local.append({"client": canon, "slug": slug, "source": src})
             if any(rx.search(slug) for rx in retiring_res):
                 retiring_detected.append({"client": canon, "slug": slug, "source": src})
+            if not skip_unregistered and src == "local_catalog":
+                cat_def = m.get("context_window") if (type(m.get("context_window")) is int and m.get("context_window") > 0) else None
+                cat_max_raw = m.get("max_context_window")
+                cat_max = cat_max_raw if (type(cat_max_raw) is int and cat_max_raw > 0) else None
+                if cat_def is not None or cat_max is not None:
+                    low_slug = slug.casefold()
+                    meta = matrix_by_lower.get(low_slug)
+                    if isinstance(meta, dict) and catalog.model_supports_client(meta, canon):
+                        prof_max_raw = meta.get("context_window")
+                        prof_max = prof_max_raw if (type(prof_max_raw) is int and prof_max_raw > 0) else None
+                        prof_def_raw = meta.get("catalog_default_context_window")
+                        prof_def = prof_def_raw if (type(prof_def_raw) is int and prof_def_raw > 0) else prof_max
+                        if (
+                            (cat_def is not None and prof_def is not None and cat_def != prof_def)
+                            or (cat_max is not None and prof_max is not None and cat_max != prof_max)
+                        ) and (canon, low_slug) not in seen_window_drifts:
+                            seen_window_drifts.add((canon, low_slug))
+                            context_window_drifts.append({
+                                "client": canon,
+                                "slug": slug,
+                                "profile_default_window": prof_def,
+                                "catalog_default_window": cat_def,
+                                "profile_max_window": prof_max,
+                                "catalog_max_window": cat_max,
+                            })
 
     online_checks: dict[str, Any] = {}
     online_candidates: list[dict[str, str]] = []
@@ -1025,12 +1067,20 @@ def build_llm_recommendations(
             "summary": f"官方模型文档中发现 {len(online_candidates)} 个未收录候选型号，须结合本机实际目录核实后再决定是否更新推荐配置表。",
             "items": online_candidates[:16],
         })
+    if context_window_drifts:
+        proposals.append({
+            "kind": "sync_model_context_windows",
+            "requires_user_approval": True,
+            "summary": f"本机目录检测到 {len(context_window_drifts)} 个已登记型号的官方上下文窗口与 fleet_profile.json 存在差异，建议审定后按需同步。",
+            "items": context_window_drifts,
+        })
 
     return {
         "requires_user_approval": True,
         "agy_api_override_filtered": agy_api_override,
         "unregistered_local_models": unregistered_local,
         "retiring_models_detected": retiring_detected,
+        "context_window_drifts": context_window_drifts,
         "online_source_checks": online_checks,
         "recommended_profile_updates": proposals,
     }
@@ -1214,8 +1264,8 @@ def _audit_claude_agent_config(
             "recommended": {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000"},
         })
 
+    alias_models = tuning.get("alias_models") if isinstance(tuning.get("alias_models"), dict) else {}
     if base_url and "api.anthropic.com" not in base_url.casefold():
-        alias_models = tuning.get("alias_models") if isinstance(tuning.get("alias_models"), dict) else {}
         req_alias_keys: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku") if "fable" in alias_models else ("opus", "sonnet", "haiku")
         missing_slots = [k for k in req_alias_keys if not str(alias_models.get(k) or "").strip()]
         if not str(tuning.get("subagent_model") or "").strip():
@@ -1257,6 +1307,49 @@ def _audit_claude_agent_config(
                     "detail": f"主模型使用 1M 后缀，但槽位 {', '.join(inconsistent_1m)} 未携带 [1m]，切换别名时窗口声明不一致。",
                     "recommended": {"slots": inconsistent_1m},
                 })
+
+    if "[1m]" in claude_model.casefold() and "api.anthropic.com" not in base_url.casefold():
+        matrix_models = (profile.get("subscription_matrix") or {}).get("models") or {}
+        matrix_by_lower = {
+            str(mk).strip().casefold(): mv
+            for mk, mv in matrix_models.items()
+            if isinstance(mv, dict)
+        }
+        sub_1m_rec: dict[str, str] = {}
+        sub_1m_slots: list[str] = []
+        for env_key, raw_slot in (
+            ("CLAUDE_CODE_SUBAGENT_MODEL", str(tuning.get("subagent_model") or "").strip()),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", str(alias_models.get("haiku") or "").strip()),
+        ):
+            if not raw_slot or "[1m]" in raw_slot.casefold():
+                continue
+            base_part, sep, eff_part = raw_slot.partition("#")
+            base_slot = base_part.strip()
+            eff_tail = eff_part.strip()
+            if not base_slot or re.search(r"\[[^\[\]]+\]", base_slot):
+                continue
+            low_base = base_slot.casefold()
+            base_meta = matrix_by_lower.get(low_base)
+            base_ctx = base_meta.get("context_window") if isinstance(base_meta, dict) else None
+            supports_1m = (
+                f"{low_base}[1m]" in matrix_by_lower
+                or (type(base_ctx) is int and base_ctx >= 1000000)
+                or low_base.startswith("deepseek")
+            )
+            if not supports_1m:
+                continue
+            sub_1m_slots.append(env_key)
+            sub_1m_rec[env_key] = f"{base_slot}[1m]#{eff_tail}" if (sep and eff_tail) else f"{base_slot}[1m]"
+        if sub_1m_rec:
+            warnings.append({
+                "client": "claude",
+                "code": "claude_subagent_1m_suffix_missing",
+                "detail": (
+                    f"主模型 {claude_model} 使用 [1m] 后缀，但子代理槽位 {', '.join(sub_1m_slots)} 未带 [1m]，"
+                    "会使原生子代理回落至 200K 窗口并在约 150K–160K 触发自动压缩。"
+                ),
+                "recommended": sub_1m_rec,
+            })
 
     wsl_claude_tuning: dict[str, Any] = {}
     for pe in peer_envs or []:
@@ -1478,7 +1571,7 @@ def _audit_antigravity_agent_config(
     }
     return {
         "main_model_family": (native.get("antigravity") or {}).get("main_model_family", ""),
-        "context_window": int((native.get("antigravity") or {}).get("context_window") or 1048576),
+        "context_window": int((native.get("antigravity") or {}).get("context_window") or 512000),
         "supported_efforts_declared": agy_models_checked,
         "auth_mode": agy_auth_mode or ("account_oauth" if local_agy_client.get("auth_ready") else "none"),
         "api_override_active": agy_api_override,
@@ -1500,6 +1593,7 @@ def _audit_dsh_agent_config(
     local_dsh_prof: dict[str, str],
     peer_envs: list[dict[str, Any]] | None,
     warnings: list[dict[str, Any]],
+    dsh_baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """核查 DeepSeek Harness 本侧及 WSL 双侧认证、默认 profile 与 CLI 版本一致性。"""
     local_dsh_client = (fleet.get("clients") or {}).get("dsh") or {}
@@ -1574,12 +1668,28 @@ def _audit_dsh_agent_config(
         local_dsh_ver = str(local_dsh_client.get("cli_version") or "").strip()
         wsl_dsh_ver = str(wsl_dsh_client.get("cli_version") or "").strip()
         if local_dsh_ver and wsl_dsh_ver and local_dsh_ver != wsl_dsh_ver:
-            warnings.append({
-                "client": "dsh",
-                "code": "dsh_dual_side_version_mismatch",
-                "detail": f"Windows 与 WSL 双侧 DSH CLI 版本不一致（Windows: {local_dsh_ver}，WSL: {wsl_dsh_ver}）。",
-                "recommended": {"local": local_dsh_ver, "wsl": wsl_dsh_ver},
-            })
+            win_base = str((dsh_baseline or {}).get("tested_cli_version") or "").strip()
+            wsl_base = str((dsh_baseline or {}).get("tested_wsl_cli_version") or "").strip()
+            lk = _parse_version_key(local_dsh_ver)
+            rk = _parse_version_key(wsl_dsh_ver)
+            same_triplet = False
+            if lk is not None and rk is not None:
+                t_len = max(len(lk[0]), len(rk[0]), 3)
+                same_triplet = (lk[0] + (0,) * (t_len - len(lk[0]))) == (rk[0] + (0,) * (t_len - len(rk[0])))
+            compat_dual_baseline = bool(
+                win_base
+                and wsl_base
+                and same_triplet
+                and compare_versions(local_dsh_ver, win_base) in ("current", "newer_than_release")
+                and compare_versions(wsl_dsh_ver, wsl_base) in ("current", "newer_than_release")
+            )
+            if not compat_dual_baseline:
+                warnings.append({
+                    "client": "dsh",
+                    "code": "dsh_dual_side_version_mismatch",
+                    "detail": f"Windows 与 WSL 双侧 DSH CLI 版本不一致（Windows: {local_dsh_ver}，WSL: {wsl_dsh_ver}）。",
+                    "recommended": {"local": local_dsh_ver, "wsl": wsl_dsh_ver},
+                })
 
     return {
         "profile": local_dsh_prof,
@@ -1741,7 +1851,10 @@ def audit_agent_configs(
         fleet, cc_info, native, local_codex_cfg, peer_envs, codex_feature_stages, warnings
     )
     agy_report = _audit_antigravity_agent_config(fleet, cc_info, native, matrix_models, peer_envs, warnings)
-    dsh_report = _audit_dsh_agent_config(fleet, native, local_dsh_prof, peer_envs, warnings)
+    dsh_baseline = ((profile.get("client_capability_baselines") or {}).get("clients") or {}).get("dsh") or {}
+    dsh_report = _audit_dsh_agent_config(
+        fleet, native, local_dsh_prof, peer_envs, warnings, dsh_baseline=dsh_baseline
+    )
     opencode_report = _audit_opencode_agent_config(fleet, native, local_opencode_cfg, peer_envs, warnings)
 
     return {
@@ -1927,15 +2040,19 @@ def _compute_cross_side_version_lags(comparisons: dict[str, dict[str, Any]]) -> 
             if wk in comparisons and lk in comparisons:
                 pair_specs.append((wk, lk, f"{c}.extension:{win_h}", "windows", "wsl"))
     for left_k, right_k, label, left_name, right_name in pair_specs:
-        lv = str((comparisons.get(left_k) or {}).get("installed") or "").strip()
-        rv = str((comparisons.get(right_k) or {}).get("installed") or "").strip()
+        left_entry = comparisons.get(left_k) or {}
+        right_entry = comparisons.get(right_k) or {}
+        lv = str(left_entry.get("installed") or "").strip()
+        rv = str(right_entry.get("installed") or "").strip()
         if not lv or not rv:
             continue
         res = compare_versions(lv, rv)
         if res == "update_available":
-            lags.append({"carrier": label, left_name: lv, right_name: rv, "lagging_side": left_name})
+            if left_entry.get("status") not in ("current", "newer_than_release"):
+                lags.append({"carrier": label, left_name: lv, right_name: rv, "lagging_side": left_name})
         elif res == "newer_than_release":
-            lags.append({"carrier": label, left_name: lv, right_name: rv, "lagging_side": right_name})
+            if right_entry.get("status") not in ("current", "newer_than_release"):
+                lags.append({"carrier": label, left_name: lv, right_name: rv, "lagging_side": right_name})
     return lags
 
 

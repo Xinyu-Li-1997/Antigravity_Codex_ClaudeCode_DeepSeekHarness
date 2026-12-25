@@ -61,6 +61,7 @@ lean_theorems:
   - CaeAxioms.Core.cross_regime_unification_open_undetermined
   - CaeAxioms.Generated.thm_h_614562ce0b44
   - CaeAxioms.Core.positive_lyapunov_micro_perturbation_reaches_macro
+  - CaeAxioms.Core.positive_lyapunov_and_global_contraction_inconsistent
   - CaeAxioms.Core.global_contraction_bounds_all_steps
   - CaeAxioms.Generated.thm_h_27192d70493c
   - CaeAxioms.Generated.thm_h_d0cbb1b4e66e
@@ -110,7 +111,7 @@ verification_status: "KERNEL_VERIFIED"
 
 ### 1. 定理与构造性见证
 
-- **正李雅普诺夫微扰越界放大与全域一致收缩互斥对照**（`CaeAxioms.Core.positive_lyapunov_micro_perturbation_reaches_macro`、`CaeAxioms.Generated.thm_h_27192d70493c`、`CaeAxioms.Core.global_contraction_bounds_all_steps`、`CaeAxioms.Generated.thm_h_d0cbb1b4e66e`、`CaeAxioms.Witnesses.chaotic_doubling_micro_perturbation_crosses_macro_witness`，`CAE-AX-0083`）：在正李雅普诺夫跨尺度拉伸假设（含逐步增量不低于正裕量，以及给定视界步数内累积正裕量覆盖宏观阈值）下，经步进包络归纳证得正初始扰动在该视界内达到宏观阈值，且视界末误差不低于初始扰动；其对偶互斥分支由全域无视界一致收缩假设（词条 `h_e7566c9b4fb9`、`h_d0cbb1b4e66e`）保证任意步误差恒不高于初值，两假设严禁同链共现。
+- **正李雅普诺夫微扰达阈放大与全域一致收缩同轨线互斥**（`CaeAxioms.Core.positive_lyapunov_micro_perturbation_reaches_macro`、`CaeAxioms.Core.positive_lyapunov_and_global_contraction_inconsistent`、`CaeAxioms.Generated.thm_h_27192d70493c`、`CaeAxioms.Core.global_contraction_bounds_all_steps`、`CaeAxioms.Generated.thm_h_d0cbb1b4e66e`、`CaeAxioms.Witnesses.chaotic_doubling_micro_perturbation_crosses_macro_witness`，`CAE-AX-0083`）：在正李雅普诺夫跨尺度拉伸假设（含逐步增量不低于正裕量，以及给定视界步数内初始微扰与累积正裕量之和覆盖宏观阈值）下，经步进包络归纳证得正初始扰动在该视界末达到（不低于）宏观可观阈值，且视界末误差不低于初始扰动；其对偶互斥分支由全域无视界一致收缩假设（词条 `h_e7566c9b4fb9`、`h_d0cbb1b4e66e`）保证任意步误差恒不高于初值，对同一演化误差轨线由 `CaeAxioms.Core.positive_lyapunov_and_global_contraction_inconsistent` 证出两假设不可同时成立。
 
 ### 2. 构造性反模型与佯谬坐标分解表
 
@@ -119,7 +120,7 @@ verification_status: "KERNEL_VERIFIED"
 | `CAE-AX-0080` | `paradox` | `metric_tensor_vs_metric_space` | 不定号双线性度规张量与泛函赋距空间分界：`CaeAxioms.Core.indefinite_null_vector_violates_metric_identity`、`CaeAxioms.Witnesses.minkowski_null_cone_nonzero_displacement_zero_interval_witness`、`CaeAxioms.Generated.thm_h_79ad6d37ad70`——闵可夫斯基非零类光位移 $(1,1)$ 具零线元间隔 $1^2 - 1^2 = 0$，破坏赋距空间同一律 |
 | `CAE-AX-0081` | `positive` | `—` | 广义相对论有源动态度规偏离平直背景：`CaeAxioms.Core.dynamical_metric_nonzero_source_departs_flat_bg`、`CaeAxioms.Generated.thm_h_6617b9cf61f8`——非零能动源下弯曲度规与无源平直背景严格相异，不可与伽利略刚性背景无约化混用 |
 | `CAE-AX-0082` | `positive` | `—` | 量子非对易投影测量反作用与跨体系 GR 与 QM 未闭合边界：`CaeAxioms.Core.quantum_projective_backaction_alters_trajectory`、`CaeAxioms.Core.cross_regime_unification_open_undetermined`、`CaeAxioms.Generated.thm_h_2a70dcf0b12f`、`CaeAxioms.Generated.thm_h_614562ce0b44`——由演化驻定态与非零对易子反证导出投影测量必扰动状态并改变演化轨线，跨体系边界标示为认识论断口 |
-| `CAE-AX-0083` | `paradox` | `chaos_horizon_vs_global_decoupling` | 正李雅普诺夫混沌跨尺度越界与全域一致收缩互斥：`CaeAxioms.Core.positive_lyapunov_micro_perturbation_reaches_macro`、`CaeAxioms.Core.global_contraction_bounds_all_steps`、`CaeAxioms.Witnesses.chaotic_doubling_micro_perturbation_crosses_macro_witness`、`CaeAxioms.Generated.thm_h_27192d70493c`、`CaeAxioms.Generated.thm_h_d0cbb1b4e66e`——倍增混沌映射下微扰 $1$ 经 10 步放大至 $1024$ 越过宏观阈值 $1000$，与全域无视界一致收缩分支构成互斥对照，打破无条件宏微观与高低速隔断 |
+| `CAE-AX-0083` | `paradox` | `chaos_horizon_vs_global_decoupling` | 正李雅普诺夫混沌跨尺度达阈放大与全域一致收缩互斥：`CaeAxioms.Core.positive_lyapunov_micro_perturbation_reaches_macro`、`CaeAxioms.Core.positive_lyapunov_and_global_contraction_inconsistent`、`CaeAxioms.Core.global_contraction_bounds_all_steps`、`CaeAxioms.Witnesses.chaotic_doubling_micro_perturbation_crosses_macro_witness`、`CaeAxioms.Generated.thm_h_27192d70493c`、`CaeAxioms.Generated.thm_h_d0cbb1b4e66e`——有限视界末误差达到（$\ge$）宏观可观阈值（具体倍增混沌映射见证中微扰 $1$ 经 10 步放大至 $1024 \ge 1000$），与同轨线全域无视界一致收缩假设直接矛盾，打破无条件宏微观与高低速隔断 |
 
 ## 四、有限孔径观测窗不可确认、有限阶截断发散、量子全链路下界与叶状伽利略标架偏移
 

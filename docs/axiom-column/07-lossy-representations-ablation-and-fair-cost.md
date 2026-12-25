@@ -36,8 +36,8 @@ concept_cids:
   - h_e0361c31133f
   - h_24bde078eaa0
   - h_42520a141954
-  - h_d323f1ba6e22
-  - h_d7ffdf6d496b
+  - h_a5bc13fbd35a
+  - h_2d2545723cd0
   - h_577956824fcf
   - h_9f3409eeb62c
   - h_4fe61f651172
@@ -57,7 +57,7 @@ concept_cids:
   - h_ae27ba16f45b
   - h_86467109972b
   - h_8f53e5804262
-  - h_ba322920d44a
+  - h_e9c5d1edf05c
   - h_796d98bdb641
 case_ids:
   - CAE-AX-0009
@@ -107,7 +107,7 @@ lean_theorems:
   - CaeAxioms.Core.feedback_perturbation_breaks_schedule_invariance_witness
   - CaeAxioms.Witnesses.scalar_sum_obs_collapses_component_fiber
   - CaeAxioms.Core.positive_quadrature_carrier_total_measure_nonneg
-  - CaeAxioms.Generated.thm_h_d7ffdf6d496b
+  - CaeAxioms.Generated.thm_h_2d2545723cd0
   - CaeAxioms.Core.continuous_c0_reference_exposes_jump_and_decomposes_finest_shift
   - CaeAxioms.Witnesses.c0_continuous_reference_exposes_broken_interface_jump_witness
   - CaeAxioms.Generated.thm_h_4fe61f651172
@@ -192,7 +192,7 @@ verification_status: "KERNEL_VERIFIED"
 | `CAE-AX-0060` | `fallacy` | `premise_gap` | 共享有损表征多代理一致率误作独立核验：`CaeAxioms.Core.same_repr_multi_checker_nonseparable`——缺失独立观测通道时任意多检验器合取仍受同源摘要纤维约束 |
 | `CAE-AX-0070` | `positive` | `—` | 无损单射通道恢复精确因式分解：`CaeAxioms.Core.injective_channel_restores_factors_through`——零选择公理构造逆推谓词 |
 | `CAE-AX-0071` | `counterexample` | `target_claim` | 诊断写回破坏时刻表不变性见证：`CaeAxioms.Core.feedback_perturbation_breaks_schedule_invariance_witness`——构造性存在将诊断输出写回状态的规则，使同等步数下不同诊断频次表产生终态分叉（$2 \neq 0$），否决写回普遍保持不变性的断言 |
-| `CAE-AX-0076` | `positive` | `—` | 晚绑定正权离散求积载体：`CaeAxioms.Core.positive_quadrature_carrier_total_measure_nonneg`、`CaeAxioms.Generated.thm_h_d7ffdf6d496b`——网格剖分、宏元点云与切割单元均延迟绑定至深层求积载体扇区，正权非空求积点集保证总测度严格为正并保持非负且不倒灌物理公设（词条 `h_d7ffdf6d496b`） |
+| `CAE-AX-0076` | `positive` | `—` | 晚绑定正权离散求积载体：`CaeAxioms.Core.positive_quadrature_carrier_total_measure_nonneg`、`CaeAxioms.Generated.thm_h_2d2545723cd0`——网格剖分、宏元点云与切割单元均延迟绑定至深层求积载体扇区，正权非空求积点集保证总测度严格为正并保持非负且不倒灌物理公设（词条 `h_2d2545723cd0`） |
 | `CAE-AX-0077` | `positive` | `—` | 全局 $C^0$ 连续参考空间同残差投影对照：`CaeAxioms.Core.continuous_c0_reference_exposes_jump_and_decomposes_finest_shift`、`CaeAxioms.Witnesses.c0_continuous_reference_exposes_broken_interface_jump_witness` 与 `CaeAxioms.Generated.thm_h_4fe61f651172`——零界面跃度单值连续参考空间在纯物理通量残差容差上界下检出分片界面跳变并分解最密偏移 |
 | `CAE-AX-0078` | `paradox` | `same_space_vs_continuous_c0_reference` | 同空间自比零偏差与全局 $C^0$ 连续参考空间检出跳变及边界辨析：`CaeAxioms.Core.same_space_self_reference_blind_to_jump`、`CaeAxioms.Core.c0_projected_discrepancy_not_equates_unknowable_true_error_witness`——严格区分同空间自比、源项注入光滑相容 MMS、全局 $C^0$ 连续参考空间投影偏差与不可知的相对连续精确解之差 |
 | `CAE-AX-0079` | `fallacy` | `domain_overreach` | 未测确定性系统偏差击穿统计置信区间：`CaeAxioms.Core.unmeasured_bias_exceeding_halfwidth_escapes_confidence_interval` 与 `CaeAxioms.Generated.thm_h_bac94053843b`——当确定性模型或离散系统偏差超过覆盖模型基值的名义双侧置信区间双倍半宽时，目标真值必严格越出名义置信上界 |

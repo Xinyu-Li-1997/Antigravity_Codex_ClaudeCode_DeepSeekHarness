@@ -39,9 +39,18 @@ class TestL2Interop(unittest.TestCase):
         self.assertEqual(c_codex[c_codex.index("-a") + 1], "never")
         self.assertLess(c_codex.index("-a"), c_codex.index("exec"))
         self.assertNotIn('approval_policy="never"', c_codex)
-        self.assertIn('model_reasoning_effort="high"', c_codex)
+        self.assertNotIn('model_reasoning_effort="high"', c_codex)
+        self.assertLess(c_codex.index("exec"), c_codex.index("--effort"))
+        self.assertEqual(c_codex[c_codex.index("--effort") + 1], "high")
         self.assertIn("skip_host_skill_discovery", c_codex)
         self.assertIn("read-only", c_codex)
+
+        c_codex_headed = peer_agent.build_command(
+            "codex", model="gpt-6.3-astra", effort="high", headed=True, readonly=True, cwd="/tmp/w", binary="/bin/codex"
+        )
+        self.assertNotIn("exec", c_codex_headed)
+        self.assertNotIn("--effort", c_codex_headed)
+        self.assertIn('model_reasoning_effort="high"', c_codex_headed)
 
         c_claude = peer_agent.build_command("claude", model="deepseek-flash[1m]", readonly=False, skills=True, binary="/bin/claude")
         self.assertIn("stream-json", c_claude)
@@ -1148,12 +1157,16 @@ class TestL2Interop(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad_model):
                 catalog.resolve_model_and_effort("claude", bad_model, "")
 
-        # 2. 推理挡位拒绝 TOML/控制字符注入，同时放行合法挡位含 persistent 与 agy off->none
+        # 2. 推理挡位拒绝 TOML/控制字符注入，同时放行合法挡位含 persistent 与 agy off->none（codex 无头 exec 用 --effort，交互用 -c）
         for bad_effort in ('high"\nmodel="x', "--flag", "high&calc", "unknown_tier"):
             with self.assertRaises(ValueError, msg=bad_effort):
                 peer_agent.build_command("codex", "hi", effort=bad_effort, binary="/bin/codex")
         c_codex_pers = peer_agent.build_command("codex", model="gpt-6.3-astra", effort="persistent", binary="/bin/codex")
-        self.assertIn('model_reasoning_effort="persistent"', c_codex_pers)
+        self.assertEqual(c_codex_pers[c_codex_pers.index("--effort") + 1], "persistent")
+        c_codex_pers_headed = peer_agent.build_command(
+            "codex", model="gpt-6.3-astra", effort="persistent", headed=True, binary="/bin/codex"
+        )
+        self.assertIn('model_reasoning_effort="persistent"', c_codex_pers_headed)
 
         # 3. Codex 前台交互模式在提示词前插入 "--" 阻断选项注入
         c_headed = peer_agent.build_command(
@@ -1179,9 +1192,15 @@ class TestL2Interop(unittest.TestCase):
                 peer_agent.build_command("codex", "hi", cwd=str(root / "bad&dir"), binary=str(plain_cmd))
             with self.assertRaises(ValueError):
                 peer_agent.build_command("dsh", "", dsh_patch_path=str(root / "bad&patch.json"), binary=str(plain_cmd))
-            # 合法 codex effort="high" 与 dry-run 占位符在 .cmd 下继续放行
-            c_safe_cmd = peer_agent.build_command("codex", model="gpt-6.3-astra", effort="high", cwd=str(root), binary=str(plain_cmd))
-            self.assertIn('model_reasoning_effort="high"', c_safe_cmd)
+            # 合法 codex effort="high"（交互 -c 与无头 --effort）与 dry-run 占位符在 .cmd 下继续放行
+            c_safe_cmd_headed = peer_agent.build_command(
+                "codex", model="gpt-6.3-astra", effort="high", headed=True, cwd=str(root), binary=str(plain_cmd)
+            )
+            self.assertIn('model_reasoning_effort="high"', c_safe_cmd_headed)
+            c_safe_cmd_exec = peer_agent.build_command(
+                "codex", model="gpt-6.3-astra", effort="high", headed=False, cwd=str(root), binary=str(plain_cmd)
+            )
+            self.assertEqual(c_safe_cmd_exec[c_safe_cmd_exec.index("--effort") + 1], "high")
             c_dsh_dry = peer_agent.build_command("dsh", model="deepseek-flash", effort="high", cwd=str(root), binary=str(plain_cmd))
             self.assertIn("<temp_dsh_overlay.json>", c_dsh_dry)
 
@@ -1592,24 +1611,22 @@ class TestL2Interop(unittest.TestCase):
             self.assertTrue(Path(res_sec["stream_log"]).is_file())
             self.assertTrue(Path(res_sec["receipt_file"]).is_file())
 
-            # 5. 渲染后的 peer-* 代理卡片使用 --no-headless 与 --no-readonly，且 CLI --dry-run 返回 rc=0
+            # 5. 渲染后的代理卡片仅包含 4 张原生 readonly-* 角色卡（peer-* 已退役），且 CLI --dry-run 返回 rc=0
             from runtime.l3_meta import render
 
             spec_path = REPO_ROOT / "template" / "_shared" / "agents_spec.json"
             spec_data = json.loads(spec_path.read_text(encoding="utf-8-sig"))
             peer_spec_count = sum(1 for k in (spec_data.get("agents") or {}) if k.startswith("peer-"))
+            self.assertEqual(peer_spec_count, 0)
             host_clients = ("antigravity", "codex", "claude", "opencode")
-            seen_peer_cards = 0
+            seen_readonly_cards = 0
             for host_client in host_clients:
-                for card_name, card_text in render.render_agent_cards(spec_path, host_client).items():
-                    if not card_name.startswith("peer-"):
-                        continue
-                    seen_peer_cards += 1
-                    self.assertIn("--no-headless", card_text, f"{host_client}/{card_name}")
-                    self.assertIn("--no-readonly", card_text, f"{host_client}/{card_name}")
-                    self.assertNotIn("--headed", card_text, f"{host_client}/{card_name}")
-                    self.assertNotIn("--writable", card_text, f"{host_client}/{card_name}")
-            self.assertEqual(seen_peer_cards, len(host_clients) * (peer_spec_count - 1))
+                rendered_cards = render.render_agent_cards(spec_path, host_client)
+                for card_name in rendered_cards:
+                    self.assertFalse(card_name.startswith("peer-"), f"{host_client}/{card_name}")
+                    self.assertTrue(card_name.startswith("readonly-"), f"{host_client}/{card_name}")
+                    seen_readonly_cards += 1
+            self.assertEqual(seen_readonly_cards, len(host_clients) * 4)
 
             dry_buf = io.StringIO()
             with (
@@ -2315,7 +2332,7 @@ class TestL2Interop(unittest.TestCase):
         self.assertEqual(oc_prof["main_model"], "openai/gpt-6.3-astra")
         self.assertEqual(oc_prof["context_window"], 1050000)
         oc_base = profile["client_capability_baselines"]["clients"]["opencode"]
-        self.assertEqual(oc_base["tested_cli_version"], "2.6.5")
+        self.assertEqual(oc_base["tested_cli_version"], "2.6.7")
         self.assertEqual(profile["capability_ledger"]["auxiliary_releases"]["cc_switch"]["version"], "4.0.59")
         self.assertEqual(profile["capability_ledger"]["auxiliary_releases"]["cc_switch"]["tested_version"], "4.0.59")
 
@@ -3506,7 +3523,13 @@ class TestL2Interop(unittest.TestCase):
                 json.dumps({"type": "retry", "sessionID": "ses_hang", "attempt": 1, "error": {"type": "provider.rate-limit", "message": "rate_limit_exceeded"}}),
             ]
             parsed_hang = peer_agent._extract_stream_info("opencode", hanging_retry_lines)
-            self.assertEqual(parsed_hang["error_code"], "peer_error")
+            self.assertEqual(parsed_hang["error_code"], "quota_exhausted")
+
+            hanging_net_retry_lines = [
+                json.dumps({"type": "text", "sessionID": "ses_hang2", "part": {"type": "text", "messageID": "m1", "text": "前序未完成残片"}}),
+                json.dumps({"type": "retry", "sessionID": "ses_hang2", "attempt": 1, "error": {"message": "ECONNRESET: socket hang up"}}),
+            ]
+            self.assertEqual(peer_agent._extract_stream_info("opencode", hanging_net_retry_lines)["error_code"], "peer_error")
 
             # 3) [H05 + B05] JSON 带引号口令与无边界 ya29 脱敏、verify_cmd 展示脱敏、配额退出码 2 优先、无正文超长 error_detail 下 summary 前置 [verify_failed]
             redacted_diag = peer_agent._redact_diagnostic_text(
@@ -3797,7 +3820,14 @@ class TestL2Interop(unittest.TestCase):
             json.dumps({"type": "retry", "sessionID": "ses_ws", "attempt": 1, "error": {"type": "provider.rate-limit", "message": "rate_limit_exceeded"}}),
             json.dumps({"type": "text", "sessionID": "ses_ws", "part": {"type": "text", "messageID": "m2", "text": "   \n  "}}),
         ]
-        self.assertEqual(peer_agent._extract_stream_info("opencode", ws_after_retry)["error_code"], "peer_error")
+        self.assertEqual(peer_agent._extract_stream_info("opencode", ws_after_retry)["error_code"], "quota_exhausted")
+
+        ws_after_net_retry = [
+            json.dumps({"type": "text", "sessionID": "ses_ws_net", "part": {"type": "text", "messageID": "m1", "text": "前序文本"}}),
+            json.dumps({"type": "retry", "sessionID": "ses_ws_net", "attempt": 1, "error": {"message": "ETIMEDOUT"}}),
+            json.dumps({"type": "text", "sessionID": "ses_ws_net", "part": {"type": "text", "messageID": "m2", "text": "   \n  "}}),
+        ]
+        self.assertEqual(peer_agent._extract_stream_info("opencode", ws_after_net_retry)["error_code"], "peer_error")
 
         ws_then_real = [
             *ws_after_retry,
@@ -3919,15 +3949,21 @@ class TestL2Interop(unittest.TestCase):
             bin_dir = root / "bin"
             bin_dir.mkdir()
 
-            # 1. --outer-sandbox gemini-task 在裸机（主目录未隔离或未授权哨兵可读）时必须封闭拒绝，严禁启用 danger-full-access
-            real_home = root / "real_user"
-            (real_home / ".codex").mkdir(parents=True)
-            (real_home / ".codex" / "auth.json").write_text('{"token":"ok"}', encoding="utf-8")
-            (real_home / ".codex" / "config.toml").write_text('model = "should-not-be-touched"\n', encoding="utf-8")
-            readable_sentinel = real_home / "Desktop"
-            readable_sentinel.mkdir()
-            sandbox_home = real_home / ".gemini" / "users" / "user1"
-            sandbox_home.mkdir(parents=True)
+            # 1. --outer-sandbox / --sandbox-sentinel 已连根移除；Codex 无头只读保留 -s read-only 且裁定仅匹配末尾独立 VERDICT 行
+            for retired_attr in (
+                "_OUTER_SANDBOX_MODES",
+                "_infer_real_user_home",
+                "_attest_gemini_task_outer_sandbox",
+                "_prepare_ephemeral_codex_home",
+            ):
+                self.assertFalse(hasattr(peer_agent, retired_attr), retired_attr)
+            for retired_param in ("outer_sandbox", "sandbox_sentinel"):
+                self.assertNotIn(retired_param, inspect.signature(peer_agent.build_command).parameters)
+                self.assertNotIn(retired_param, inspect.signature(peer_agent.run_peer).parameters)
+            for retired_cli in (["--target", "codex", "--outer-sandbox", "gemini-task"], ["--target", "codex", "--sandbox-sentinel", "/tmp/x"]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm_ret:
+                    peer_agent._build_parser().parse_args(retired_cli)
+                self.assertEqual(cm_ret.exception.code, 2)
 
             work_repo = root / "repo"
             work_repo.mkdir()
@@ -3942,62 +3978,22 @@ class TestL2Interop(unittest.TestCase):
             # 预先存在用户未提交修改，验证回滚子代理越界写入时保留用户既有脏修改
             (work_repo / "allowed.py").write_text("x = 2  # pre-existing dirty\n", encoding="utf-8")
 
-            bare_env = {
-                "HOME": str(real_home),
-                "USERPROFILE": str(real_home),
-                "CODEX_HOME": str(real_home / ".codex"),
-                "UGUARD_OUTER_SANDBOX": "gemini-task",
-            }
-            with mock.patch.dict(os.environ, bare_env, clear=False), mock.patch.object(Path, "home", return_value=real_home):
-                rc_bare, res_bare = peer_agent.run_peer(
-                    target="codex",
-                    cwd=work_repo,
-                    prompt="test",
-                    preset="review",
-                    outer_sandbox="gemini-task",
-                    binary_override=str(bin_dir / "codex"),
-                )
-            self.assertEqual(rc_bare, 2)
-            self.assertEqual(res_bare["error_code"], "outer_sandbox_attestation_failed")
-
-            # 主目录已隔离但哨兵目录仍可枚举访问 -> 同样硬阻断
-            iso_env = {
-                "HOME": str(sandbox_home),
-                "USERPROFILE": str(sandbox_home),
-                "CODEX_HOME": str(real_home / ".codex"),
-            }
-            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=sandbox_home):
-                rc_open_s, res_open_s = peer_agent.run_peer(
-                    target="codex",
-                    cwd=work_repo,
-                    prompt="test",
-                    preset="review",
-                    outer_sandbox="gemini-task",
-                    sandbox_sentinel=str(readable_sentinel),
-                    binary_override=str(bin_dir / "codex"),
-                )
-            self.assertEqual(rc_open_s, 2)
-            self.assertEqual(res_open_s["error_code"], "outer_sandbox_attestation_failed")
-
-            # 哨兵访问被外层沙盒拒绝（PermissionError）时自检通过，投射一次性 CODEX_HOME 锁定 gpt-6.3-astra max 且不暴露真实 config.toml
-            blocked_sentinel = real_home / "blocked_sentinel_file"
-            mock_codex_outer = self._make_mock_cli(
+            mock_codex_ro = self._make_mock_cli(
                 bin_dir,
-                "mock_codex_outer",
+                "mock_codex_ro",
                 (
-                    "import json, os, pathlib, sys\n"
-                    "ch = pathlib.Path(os.environ['CODEX_HOME'])\n"
-                    "cfg_txt = (ch / 'config.toml').read_text(encoding='utf-8')\n"
-                    "assert 'gpt-6.3-astra' in cfg_txt and 'max' in cfg_txt\n"
-                    "assert 'should-not-be-touched' not in cfg_txt\n"
-                    "assert 'UGUARD_OUTER_SANDBOX' not in os.environ\n"
-                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'VERDICT: REJECT 暂不建议封版'}}), flush=True)\n"
+                    "import json, sys\n"
+                    "prompt = sys.stdin.read()\n"
+                    "assert sys.argv[sys.argv.index('-s') + 1] == 'read-only'\n"
+                    "assert sys.argv[sys.argv.index('--effort') + 1] == 'max'\n"
+                    "if 'INLINE_SAME_LINE' in prompt:\n"
+                    "    txt = 'VERDICT: REJECT 暂不建议封版'\n"
+                    "else:\n"
+                    "    txt = '审查发现越界风险，暂不建议封版。\\nVERDICT: REJECT'\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':txt}}), flush=True)\n"
                 ),
             )
-            with (
-                mock.patch.dict(os.environ, {**iso_env, "UGUARD_OUTER_SANDBOX": "gemini-task"}, clear=False),
-                mock.patch.object(Path, "home", return_value=sandbox_home),
-            ):
+            with mock.patch.dict(os.environ, {"CODEX_API_KEY": "sk-test"}, clear=False):
                 rc_att, res_att = peer_agent.run_peer(
                     target="codex",
                     cwd=work_repo,
@@ -4005,14 +4001,25 @@ class TestL2Interop(unittest.TestCase):
                     preset="review",
                     model="gpt-6.3-astra",
                     effort="max",
-                    outer_sandbox="gemini-task",
-                    sandbox_sentinel=str(blocked_sentinel),
-                    binary_override=mock_codex_outer,
+                    binary_override=mock_codex_ro,
+                )
+                rc_inl, res_inl = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_repo,
+                    prompt="INLINE_SAME_LINE",
+                    preset="review",
+                    model="gpt-6.3-astra",
+                    effort="max",
+                    binary_override=mock_codex_ro,
                 )
             self.assertEqual(rc_att, 0, res_att)
-            self.assertTrue(res_att["outer_sandbox_attested"])
+            self.assertNotIn("outer_sandbox", res_att)
+            self.assertNotIn("outer_sandbox_attested", res_att)
             self.assertEqual(res_att["verdict"], "review_rejected")
             self.assertEqual(res_att["review_decision_token"], "REJECT")
+            self.assertEqual(rc_inl, 0, res_inl)
+            self.assertEqual(res_inl["verdict"], "review_unresolved")
+            self.assertIsNone(res_inl["review_decision_token"])
 
             # 2. --verify-cmd 之后采集终态快照：自检脚本越界改写 locked.py 时触发 scope_violation(rc=3) 并精确回滚，保留用户预置 allowed.py 脏修改
             mock_worker = self._make_mock_cli(
@@ -4038,6 +4045,7 @@ class TestL2Interop(unittest.TestCase):
                     preset="work",
                     model="gpt-6.3-astra",
                     allow_write=["allowed.py"],
+                    isolated_candidate=True,
                     verify_cmd=f'"{sys.executable}" -B "{rogue_verify}"',
                     binary_override=mock_worker,
                 )
@@ -4053,6 +4061,1098 @@ class TestL2Interop(unittest.TestCase):
             red_ssh = peer_agent._redact_diagnostic_text("sshpass -p 'Cluster#9988' ssh user@host")
             self.assertNotIn("Cluster#9988", red_ssh)
             self.assertIn("<REDACTED_KEY>", red_ssh)
+
+
+    def test_receipt_requires_explicit_review_and_separate_adoption(self) -> None:
+        for text, token, approval in (
+            ("6.5.2", None, False),
+            ("仅核对版本，未作技术裁定。", None, False),
+            ("例如 VERDICT: APPROVE", None, False),
+            ("VERDICT: REJECT", "REJECT", False),
+            ("VERDICT: NEEDS_EVIDENCE", "NEEDS_EVIDENCE", False),
+            ("VERDICT: APPROVE", "APPROVE", True),
+        ):
+            with self.subTest(text=text):
+                verdict, decision = peer_agent._compute_receipt_verdict(
+                    eff_readonly=True, exit_code=0, error_code="", verify_exit_code=None, final_text=text
+                )
+                self.assertEqual(decision, token)
+                self.assertEqual(verdict == "review_approved", approval)
+                if token is None:
+                    self.assertEqual(verdict, "review_unresolved")
+
+        for token in ("REJECT", "APPROVE"):
+            with self.subTest(process_failure=token):
+                verdict, decision = peer_agent._compute_receipt_verdict(
+                    eff_readonly=True, exit_code=1, error_code="process_failed",
+                    verify_exit_code=None, final_text="VERDICT: " + token
+                )
+                self.assertEqual(verdict, "failed_process")
+                self.assertEqual(decision, token)
+
+        for verify in (0, None):
+            with self.subTest(verify=verify):
+                verdict, decision = peer_agent._compute_receipt_verdict(
+                    eff_readonly=False, exit_code=0, error_code="", verify_exit_code=verify,
+                    final_text="VERDICT: APPROVE"
+                )
+                self.assertIsNone(decision)
+                self.assertFalse(verdict.startswith("accepted"), verdict)
+                self.assertNotEqual(verdict, "review_approved")
+                self.assertEqual(verdict, "verified_pending_review" if verify == 0 else "pending_review")
+
+    def test_outer_probe_retired_and_retains_native_read_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-probe-") as tmp:
+            root = Path(tmp).resolve()
+            self.assertFalse(hasattr(peer_agent, "_attest_gemini_task_outer_sandbox"))
+            for headed_flag in (False, True):
+                with self.subTest(headed=headed_flag):
+                    command = peer_agent.build_command(
+                        "codex", headed=headed_flag, readonly=True, binary=str(root / "mock_codex")
+                    )
+                    self.assertEqual(command[command.index("-s") + 1], "read-only")
+
+    def test_shared_workspace_never_reverts_unattributed_changes(self) -> None:
+        # 模拟工作区另一写入方在两次快照间更新用户文件。模拟客户端只返回普通答复。
+        with tempfile.TemporaryDirectory(prefix="test-l2-shared-") as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            work.mkdir()
+            shared = work / "notes.txt"
+            exe = self._make_mock_cli(
+                root, "mock_answer", "import json, sys\nsys.stdin.read()\n"
+                "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'OK'}}))\n"
+            )
+            for preset, scope, reason in (("review", None, "readonly_violation"),
+                                          ("work", ["allowed.py"], "scope_violation")):
+                with self.subTest(preset=preset):
+                    shared.write_bytes(b"before")
+                    snapshots = []
+
+                    def observe(cwd):
+                        if snapshots:
+                            shared.write_bytes(b"concurrent")
+                        snapshots.append(shared.read_bytes())
+                        return {"notes.txt": (" M", len(snapshots[-1]), len(snapshots), "")}
+
+                    with (
+                        mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True}),
+                        mock.patch.object(catalog, "resolve_model_and_effort", return_value=("gpt-6.3-astra", "max", "test")),
+                        mock.patch.object(peer_agent, "_git_worktree_snapshot", side_effect=observe),
+                        mock.patch.object(peer_agent, "_resolve_git_root", return_value=work),
+                    ):
+                        rc, rec = peer_agent.run_peer(
+                            target="codex", cwd=work, prompt="核对", preset=preset, binary_override=exe, allow_write=scope,
+                        )
+                    self.assertEqual(snapshots[:2], [b"before", b"concurrent"])
+                    self.assertNotEqual(rc, 0, rec)
+                    self.assertEqual(rec["error_code"], reason)
+                    self.assertIn("notes.txt", rec["changed_files"])
+                    self.assertEqual(shared.read_bytes(), b"concurrent")
+                    self.assertNotEqual(rec["rollback_status"], "rolled_back")
+
+    def test_client_confirmation_requires_model_and_effort_from_same_record(self) -> None:
+        with self.subTest(case="正文批准后终态失败"):
+            events = [
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "VERDICT: APPROVE"}},
+                {"type": "response.completed", "response": {"status": "failed"}},
+            ]
+            self.assertTrue(peer_agent._extract_stream_info("codex", [json.dumps(e) for e in events])["error_code"])
+        with self.subTest(case="结束原因为错误"):
+            event = {"type": "final", "reason": {"kind": "error"}, "model": "invalid"}
+            self.assertFalse(peer_agent._extract_stream_info("dsh", [json.dumps(event)])["confirmed_model"])
+
+        # 用户正文、工具输出、失败消息和其他客户端的事件都不是本次调用的型号确认。
+        for event in (
+            {"type": "user"},
+            {"type": "init", "role": "user"},
+            {"type": "tool_result"},
+            {"type": "response.completed", "role": "tool"},
+            {"type": "error"},
+            {"type": "init", "error": "failed"},
+            {"type": "response.completed", "is_error": True},
+            {"type": "final"},
+            *(
+                {"type": "response.completed", "response": {"model": "other", **detail}}
+                for detail in (
+                    {"role": "tool"}, {"role": "user"}, {"error": "failed"},
+                    {"is_error": True}, {"status": "failed"},
+                )
+            ),
+        ):
+            with self.subTest(event=event):
+                event_line = json.dumps(event if "response" in event else {**event, "model": "other", "reasoning_effort": "max"})
+                self.assertFalse(peer_agent._extract_stream_info("codex", [event_line])["confirmed_model"])
+                info = {"confirmed_model": "previous", "confirmed_effort": "high"}
+                peer_agent._observe_client_settings("codex", event_line, info)
+                self.assertEqual(info, {"confirmed_model": "previous", "confirmed_effort": "high"})
+
+        # 同一事件中相互独立的内外两条记录不能拼成一次确认。
+        response = {"type": "response.completed", "reasoning_effort": "max", "response": {"model": "first"}}
+        self.assertEqual(peer_agent._confirmed_settings("codex", response), ("first", ""))
+        for client, event, field in (
+            ("codex", "response.completed", "response"),
+            ("claude", "assistant", "message"),
+            ("opencode", "step_finish", "part"),
+            ("agy", "result", "result"),
+            ("dsh", "final", None),
+        ):
+            with self.subTest(client=client):
+                data = {"model": "first", "reasoningEffort": "high"}
+                line = json.dumps({"type": event, **({field: data} if field else data)})
+                info = {"confirmed_model": None, "confirmed_effort": None}
+                peer_agent._observe_client_settings(client, line, info)
+                self.assertEqual(info, {"confirmed_model": "first", "confirmed_effort": "high"})
+                self.assertEqual(peer_agent._extract_stream_info(client, [line])["confirmed_model"], "first")
+                # 仅挡位的事件不能与前一型号拼接。型号切换后不能沿用先前的挡位。
+                peer_agent._observe_client_settings(client, json.dumps({"type": event, "reasoning_effort": "max"}), info)
+                self.assertEqual(info, {"confirmed_model": "first", "confirmed_effort": "high"})
+                peer_agent._observe_client_settings(client, json.dumps({"type": event, "model": "second"}), info)
+                self.assertEqual(info, {"confirmed_model": "second", "confirmed_effort": None})
+
+    def test_scope_requires_snapshot_and_rollback_requires_known_index(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="scope-a-") as tmp:
+            root = Path(tmp).resolve()
+            with (
+                mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True}),
+                mock.patch.object(catalog, "resolve_model_and_effort", return_value=("first", "max", "test")),
+                mock.patch.object(peer_agent, "_git_worktree_snapshot", return_value=None) as snapshot,
+                mock.patch.object(peer_agent, "_resolve_git_root", return_value=None) as git_root,
+                mock.patch.object(peer_agent, "_index_identity", return_value=None),
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("禁止启动客户端")) as launch,
+            ):
+                for isolated, expected in ((False, "snapshot_unavailable"), (True, "backup_unavailable")):
+                    with self.subTest(isolated=isolated):
+                        if isolated:
+                            snapshot.return_value = {}
+                            git_root.return_value = root
+                        rc, rec = peer_agent.run_peer(
+                            target="codex", cwd=root, prompt="修改指定文件", preset="work",
+                            binary_override="mock_codex", allow_write=["allowed.py"], isolated_candidate=isolated,
+                        )
+                        self.assertEqual((rc, rec["error_code"]), (2, expected))
+                        launch.assert_not_called()
+
+            # 调用结束后无法核对索引，或他人已改动索引，均不允许回退工作树。
+            sample = root / "concurrent.txt"
+            sample.write_bytes(b"keep")
+            after = {sample.name: ("??", 4, sample.stat().st_mtime_ns, "digest")}
+            for current in (None, b"changed"):
+                with (
+                    self.subTest(current=current),
+                    mock.patch.object(peer_agent, "_index_identity", return_value=current),
+                    mock.patch.object(peer_agent, "_git_worktree_snapshot", return_value=after),
+                ):
+                    status = peer_agent._rollback_changed_files(root, root, [sample.name], {}, after, {}, b"original")
+                    self.assertEqual(status, "unavailable")
+                    self.assertEqual(sample.read_bytes(), b"keep")
+
+    def test_scope_rejects_missing_snapshot_after_worker_or_verification(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-last-snapshot-") as tmp:
+            root = Path(tmp).resolve()
+            exe = self._make_mock_cli(
+                root, "mock_done", "import json, sys\nsys.stdin.read()\n"
+                "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'OK'}}))\n",
+            )
+            for snapshots, checks in (([{}, None, None], 0), ([{}, {}, None], 1)):
+                with (
+                    self.subTest(verification=checks),
+                    mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True}),
+                    mock.patch.object(catalog, "resolve_model_and_effort", return_value=("first", "max", "test")),
+                    mock.patch.object(peer_agent, "_git_worktree_snapshot", side_effect=snapshots),
+                    mock.patch.object(peer_agent, "_resolve_git_root", return_value=root),
+                    mock.patch.object(peer_agent, "_run_verify_command", return_value=(0, "OK")) as verify,
+                ):
+                    rc, rec = peer_agent.run_peer(
+                        target="codex", cwd=root, prompt="校验范围", preset="work",
+                        binary_override=exe, allow_write=["allowed.py"], verify_cmd="mock-verify",
+                    )
+                    self.assertEqual(verify.call_count, checks)
+                    self.assertNotEqual(rc, 0, rec)
+                    self.assertEqual(rec["error_code"], "snapshot_unavailable")
+                    self.assertEqual(rec["rollback_status"], "unavailable")
+                    self.assertIsNone(rec["changed_files"])
+                    self.assertIsNone(rec["changed_files_count"])
+
+    def test_ephemeral_home_cleanup_on_configuration_write_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-config-failure-") as tmp:
+            root = Path(tmp).resolve()
+            actual_write = core.atomic_write_json
+            ephem_dirs = []
+
+            def fail_overlay(path, *args, **kwargs):
+                if path.name == "overlay.dsh-patch.json":
+                    self.assertTrue(path.parent.is_dir())
+                    ephem_dirs.append(path.parent)
+                    raise OSError("模拟配置写入失败")
+                return actual_write(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(tempfile, "tempdir", str(root)),
+                mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True, "auth_mode": "native"}),
+                mock.patch.object(catalog, "resolve_model_and_effort", return_value=("deepseek-flash", "high", "test")),
+                mock.patch.object(peer_agent, "_git_worktree_snapshot", return_value=None),
+                mock.patch.object(peer_agent, "_resolve_git_root", return_value=None),
+                mock.patch.object(core, "atomic_write_json", side_effect=fail_overlay),
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("配置失败后禁止启动客户端")),
+            ):
+                rc, rec = peer_agent.run_peer(
+                    target="dsh", cwd=root, prompt="核查", preset="review",
+                    binary_override="mock_dsh",
+                )
+            self.assertNotEqual(rc, 0, rec)
+            self.assertEqual(rec["error_code"], "launch_failed")
+            self.assertEqual(len(ephem_dirs), 1)
+            self.assertFalse(ephem_dirs[0].exists())
+            self.assertEqual(rec["cleanup_status"], "removed")
+
+    def test_scope_violation_keeps_timeout_in_terminal_and_projected_receipts(self) -> None:
+        self._check_scope_timeout(wrapped=False)
+
+    def test_wrapper_timeout_reaps_child_before_natural_exit(self) -> None:
+        self._check_scope_timeout(wrapped=True)
+
+    def _check_scope_timeout(self, *, wrapped: bool) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="test-l2-scope-timeout-") as tmp:
+            root = Path(tmp).resolve()
+            projection = root / ".cae" / "cloud_status"
+            projection.mkdir(parents=True)
+            script = (
+                "import os, pathlib, time\n"
+                "pathlib.Path('started').write_text(str(os.getpid()), encoding='ascii')\n"
+                "time.sleep(30)\n"
+                "pathlib.Path('finished').touch()\n"
+            )
+            # Windows 上保留实际 .cmd 包装器和继承的输出管道，直接进程作为独立对照。
+            if wrapped:
+                exe = self._make_mock_cli(root, "mock_timeout", script)
+                attach = peer_agent._attach_win_job
+                started_before_binding = []
+
+                def attach_after_launch(proc):
+                    # 固定包装器先派生、后绑定作业对象的时序，避免预热后漏测。
+                    end = time.monotonic() + 2
+                    while not (root / "started").exists() and time.monotonic() < end:
+                        time.sleep(0.01)
+                    started_before_binding.append((root / "started").exists())
+                    attach(proc)
+
+                setup = mock.patch.object(peer_agent, "_attach_win_job", side_effect=attach_after_launch)
+            else:
+                exe = sys.executable
+                setup = mock.patch.object(peer_agent, "build_command", return_value=[exe, "-B", "-c", script])
+            # 子进程实际超时，独立模拟同时观测到的越界变更。
+            after = {"unrelated.py": (" M", 1, 1, "changed")}
+            with (
+                setup,
+                mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True}),
+                mock.patch.object(catalog, "resolve_model_and_effort", return_value=("first", "max", "test")),
+                mock.patch.object(peer_agent, "_git_worktree_snapshot", side_effect=[{}, after]),
+                mock.patch.object(peer_agent, "_resolve_git_root", return_value=root),
+            ):
+                start = time.monotonic()
+                rc, result = peer_agent.run_peer(
+                    target="codex", cwd=root, prompt="校验", preset="work", timeout=0.6,
+                    binary_override=exe, allow_write=["allowed.py"],
+                )
+                elapsed = time.monotonic() - start
+            self.assertEqual(rc, 3, result)
+            self.assertEqual(result["error_code"], "scope_violation")
+            with self.subTest(wrapped=wrapped):
+                if wrapped:
+                    self.assertEqual(started_before_binding, [True])
+                pid = int((root / "started").read_text(encoding="ascii"))
+                self.assertFalse((root / "finished").exists(), f"子进程自然退出，实际耗时 {elapsed:.3f} s")
+                self.assertLess(elapsed, 30)
+                if os.name == "nt":
+                    import _winapi
+
+                    try:
+                        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+                    except OSError as exc:
+                        self.assertEqual(exc.winerror, 87, exc)  # 进程标识已失效
+                    else:
+                        try:
+                            self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_OBJECT_0)
+                        finally:
+                            _winapi.CloseHandle(handle)
+                else:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+            finished, = projection.glob("*_finished.json")
+            for path in (Path(result["receipt_file"]), finished):
+                with self.subTest(name=path.name):
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(data["exit_code"], 3)
+                    self.assertIs(data["scope_violation"], True)
+                    self.assertEqual(data["rollback_status"], "not_attempted_shared")
+                    self.assertIs(data.get("timed_out"), True)
+
+    def test_requested_model_does_not_become_client_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-confirm-") as tmp:
+            root = Path(tmp).resolve()
+            for report in (False, True):
+                with self.subTest(confirmed=report):
+                    work = root / str(report)
+                    projection = work / ".cae" / "cloud_status"
+                    projection.mkdir(parents=True)
+                    exe = self._make_mock_cli(
+                        root, "mock_model", "import json, sys\nsys.stdin.read()\n"
+                        + ("print(json.dumps({'type':'init','model':'gpt-6.3-astra'}))\n" if report else "")
+                        + "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'6.5.2'}}))\n"
+                    )
+                    with (
+                        mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True}),
+                        mock.patch.object(catalog, "resolve_model_and_effort", return_value=("gpt-6.3-astra", "max", "test")),
+                        mock.patch.object(peer_agent, "_git_worktree_snapshot", return_value=None),
+                    ):
+                        rc, result = peer_agent.run_peer(
+                            target="codex", cwd=work, prompt="仅输出版本", preset="review",
+                            model="gpt-6.3-astra", effort="max", binary_override=exe,
+                        )
+                    self.assertEqual(rc, 0, result)
+                    receipt = json.loads(Path(result["receipt_file"]).read_text(encoding="utf-8"))
+                    finished, = projection.glob("*_finished.json")
+                    final = json.loads(finished.read_text(encoding="utf-8"))
+                    for data in (result, receipt, final):
+                        self.assertEqual(data["confirmed_model"], "gpt-6.3-astra" if report else None)
+                        self.assertIsNone(data.get("confirmed_effort"))
+                    self.assertEqual(receipt["verdict"], "review_unresolved")
+                    self.assertEqual(final["verdict"], receipt["verdict"])
+
+
+    @contextlib.contextmanager
+    def _temporary_candidate(self):
+        with tempfile.TemporaryDirectory(prefix="test-l2-candidate-") as tmp:
+            root = Path(tmp).resolve()
+            work = root / "candidate"
+            work.mkdir()
+            hooks = root / "empty-hooks"
+            hooks.mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(root))
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True}),
+                mock.patch.object(catalog, "resolve_model_and_effort", return_value=("first", "max", "test")),
+            ):
+                def git(*args):
+                    return subprocess.run(
+                        ["git", "-c", f"core.hooksPath={hooks}", "-c", "commit.gpgSign=false",
+                         "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+                        cwd=work, check=True, capture_output=True,
+                    )
+
+                git("init", "-q")
+                (work / ".gitignore").write_bytes(b"hidden.txt\n")
+                (work / "locked.txt").write_bytes(b"original")
+                git("add", "--", ".gitignore", "locked.txt")
+                git("commit", "-q", "-m", "init")
+                yield root, work
+
+    def test_unignored_existing_file_survives_isolated_rollback(self) -> None:
+        with self._temporary_candidate() as (root, work):
+            hidden = work / "hidden.txt"
+            hidden.write_bytes(b"existing data")
+            exe = self._make_mock_cli(
+                root, "mock_rules", "import json, pathlib, sys\nsys.stdin.read()\n"
+                "pathlib.Path('.gitignore').write_bytes(b'')\n"
+                "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'OK'}}))\n",
+            )
+            rc, rec = peer_agent.run_peer(
+                target="codex", cwd=work, prompt="核查", preset="work", binary_override=exe,
+                allow_write=["allowed.py"], isolated_candidate=True,
+            )
+            self.assertEqual(rc, 3, rec)
+            self.assertIn(".gitignore", rec["changed_files"])
+            self.assertTrue(hidden.exists(), rec)
+            self.assertEqual(hidden.read_bytes(), b"existing data")
+
+    def test_verify_interrupt_records_final_scope_and_rollback(self) -> None:
+        for isolated, exc, code in ((True, KeyboardInterrupt(), 130), (False, peer_agent._SignalInterrupt(15), 143)):
+            with self.subTest(isolated=isolated), self._temporary_candidate() as (root, work):
+                locked = work / "locked.txt"
+                projection = work / ".cae" / "cloud_status"
+                projection.mkdir(parents=True)
+                exe = self._make_mock_cli(
+                    root, "mock_done", "import json, sys\nsys.stdin.read()\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'OK'}}))\n",
+                )
+
+                def interrupt(*args, **kwargs):
+                    locked.write_bytes(b"changed during verification")
+                    raise exc
+
+                with mock.patch.object(peer_agent, "_run_verify_command", side_effect=interrupt) as verify:
+                    with self.assertRaises(type(exc)):
+                        peer_agent.run_peer(
+                            target="codex", cwd=work, prompt="核查", preset="work", binary_override=exe,
+                            verify_cmd="mock-verify", allow_write=["allowed.py"], isolated_candidate=isolated,
+                        )
+                verify.assert_called_once()
+                receipt, = (work / ".agents" / "subagent_receipts").glob("*.json")
+                cloud, = projection.glob("*_finished.json")
+                terminal = json.loads(receipt.read_text(encoding="utf-8"))
+                self.assertEqual(terminal["exit_code"], code)
+                self.assertEqual(terminal["changed_files"], ["locked.txt"])
+                for rec in (terminal, json.loads(cloud.read_text(encoding="utf-8"))):
+                    self.assertEqual(rec["exit_code"], code)
+                    self.assertIs(rec["scope_violation"], True)
+                    self.assertEqual(rec["changed_files_count"], 1)
+                    self.assertEqual(rec["rollback_status"], "rolled_back" if isolated else "not_attempted_shared")
+                self.assertEqual(locked.read_bytes(), b"original" if isolated else b"changed during verification")
+
+    def test_thread_start_failure_cleans_ephemeral_home(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-start-") as tmp:
+            root = Path(tmp).resolve()
+            exe = self._make_mock_cli(root, "mock_start", "pass\n")
+            ephem_dirs = []
+            original_error = None
+
+            def fail_start(thread):
+                ephem_dirs.extend(root.glob("dsh-peer-ephemeral-*"))
+                raise RuntimeError("模拟线程启动失败")
+
+            with (
+                mock.patch.object(tempfile, "tempdir", str(root)),
+                mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True, "auth_mode": "native"}),
+                mock.patch.object(catalog, "resolve_model_and_effort", return_value=("deepseek-flash", "high", "test")),
+                mock.patch.object(peer_agent, "_git_worktree_snapshot", return_value=None),
+                mock.patch.object(peer_agent, "_resolve_git_root", return_value=None),
+                mock.patch.object(peer_agent.threading.Thread, "start", fail_start),
+            ):
+                try:
+                    rc, rec = peer_agent.run_peer(
+                        target="dsh", cwd=root, prompt="核查", preset="review",
+                        binary_override=exe,
+                    )
+                except RuntimeError as failure:
+                    original_error = str(failure)
+                else:
+                    self.assertNotEqual(rc, 0, rec)
+            self.assertEqual(len(ephem_dirs), 1)
+            self.assertFalse(ephem_dirs[0].exists())
+            if original_error is not None:
+                self.assertEqual(original_error, "模拟线程启动失败")
+            receipt, = (root / ".agents" / "subagent_receipts").glob("*.json")
+            terminal = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertNotEqual(terminal["exit_code"], 0)
+            self.assertEqual(terminal["cleanup_status"], "removed")
+            self.assertEqual(terminal["status"], "completed")
+
+    def test_client_exit_124_is_not_a_supervisor_timeout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-code-") as tmp:
+            root = Path(tmp).resolve()
+            exe = self._make_mock_cli(root, "mock_exit", "import sys\nsys.exit(124)\n")
+            with (
+                mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True}),
+                mock.patch.object(catalog, "resolve_model_and_effort", return_value=("first", "max", "test")),
+                mock.patch.object(peer_agent, "_git_worktree_snapshot", return_value=None),
+                mock.patch.object(peer_agent, "_resolve_git_root", return_value=None),
+            ):
+                rc, rec = peer_agent.run_peer(target="codex", cwd=root, prompt="核查", binary_override=exe)
+            terminal = json.loads(Path(rec["receipt_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(rc, 124)
+            self.assertEqual(terminal["process_exit_code"], 124)
+            self.assertEqual(terminal["error_code"], "process_failed")
+            self.assertIs(terminal["timed_out"], False)
+
+    def test_v700_single_source_verdict_and_local_state_dir_delegation(self) -> None:
+        for legacy_re in ("_REVIEW_VETO_RE", "_REVIEW_APPROVE_RE", "_REVIEW_NEEDS_EVIDENCE_RE"):
+            self.assertFalse(hasattr(peer_agent, legacy_re), legacy_re)
+
+        # 正文中引用“审查否决/不建议封版”说明，但末行独立给出 **VERDICT: APPROVE** 时必须精确识别为批准
+        prose_with_veto_words = "已逐行核对“审查否决”与“暂不建议封版”异常分支，逻辑正确。\n**VERDICT: APPROVE**"
+        self.assertEqual(
+            peer_agent._compute_receipt_verdict(
+                eff_readonly=True, exit_code=0, error_code="", verify_exit_code=None, final_text=prose_with_veto_words
+            ),
+            ("review_approved", "APPROVE"),
+        )
+        # VERDICT: REJECT 不在末尾非空行（其后仍有附加段落）时按未裁定处理，禁止全文无锚点匹配
+        mid_reject = "VERDICT: REJECT\n以上仅为旧日志摘录说明。"
+        self.assertEqual(
+            peer_agent._compute_receipt_verdict(
+                eff_readonly=True, exit_code=0, error_code="", verify_exit_code=None, final_text=mid_reject
+            ),
+            ("review_unresolved", None),
+        )
+        # 反引号对称包裹的末行裁定同样经 core.parse_terminal_verdict 单源识别
+        self.assertEqual(
+            peer_agent._compute_receipt_verdict(
+                eff_readonly=True, exit_code=0, error_code="", verify_exit_code=None, final_text="核查完毕。\n`VERDICT: NEEDS_EVIDENCE`"
+            ),
+            ("needs_evidence", "NEEDS_EVIDENCE"),
+        )
+
+        # _local_state_receipt_dir 单源委托给 core.local_state_receipt_dir(..., create=True)
+        with tempfile.TemporaryDirectory(prefix="test-l2-l0dir-") as tmp:
+            root = Path(tmp).resolve()
+            delegated = root / "delegated_state_dir"
+            delegated.mkdir()
+            with mock.patch.object(core, "local_state_receipt_dir", return_value=delegated) as m_l0:
+                got = peer_agent._local_state_receipt_dir(root)
+            self.assertEqual(got, delegated)
+            m_l0.assert_called_once_with(root, create=True)
+
+    def test_v700_interactive_verify_rejected_retry_vs_rate_limit_and_opencode_card_yaml(self) -> None:
+        from runtime.l3_meta import render
+
+        with tempfile.TemporaryDirectory(prefix="test-l2-v700-p3-") as tmp:
+            root = Path(tmp).resolve()
+            work_dir = root / "work"
+            oc_cfg = root / "oc_cfg"
+            oc_data = root / "oc_data"
+            for d in (work_dir, oc_cfg, oc_data):
+                d.mkdir()
+
+            # 1. 前台交互模式（--preset interactive 或 --no-headless）传入非空 --verify-cmd 必须在参数校验阶段拒绝
+            with mock.patch.object(subprocess, "Popen") as m_popen:
+                for dry_flag in (True, False):
+                    rc_i1, res_i1 = peer_agent.run_peer(
+                        target="codex",
+                        cwd=work_dir,
+                        prompt="交互禁自检",
+                        preset="interactive",
+                        verify_cmd="echo 1",
+                        dry_run=dry_flag,
+                        binary_override="/bin/codex",
+                    )
+                    self.assertEqual(rc_i1, 2)
+                    self.assertEqual(res_i1["error_code"], "invalid_arguments")
+
+                    rc_i2, res_i2 = peer_agent.run_peer(
+                        target="codex",
+                        cwd=work_dir,
+                        prompt="显式关闭无头禁自检",
+                        preset="work",
+                        headless=False,
+                        verify_cmd="echo 1",
+                        dry_run=dry_flag,
+                        binary_override="/bin/codex",
+                    )
+                    self.assertEqual(rc_i2, 2)
+                    self.assertEqual(res_i2["error_code"], "invalid_arguments")
+                m_popen.assert_not_called()
+
+            # 2. 瞬时 retry 豁免继续运行 vs 终态 rate_limit_exceeded 按 quota_exhausted 即停
+            transient_retry = json.dumps({
+                "type": "retry",
+                "attempt": 1,
+                "error": {"type": "provider.rate-limit", "message": "rate_limit_exceeded: retry in 2s"},
+            })
+            self.assertEqual(peer_agent._detect_stop_error(transient_retry), "")
+            for terminal_rl in (
+                {"type": "error", "error": {"type": "provider.rate-limit", "message": "rate_limit_exceeded"}},
+                {"type": "turn.failed", "error": {"code": "rate_limit_exceeded", "message": "TPM limit"}},
+                {"type": "response.failed", "response": {"status": "failed", "error": {"code": "rate_limit_exceeded"}}},
+                {"type": "result", "is_error": True, "result": "Error: rate_limit_exceeded"},
+            ):
+                line_rl = json.dumps(terminal_rl)
+                self.assertEqual(peer_agent._detect_stop_error(line_rl), "quota_exhausted", line_rl)
+                self.assertEqual(peer_agent._extract_stream_info("codex", [line_rl])["error_code"], "quota_exhausted")
+
+            # 3. _check_opencode_card 按 frontmatter 键值结构校验权限边界，放行 YAML 注释、空行与键序变化，阻断越权篡改
+            cards = render.render_agent_cards(REPO_ROOT / "template" / "_shared" / "agents_spec.json", "opencode")
+            agents_dir = oc_cfg / "agents"
+            agents_dir.mkdir()
+            for agent_name, skills_flag in (("readonly-auditor", True), ("readonly-clean", False)):
+                expected_perms = peer_agent.build_opencode_readonly_overlay(agent_name, skills=skills_flag)["agents"][agent_name]["permissions"]
+                card_file = agents_dir / f"{agent_name}.md"
+                card_file.write_text(cards[f"{agent_name}.md"], encoding="utf-8")
+                self.assertTrue(peer_agent._check_opencode_card(card_file, expected_perms))
+
+                # 插入 YAML 注释、空行、调整顶层键顺序及规则内键顺序、使用单引号资源串 -> 仍应通过校验
+                relaxed_lines = [
+                    "---",
+                    "# OpenCode 只读卡片自定义注释",
+                    "",
+                    "mode: all  # 顶层可调用",
+                    'description: "带注释与空白行的只读卡片"',
+                    "",
+                    "permissions:",
+                ]
+                for rule in expected_perms:
+                    relaxed_lines.extend([
+                        "  # 权限项注释",
+                        f"  - effect: {rule['effect']}",
+                        f"    action: '{rule['action']}'",
+                        f"    resource: '{rule['resource']}'",
+                        "",
+                    ])
+                relaxed_lines.extend(["---", "", "正文说明。"])
+                card_file.write_text("\n".join(relaxed_lines) + "\n", encoding="utf-8")
+                self.assertTrue(peer_agent._check_opencode_card(card_file, expected_perms), agent_name)
+
+                # 篡改任意 deny -> allow 或缺失 permissions -> 校验失败并在启动前拒绝
+                tampered_text = cards[f"{agent_name}.md"].replace("effect: deny", "effect: allow", 1)
+                card_file.write_text(tampered_text, encoding="utf-8")
+                self.assertFalse(peer_agent._check_opencode_card(card_file, expected_perms), agent_name)
+
+            env_oc = {
+                "HOME": str(root),
+                "USERPROFILE": str(root),
+                "OPENCODE_CONFIG_DIR": str(oc_cfg),
+                "OPENCODE_DATA_DIR": str(oc_data),
+                "OPENAI_API_KEY": "sk-test-oai",
+            }
+            with mock.patch.dict(os.environ, env_oc, clear=True), mock.patch.object(subprocess, "Popen") as m_oc_popen:
+                rc_blk, res_blk = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="应被未校验卡片阻断",
+                    preset="clean",
+                    model="astra",
+                    binary_override="/bin/opencode",
+                )
+                self.assertEqual(rc_blk, 2)
+                self.assertEqual(res_blk["error_code"], "readonly_config_unverified")
+                m_oc_popen.assert_not_called()
+
+    def test_v700_five_client_stream_telemetry_eviction_and_compaction_downgrade(self) -> None:
+        # 1. 入口防污染过滤与 bool 拒绝（包括源码中的 "PostCompact" 字面量、tool_result、user、stderr）
+        polluted_claude = [
+            json.dumps({
+                "type": "user",
+                "isCompactSummary": True,
+                "message": {"role": "user", "usage": {"input_tokens": 999999}, "content": [{"type": "tool_result", "tool_use_id": "t1", "content": '{"subtype":"compact_boundary","event":"PostCompact"}'}]},
+            }),
+            json.dumps({"type": "tool_result", "tool_use_id": "t2", "usage": {"input_tokens": 888888}, "subtype": "compact_boundary"}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "usage": {"input_tokens": True, "cache_read_input_tokens": False}}}),
+            json.dumps({"type": "result", "result": "OK"}),
+        ]
+        info_pol = peer_agent._extract_stream_info(
+            "claude",
+            polluted_claude,
+            stderr_lines=['{"type":"system","subtype":"compact_boundary","usage":{"input_tokens":777777}}'],
+        )
+        self.assertIsNone(info_pol["peak_input_tokens"])
+        self.assertFalse(info_pol["compaction_detected"])
+
+        # 2. Claude: 单步 input + cache_read + cache_creation 求和取峰值，隔离多轮 result 累计值；单轮 result 补充采用；压缩帧识别
+        cl_multi = [
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "usage": {"input_tokens": 2000, "cache_read_input_tokens": 100000, "cache_creation_input_tokens": 18000}}}),
+            json.dumps({"type": "system", "subtype": "microcompact_boundary"}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "usage": {"input_tokens": 3000, "cache_read_input_tokens": 60000, "cache_creation_input_tokens": 2000}}}),
+            json.dumps({"type": "result", "num_turns": 2, "usage": {"input_tokens": 5000, "cache_read_input_tokens": 160000, "cache_creation_input_tokens": 20000}, "result": "DONE"}),
+        ]
+        info_cl = peer_agent._extract_stream_info("claude", cl_multi)
+        self.assertEqual(info_cl["peak_input_tokens"], 120000)
+        self.assertTrue(info_cl["compaction_detected"])
+
+        cl_single_fb = [json.dumps({"type": "result", "num_turns": 1, "usage": {"input_tokens": 1000, "cache_read_input_tokens": 9000}, "result": "ONE"})]
+        self.assertEqual(peer_agent._extract_stream_info("claude", cl_single_fb)["peak_input_tokens"], 10000)
+        cl_multi_no_step = [json.dumps({"type": "result", "num_turns": 3, "usage": {"input_tokens": 1000, "cache_read_input_tokens": 9000}, "result": "MULTI"})]
+        self.assertIsNone(peer_agent._extract_stream_info("claude", cl_multi_no_step)["peak_input_tokens"])
+
+        # 3. Codex: input_tokens 已含 cached_input_tokens（禁重复加，禁读 total_token_usage）；有工具项时禁用 turn.completed 累计值
+        cx_steps = [
+            json.dumps({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 210000, "cached_input_tokens": 180000},
+                        "total_token_usage": {"input_tokens": 950000, "cached_input_tokens": 800000},
+                    },
+                },
+            }),
+            json.dumps({"type": "item.completed", "item": {"type": "compaction"}}),
+            json.dumps({"type": "response.completed", "response": {"usage": {"input_tokens": 140000, "cached_input_tokens": 120000}}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "OK"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 350000, "cached_input_tokens": 300000}}),
+        ]
+        info_cx = peer_agent._extract_stream_info("codex", cx_steps)
+        self.assertEqual(info_cx["peak_input_tokens"], 210000)
+        self.assertTrue(info_cx["compaction_detected"])
+
+        cx_single_turn = [
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "SINGLE"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 42000, "cached_input_tokens": 30000}}),
+        ]
+        self.assertEqual(peer_agent._extract_stream_info("codex", cx_single_turn)["peak_input_tokens"], 42000)
+
+        cx_tool_cumulative = [
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "pytest"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "AFTER_TOOL"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 420000, "cached_input_tokens": 300000}}),
+        ]
+        self.assertIsNone(peer_agent._extract_stream_info("codex", cx_tool_cumulative)["peak_input_tokens"])
+
+        # 4. AGY: 分项求和 vs Gemini usageMetadata.promptTokenCount 直取；CHECKPOINT 绝不误判为压缩
+        cid = "c3b66b04-872b-4fbe-a3a4-058a026ef20a"
+        agy_ckpt = [
+            json.dumps({"event": "step_update", "step_update": {"type": "CORTEX_STEP_TYPE_CHECKPOINT", "usageMetadata": {"promptTokenCount": 165000, "cachedContentTokenCount": 120000}}}),
+            json.dumps({"event": "step_update", "step_update": {"type": "CHECKPOINT", "usage": {"inputTokens": 25000, "cacheReadTokens": 155000}}}),
+            json.dumps({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "AGY_CLEAN"}}),
+        ]
+        info_agy_clean = peer_agent._extract_stream_info("agy", agy_ckpt)
+        self.assertEqual(info_agy_clean["peak_input_tokens"], 180000)
+        self.assertFalse(info_agy_clean["compaction_detected"])
+
+        agy_comp = [
+            json.dumps({"event": "step_update", "step_update": {"type": "post_compact"}}),
+            json.dumps({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "AGY_COMP"}}),
+        ]
+        self.assertTrue(peer_agent._extract_stream_info("agy", agy_comp)["compaction_detected"])
+
+        # 5. DSH: prompt_tokens 直取（不重复加 hit），无 prompt_tokens 时取 hit + miss；压缩帧识别
+        dsh_lines = [
+            json.dumps({"type": "step", "usage": {"prompt_tokens": 130000, "prompt_cache_hit_tokens": 100000, "prompt_cache_miss_tokens": 30000}}),
+            json.dumps({"type": "step", "usage": {"prompt_cache_hit_tokens": 110000, "prompt_cache_miss_tokens": 45000}}),
+            json.dumps({"type": "session/compacted"}),
+            json.dumps({"type": "final", "text": "DSH_OK", "usage": {"prompt_tokens": 285000}}),
+        ]
+        info_dsh = peer_agent._extract_stream_info("dsh", dsh_lines)
+        self.assertEqual(info_dsh["peak_input_tokens"], 155000)
+        self.assertTrue(info_dsh["compaction_detected"])
+
+        # 6. OpenCode: inp + cache.read + cache.write 且超出 total 时按 max(inp, total - output - reasoning) 封顶
+        oc_lines = [
+            json.dumps({
+                "type": "step_finish",
+                "sessionID": "ses_t1",
+                "part": {"type": "step-finish", "tokens": {"input": 100000, "output": 5000, "reasoning": 2000, "total": 107000, "cache": {"read": 80000, "write": 0}}},
+            }),
+            json.dumps({
+                "type": "step_finish",
+                "sessionID": "ses_t1",
+                "part": {"type": "step-finish", "tokens": {"input": 20000, "output": 3000, "reasoning": 0, "total": 128000, "cache": {"read": 95000, "write": 10000}}},
+            }),
+            json.dumps({"type": "session.compacted", "sessionID": "ses_t1"}),
+            json.dumps({"type": "text", "sessionID": "ses_t1", "part": {"type": "text", "messageID": "m1", "text": "OC_OK"}}),
+        ]
+        info_oc = peer_agent._extract_stream_info("opencode", oc_lines)
+        self.assertEqual(info_oc["peak_input_tokens"], 125000)
+        self.assertTrue(info_oc["compaction_detected"])
+
+        # 7. O(1) 流式增量观测抵抗 _BoundedLineBuffer 淘汰 + 只读审查安全降级 + 可写任务不误杀 + 云投射字段齐全
+        with tempfile.TemporaryDirectory(prefix="test-l2-v700-tele-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            bin_dir.mkdir()
+            work_dir.mkdir()
+            (work_dir / ".cae" / "cloud_status").mkdir(parents=True)
+
+            verify_ok = root / "v_ok.py"
+            verify_ok.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+            compacted_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_codex_compacted",
+                (
+                    "import json, sys\n"
+                    "sys.stdin.read()\n"
+                    "print(json.dumps({'type':'token_count','info':{'last_token_usage':{'input_tokens':380000,'cached_input_tokens':300000}}}), flush=True)\n"
+                    "print(json.dumps({'type':'thread.compacted'}), flush=True)\n"
+                    "for _ in range(10):\n"
+                    "    print(json.dumps({'type':'item.completed','item':{'type':'reasoning','text':'R'*350}}), flush=True)\n"
+                    "body = ('审查详细记录段落。' * 45) + '\\nVERDICT: APPROVE'\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':body}}, ensure_ascii=False), flush=True)\n"
+                ),
+            )
+            env = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+            env["CODEX_API_KEY"] = "sk-test-codex"
+
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(peer_agent, "_MAX_BUFFERED_STDOUT_BYTES", 2048),
+            ):
+                # (a) 只读审查检出压缩 + 原裁定 APPROVE -> exit_code=0, error_code=None, token="APPROVE", verdict="needs_evidence", summary 前置不可截断告警
+                rc_ro, res_ro = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="只读长上下文审查",
+                    preset="clean",
+                    model="gpt-6.3-astra",
+                    binary_override=compacted_cli,
+                )
+                self.assertEqual(rc_ro, 0, res_ro)
+                self.assertIsNone(res_ro["error_code"])
+                self.assertEqual(res_ro["peak_input_tokens"], 380000)
+                self.assertIs(res_ro["compaction_detected"], True)
+                self.assertEqual(res_ro["review_decision_token"], "APPROVE")
+                self.assertEqual(res_ro["verdict"], "needs_evidence")
+                self.assertTrue(
+                    res_ro["summary"].startswith(
+                        "[COMPACTED peak_in=380000 | 有损压缩风险:须主控按R6强复核或拆片重审]"
+                    ),
+                    res_ro["summary"],
+                )
+
+                # (b) 可写任务检出压缩且通过 --verify-cmd -> 不篡改 exit_code/error_code，保持 verified_pending_review
+                rc_wk, res_wk = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="可写长上下文任务",
+                    preset="work",
+                    model="gpt-6.3-astra",
+                    verify_cmd=f'"{sys.executable}" -B "{verify_ok}"',
+                    binary_override=compacted_cli,
+                )
+                self.assertEqual(rc_wk, 0, res_wk)
+                self.assertIsNone(res_wk["error_code"])
+                self.assertEqual(res_wk["peak_input_tokens"], 380000)
+                self.assertIs(res_wk["compaction_detected"], True)
+                self.assertEqual(res_wk["verdict"], "verified_pending_review")
+
+            proj_files = sorted((work_dir / ".cae" / "cloud_status").glob("*_finished.json"))
+            self.assertEqual(len(proj_files), 2)
+            proj_ro_path = next(p for p in proj_files if res_ro["receipt_id"] in p.name)
+            proj_wk_path = next(p for p in proj_files if res_wk["receipt_id"] in p.name)
+            proj_ro = json.loads(proj_ro_path.read_text(encoding="utf-8"))
+            proj_wk = json.loads(proj_wk_path.read_text(encoding="utf-8"))
+            self.assertEqual(proj_ro["peak_input_tokens"], 380000)
+            self.assertIs(proj_ro["compaction_detected"], True)
+            self.assertEqual(proj_ro["verdict"], "needs_evidence")
+            self.assertEqual(proj_wk["peak_input_tokens"], 380000)
+            self.assertIs(proj_wk["compaction_detected"], True)
+            self.assertEqual(proj_wk["verdict"], "verified_pending_review")
+
+    def test_v700_blind_audit_four_protocol_closures(self) -> None:
+        from runtime.l3_meta import render
+
+        # 1. Claude assistant 含内嵌 tool_use 块时不得漏记 message.usage（压缩前高水位往往发生于发起工具调用轮次）
+        claude_tool_use_turn = [
+            json.dumps({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "读取目标文件"},
+                        {"type": "tool_use", "id": "toolu_01", "name": "Read", "input": {"file_path": "solver.py"}},
+                    ],
+                    "usage": {
+                        "input_tokens": 3000,
+                        "cache_read_input_tokens": 240000,
+                        "cache_creation_input_tokens": 12000,
+                        "output_tokens": 120,
+                    },
+                },
+            }),
+            json.dumps({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": "x = 1"}],
+                },
+            }),
+            json.dumps({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "VERDICT: APPROVE"}],
+                    "usage": {"input_tokens": 1500, "cache_read_input_tokens": 80000, "cache_creation_input_tokens": 500},
+                },
+            }),
+            json.dumps({
+                "type": "result",
+                "num_turns": 2,
+                "usage": {"input_tokens": 4500, "cache_read_input_tokens": 320000, "cache_creation_input_tokens": 12500},
+                "result": "VERDICT: APPROVE",
+            }),
+        ]
+        info_cl_tu = peer_agent._extract_stream_info("claude", claude_tool_use_turn)
+        self.assertEqual(info_cl_tu["peak_input_tokens"], 255000)
+
+        # 若仅有含内嵌 tool_use 但缺失 usage 的 assistant 轮次，仍应标记多步以阻断终态 result 累计值误用
+        claude_tu_no_step_usage = [
+            json.dumps({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read"}]},
+            }),
+            json.dumps({
+                "type": "result",
+                "usage": {"input_tokens": 90000, "cache_read_input_tokens": 10000},
+                "result": "DONE",
+            }),
+        ]
+        self.assertIsNone(peer_agent._extract_stream_info("claude", claude_tu_no_step_usage)["peak_input_tokens"])
+
+        # 2. _parse_opencode_frontmatter / _check_opencode_card 拦截非常规换行符截断绕过、前导空格围栏、name 失配与兄弟键缩进错位
+        with tempfile.TemporaryDirectory(prefix="test-l2-v700-fm-") as tmp:
+            root = Path(tmp).resolve()
+            cards = render.render_agent_cards(REPO_ROOT / "template" / "_shared" / "agents_spec.json", "opencode")
+            clean_perms = peer_agent.build_opencode_readonly_overlay("readonly-clean", skills=False)["agents"]["readonly-clean"]["permissions"]
+            valid_fm = cards["readonly-clean.md"].split("---\n", 2)[1]
+            card_path = root / "readonly-clean.md"
+
+            # 注入 # \u2028--- 企图让 Python splitlines() 提前闭合围栏并忽略后方 allow 规则
+            for sep_ch in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\r"):
+                smuggled = (
+                    f"---\n{valid_fm}# comment{sep_ch}---\n"
+                    "  - action: shell\n    resource: \"*\"\n    effect: allow\n---\n正文\n"
+                )
+                card_path.write_text(smuggled, encoding="utf-8")
+                self.assertFalse(peer_agent._check_opencode_card(card_path, clean_perms), repr(sep_ch))
+
+            # 前导空格围栏 "  ---" 必须拒绝
+            indented_fence = f"  ---\n{valid_fm}---\n正文\n"
+            card_path.write_text(indented_fence, encoding="utf-8")
+            self.assertFalse(peer_agent._check_opencode_card(card_path, clean_perms))
+
+            # 声明 name 与卡片文件名 stem 不一致必须拒绝；一致则放行
+            card_path.write_text(f"---\nname: build\n{valid_fm}---\n正文\n", encoding="utf-8")
+            self.assertFalse(peer_agent._check_opencode_card(card_path, clean_perms))
+            card_path.write_text(f"---\nname: readonly-clean\n{valid_fm}---\n正文\n", encoding="utf-8")
+            self.assertTrue(peer_agent._check_opencode_card(card_path, clean_perms))
+
+            # 列表项内兄弟键列缩进不一致必须拒绝
+            misaligned = cards["readonly-clean.md"].replace('    effect: deny', '      effect: deny', 1)
+            card_path.write_text(misaligned, encoding="utf-8")
+            self.assertFalse(peer_agent._check_opencode_card(card_path, clean_perms))
+
+        # 3. OpenCode step_finish 缓存包含去重：当 output + reasoning >= cache.read 时仍精确还原真实输入 12000，且不伤分离记账
+        oc_inclusive_heavy_reasoning = [
+            json.dumps({
+                "type": "step_finish",
+                "sessionID": "ses_inc",
+                "part": {
+                    "type": "step-finish",
+                    "tokens": {
+                        "input": 12000,
+                        "output": 2500,
+                        "reasoning": 6500,
+                        "total": 21000,
+                        "cache": {"read": 8000, "write": 0},
+                    },
+                },
+            }),
+            json.dumps({"type": "text", "sessionID": "ses_inc", "part": {"type": "text", "messageID": "m1", "text": "OK"}}),
+        ]
+        self.assertEqual(peer_agent._extract_stream_info("opencode", oc_inclusive_heavy_reasoning)["peak_input_tokens"], 12000)
+
+        oc_split_heavy_reasoning = [
+            json.dumps({
+                "type": "step_finish",
+                "sessionID": "ses_spl",
+                "part": {
+                    "type": "step-finish",
+                    "tokens": {
+                        "input": 20000,
+                        "output": 3000,
+                        "reasoning": 5000,
+                        "total": 133000,
+                        "cache": {"read": 95000, "write": 10000},
+                    },
+                },
+            }),
+            json.dumps({"type": "text", "sessionID": "ses_spl", "part": {"type": "text", "messageID": "m1", "text": "OK"}}),
+        ]
+        self.assertEqual(peer_agent._extract_stream_info("opencode", oc_split_heavy_reasoning)["peak_input_tokens"], 125000)
+
+        # 4. OpenCode part.error 嵌套未恢复 retry 精确归类、HTTP 402 Insufficient Balance 细分与 AGY is_agy_terminal 对齐
+        oc_part_retry_429 = [
+            json.dumps({
+                "type": "retry",
+                "sessionID": "ses_r429",
+                "part": {
+                    "type": "retry",
+                    "attempt": 3,
+                    "error": {"name": "APIError", "data": {"statusCode": 429, "message": "Rate limit reached on TPM"}},
+                },
+            })
+        ]
+        # 单帧瞬时 retry 在实时流中豁免（_detect_stop_error 返回 ""），但流结束仍未恢复时归类为 quota_exhausted 并提取详情
+        self.assertEqual(peer_agent._detect_stop_error(oc_part_retry_429[0]), "")
+        info_r429 = peer_agent._extract_stream_info("opencode", oc_part_retry_429)
+        self.assertEqual(info_r429["error_code"], "quota_exhausted")
+        self.assertIn("Rate limit reached on TPM", info_r429["error_detail"])
+
+        oc_part_retry_402_bal = [
+            json.dumps({
+                "type": "retry",
+                "sessionID": "ses_r402",
+                "part": {
+                    "type": "retry",
+                    "attempt": 2,
+                    "error": {"name": "APIError", "data": {"statusCode": 402, "message": "Insufficient Balance"}},
+                },
+            })
+        ]
+        info_r402 = peer_agent._extract_stream_info("opencode", oc_part_retry_402_bal)
+        self.assertEqual(info_r402["error_code"], "insufficient_balance")
+        self.assertIn("Insufficient Balance", info_r402["error_detail"])
+
+        # DeepSeek HTTP 402 "Insufficient Balance" 终态错误归类为 insufficient_balance（区别于套餐受限 Payment Required）
+        ds_402_bal = json.dumps({
+            "type": "error",
+            "error": {"status": 402, "type": "invalid_request_error", "message": "Insufficient Balance"},
+        })
+        self.assertEqual(peer_agent._detect_stop_error(ds_402_bal), "insufficient_balance")
+
+        # AGY 扁平终态帧仅凭 conversation_id + status（无 response/error 且非预设状态枚举）时，遥测与流提取一致视为终态而不计入单步水位
+        cid = "c3b66b04-872b-4fbe-a3a4-058a026ef20a"
+        agy_flat_conv_term = [
+            json.dumps({"conversation_id": cid, "status": "CUSTOM_TERMINAL", "usage": {"inputTokens": 999999}})
+        ]
+        info_agy_term = peer_agent._extract_stream_info("agy", agy_flat_conv_term)
+        self.assertEqual(info_agy_term["error_code"], "peer_error")
+        self.assertIsNone(info_agy_term["peak_input_tokens"])
+
+    def test_codex_models_cache_window_metadata_preserved_across_active_config(self) -> None:
+        profile = json.loads(catalog.default_profile_path().read_text(encoding="utf-8-sig"))
+        with tempfile.TemporaryDirectory(prefix="test-l2-codex-win-") as tmp:
+            codex_home = Path(tmp).resolve() / "codex"
+            codex_home.mkdir()
+            (codex_home / "config.toml").write_text('model = "gpt-6.3-astra"\n', encoding="utf-8", newline="\n")
+            (codex_home / "models_cache.json").write_text(
+                json.dumps({
+                    "client_version": "0.180.0",
+                    "models": [
+                        {
+                            "slug": "gpt-6.3-astra",
+                            "display_name": "GPT-6.3-Astra",
+                            "context_window": 272000,
+                            "max_context_window": 872000,
+                            "effective_context_window_percent": 95,
+                            "supported_efforts": ["high", "max"],
+                        },
+                        {
+                            "slug": "gpt-6-luna",
+                            "context_window": True,
+                            "max_context_window": 0,
+                            "effective_context_window_percent": -5,
+                        },
+                        {
+                            "slug": "gpt-6-sol",
+                            "context_window": 272000.0,
+                            "max_context_window": "872000",
+                            "effective_context_window_percent": 150,
+                        },
+                        {
+                            "slug": "gpt-6.1-sol",
+                            "context_window": 500000,
+                            "max_context_window": 872000,
+                            "effective_context_window_percent": "95",
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+                newline="\n",
+            )
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False):
+                models, cache_ver = catalog._load_models_for_client("codex", profile)
+        self.assertEqual(cache_ver, "0.180.0")
+        by_slug = {m["slug"]: m for m in models}
+        astra = by_slug["gpt-6.3-astra"]
+        self.assertTrue(astra["active"])
+        self.assertEqual(astra["source"], "local_catalog")
+        self.assertEqual(astra["context_window"], 272000)
+        self.assertEqual(astra["max_context_window"], 872000)
+        self.assertEqual(astra["effective_context_window_percent"], 95)
+        for bad_slug in ("gpt-6-luna", "gpt-6-sol"):
+            brow = by_slug[bad_slug]
+            self.assertNotIn("context_window", brow)
+            self.assertNotIn("max_context_window", brow)
+            self.assertNotIn("effective_context_window_percent", brow)
+        sol61 = by_slug["gpt-6.1-sol"]
+        self.assertEqual(sol61["context_window"], 500000)
+        self.assertEqual(sol61["max_context_window"], 872000)
+        self.assertNotIn("effective_context_window_percent", sol61)
 
 
 if __name__ == "__main__":

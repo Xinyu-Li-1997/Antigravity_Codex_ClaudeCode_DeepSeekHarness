@@ -20,8 +20,10 @@ subagent_receipts/
 .agents/subagent_receipts/
 **/state/receipts/
 
-# Integration evidence & temporary drive sync artifacts
+# Integration evidence, temporary handoff & drive sync artifacts
 .integration-evidence/
+tmp_handoff/
+codex临时计划/
 .tmp.drive*
 diag-lock-*/
 

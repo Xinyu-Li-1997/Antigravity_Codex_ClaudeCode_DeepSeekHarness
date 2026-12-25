@@ -22,8 +22,8 @@ throughlines:
   - knowability
 concept_cids:
   - h_89630f8982a9
-  - h_0058269026a7
-  - h_964a359c6c06
+  - h_1196b428112c
+  - h_af47721e20d8
   - h_70cefabb32d5
   - h_3f60c3a806f8
   - h_e857475a3a7d
@@ -31,7 +31,7 @@ concept_cids:
   - h_688e75054fe1
   - h_43e7967df328
   - h_e6c89b70a379
-  - h_dfe7d9373465
+  - h_18cdd9c2892c
   - h_1d448ba32dd8
   - h_34e83f50df1b
   - h_6b5d2ce61a8e
@@ -241,7 +241,7 @@ $$\mathrm{normalFluxJump} + \mathrm{surfaceSource} = \mathrm{normalSweepTerm} + 
 | --- | --- | --- | --- |
 | `CAE-AX-0053` | `positive` | `—` | 状态本构与耗散输运正交解耦：`CaeAxioms.Core.measurable_eos_factors_through_obs_state`、`CaeAxioms.Core.measurable_eos_induces_factors_through`、`CaeAxioms.Core.semidefinite_transport_integrated_nonneg`、`CaeAxioms.Core.reversible_transport_zero_integrated_dissipation` |
 | `CAE-AX-0054` | `positive` | `—` | 凸数学熵对替代含混热力学熵：`CaeAxioms.Core.convex_entropy_step_dissipates`（可逆与不可逆分支由 `CaeAxioms.Core.reversible_transport_zero_integrated_dissipation` 显式区分） |
-| `CAE-AX-0058` | `positive` | `—` | 开放端口本构插入与强制桥接误差界：`CaeAxioms.Core.open_port_flux_insertion_conserves`、`CaeAxioms.Core.coupled_balance_transport_entropy_error_bound`——在输运定义域包含前提 `hTransSub` 下将演化态本构通量插入 `plugOpenFluxPort` 开放端口并联立非负输运耗散、凸数学熵与 `CoerciveBridge` 导出耦合误差上界（词条 `h_dfe7d9373465`） |
+| `CAE-AX-0058` | `positive` | `—` | 开放端口本构插入与强制桥接误差界：`CaeAxioms.Core.open_port_flux_insertion_conserves`、`CaeAxioms.Core.coupled_balance_transport_entropy_error_bound`——在输运定义域包含前提 `hTransSub` 下将演化态本构通量插入 `plugOpenFluxPort` 开放端口并联立非负输运耗散、凸数学熵与 `CoerciveBridge` 导出耦合误差上界（词条 `h_18cdd9c2892c`） |
 
 ### 4. 核验判据
 
@@ -314,7 +314,7 @@ $$\mathrm{normalFluxJump} + \mathrm{surfaceSource} = \mathrm{normalSweepTerm} + 
 
 - `StaticEquilibriumEnsembleMeasureHyp`（词条 `h_714f7e488b69`）：平衡统计热力学支线 B 起点假设，定义于无宏观时间演化算子的静态平衡系综之上，要求样本测度满足最小正下界 $0 < v_{\min} \le \mu(K)$，与理性力学支线 A 上游严格正交。
 - `ZeroMeasurePointwiseConstitutiveHyp`（词条 `h_575cdbf8a7e4`）：将控制体测度收缩至零测度点态极限仍直接套用平衡本构或直接代入非平衡时间偏导的假设，与 `StaticEquilibriumEnsembleMeasureHyp` 构成第 5 组互斥前提对。
-- `HomogeneousConcaveEntropyDualSpec`（词条 `h_59f433edc5ac`）、`PhaseReferenceAffineGaugeSpec`（词条 `h_668ba258d549`）与 `ConjugateGradientDissipationMismatchSpec`（词条 `h_c12701497d29`）：分别刻画一次齐次凹熵勒让德共轭强度势的零阶齐次与保测剪切不变性、分相独立广延参考偏移下共轭强度势差零点不变性，以及非均匀背景刚度下共轭强度势梯度对称半正定耗散与原始变量梯度失配负余项。
+- `HomogeneousConcaveEntropyDualSpec`（词条 `h_59f433edc5ac`，三维纯相可微锥非空实例由四斜率分片线性凹齐次熵构造给出）、`PhaseReferenceAffineGaugeSpec`（词条 `h_668ba258d549`）与 `ConjugateGradientDissipationMismatchSpec`（词条 `h_c12701497d29`）：分别刻画一次齐次凹熵勒让德共轭强度势的零阶齐次与保测剪切不变性、分相独立广延参考偏移下共轭强度势差零点不变性，以及非均匀背景刚度下共轭强度势梯度对称半正定耗散与原始变量梯度失配负余项。
 
 ### 2. 定理与纵向推导关系
 
@@ -330,7 +330,7 @@ $$\mathrm{normalFluxJump} + \mathrm{surfaceSource} = \mathrm{normalSweepTerm} + 
 | `CAE-AX-0150` | `counterexample` | `target_claim` | 分相参考零点仿射平移污染跨相比内能绝对跳量而共轭强度势差严格保持零点不变：`CaeAxioms.Core.phase_reference_affine_shift_intensive_diff_invariant`、`CaeAxioms.Generated.thm_h_668ba258d549`、`CaeAxioms.Witnesses.phase_reference_shift_corrupts_energy_jump_preserves_intensive_diff_witness`——异相偏移 10 与 80 使比内能跳量由 4 污染为 $74\neq 4$，而共同平移下共轭强度势差恒为 2 |
 | `CAE-AX-0151` | `counterexample` | `target_claim` | 网格加密跨越最小正统计样本测度下界后点态调用平衡物性库触发越域失效：`CaeAxioms.Core.static_ensemble_and_zero_measure_pointwise_contradict`、`CaeAxioms.Core.positive_rev_excludes_subscale_volume`、`CaeAxioms.Witnesses.sub_vmin_mesh_refinement_pointwise_eos_violation_witness`——加密单元体积 $1 < 4 = v_{\min}$ 越域，且同区域联立零测度点态假设直接导出逻辑矛盾 |
 | `CAE-AX-0152` | `positive` | `—` | 静态平衡凹熵零阶齐次共轭强度势保测剪切不变与对称半正定耗散二次型保持：`CaeAxioms.Core.homogeneous_concave_entropy_intensive_potential_duality`、`CaeAxioms.Generated.thm_h_59f433edc5ac`、`CaeAxioms.Witnesses.conjugate_intensive_potential_psd_dissipation_and_duality_witness`——二维非对角对称半正定输运二次型 $(2g_1 - g_2)^2 + g_2^2 \ge 0$ 在 $(-3, 2)$ 取 $68 > 0$ |
-| `CAE-AX-0153` | `counterexample` | `target_claim` | 非均匀背景刚度下原始变量梯度离散违背链式法则产生伪负耗散：`CaeAxioms.Core.conjugate_intensive_gradient_psd_vs_raw_mismatch`、`CaeAxioms.Generated.thm_h_c12701497d29`、`CaeAxioms.Witnesses.nonuniform_stiffness_raw_gradient_spurious_negative_dissipation_witness`——由同一空间差分算子在四斜率凹熵邻点上生成共轭强度势梯度与原始广延能量梯度，其混合配对分子 $41 + (-48) = -7 < 0$（对应 $-7/192 < 0$），同一输运张量共轭强度势梯度二次型分子 $+13 > 0$（对应 $+13/192 > 0$） |
+| `CAE-AX-0153` | `counterexample` | `target_claim` | 非均匀背景刚度下原始变量梯度离散违背链式法则产生伪负耗散：`CaeAxioms.Core.conjugate_intensive_gradient_psd_vs_raw_mismatch`、`CaeAxioms.Generated.thm_h_c12701497d29`、`CaeAxioms.Witnesses.nonuniform_stiffness_raw_gradient_spurious_negative_dissipation_witness`——由同一空间差分算子在四斜率分片线性凹齐次熵邻点上生成共轭强度势梯度与原始广延能量梯度，其混合配对分子 $41 + (-48) = -7 < 0$（对应 $-7/192 < 0$），同一输运张量共轭强度势梯度二次型分子 $+13 > 0$（对应 $+13/192 > 0$） |
 
 ### 4. 核验判据
 

@@ -436,10 +436,10 @@ def build_panorama_payload(
     for pid, label, sname, ename, desc in (
         (
             "multi_path_sheaf_stokes_c0",
-            "高维多路径汇合 → 预层、斯托克斯与全局连续参考空间",
+            "高维多路径汇合 → 局部层、斯托克斯与全局连续参考空间",
             "映射",
-            "预层斯托克斯与全局连续参考空间汇合定理",
-            "从映射出发，经局部预层重叠粘合、外微分广义斯托克斯、反对称对消与分片跳跃等多条无矛盾路径跨扇区合流至全局连续单值参考空间",
+            "局部层斯托克斯与全局连续参考空间汇合定理",
+            "从映射出发，经局部层重叠粘合、外微分广义斯托克斯、反对称对消与分片跳跃等多条无矛盾路径跨扇区合流至全局连续单值参考空间",
         ),
         (
             "bifurcation_riemann_lorentz",
@@ -970,7 +970,8 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
   }}
 
   function findDirectedPaths(startCid, endCid, maxPaths = 24) {{
-    if (!startCid || !endCid || startCid === endCid) return [];
+    if (!startCid || !endCid) return [];
+    if (startCid === endCid) return byCid.has(startCid) ? [[startCid]] : [];
     const endNode = byCid.get(endCid);
     if (!endNode) return [];
     const endUp = logicUpstreamCone(endCid);
@@ -1041,7 +1042,7 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
     }}
 
     const fwd = findDirectedPaths(startCid, endCid);
-    const revRaw = findDirectedPaths(endCid, startCid);
+    const revRaw = startCid === endCid ? [] : findDirectedPaths(endCid, startCid);
     const consistentPaths = [];
     const blockedPaths = [];
     for (const p of fwd) {{
@@ -1052,7 +1053,7 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
     }}
     const reversePaths = revRaw.filter(p => findMutexConflicts(jointHypotheses(p)).length === 0);
 
-    let status = "INDEPENDENT_UNCONNECTED";
+    let status = "UNPROVEN_NO_GRAPH_PATH";
     if (conflicts.length > 0 || blockedPaths.length > 0) {{
       status = "CONTRADICTION_EXPLOSION";
     }} else if (directGaps.length > 0) {{
@@ -1061,10 +1062,6 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
       status = "PROVEN_NON_ENTAILMENT";
     }} else if (consistentPaths.length > 0) {{
       status = "CONSISTENT_MULTI_PATH";
-    }} else if (relatedGaps.length > 0) {{
-      status = "EPISTEMIC_INCOMPLETENESS_GAP";
-    }} else if (relatedNonEnts.length > 0) {{
-      status = "PROVEN_NON_ENTAILMENT";
     }}
 
     if (status === "CONTRADICTION_EXPLOSION") {{
@@ -1915,20 +1912,24 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
       bindAltButtons(box);
       return;
     }}
-    // 相互独立无逻辑推导路径（INDEPENDENT_UNCONNECTED）
+    // 图中无显式逻辑推导路径（UNPROVEN_NO_GRAPH_PATH：图无路径不代表已证逻辑独立）
     const revPathHtml = (r.reversePaths && r.reversePaths.length > 0)
-      ? `<div class="path-card">反向存在 ${{r.reversePaths.length}} 条单向逻辑路径（${{esc(eName)}} → ${{esc(sName)}}），当前正向不成立。<div style="margin-top:5px;"><button class="ok-btn" id="btn-swap-pair-dir">切换为反向查询</button></div></div>`
+      ? `<div class="path-card">反向存在 ${{r.reversePaths.length}} 条单向逻辑路径（${{esc(eName)}} → ${{esc(sName)}}），当前正向无图路径。<div style="margin-top:5px;"><button class="ok-btn" id="btn-swap-pair-dir">切换为反向查询</button></div></div>`
       : "";
     const revNeHtml = (r.reverseNonEntailments && r.reverseNonEntailments.length > 0)
       ? `<div class="path-card">提示：已登记反向数学非蕴涵（${{esc(eName)}} ⊬ ${{esc(sName)}}），但正向方向未登记非蕴涵反例。</div>`
       : "";
+    const relHintHtml = ((r.gaps && r.gaps.length > 0) || (r.nonEntailments && r.nonEntailments.length > 0))
+      ? `<div class="path-card">上游背景提示：祖先锥涉及已登记认识论断口或弱前提非蕴涵（共 ${{(r.gaps || []).length + (r.nonEntailments || []).length}} 项），因前提增强不满足反单调继承，不越级断言当前节点对非蕴涵。</div>`
+      : "";
     const selfNote = r.startCid === r.endCid
       ? '<div class="path-card">起点与终点为同一词条，不构成跨词条单向推导链。</div>'
-      : '<div class="path-card">正向不存在无矛盾单向逻辑推导路径，且未命中认识论断口、已证非蕴涵或互斥前提对（相互独立，非冲突）。</div>';
+      : '<div class="path-card">正向未检出无矛盾单向逻辑推导路径，亦未命中直接登记的认识论断口、已证非蕴涵或互斥前提对（图无显式路径，不宣称逻辑独立）。</div>';
     box.innerHTML = `<div class="verdict indep">
-      <h4>◇ 相互独立无逻辑路径（非冲突 · 非断口）</h4>
+      <h4>◇ 未证无图路径（非冲突 · 未宣称逻辑独立）</h4>
       <div class="kv"><b>端点：</b>${{esc(sName)}} ◇ ${{esc(eName)}}</div>
       ${{selfNote}}
+      ${{relHintHtml}}
       ${{revPathHtml}}
       ${{revNeHtml}}
     </div>`;
@@ -2440,7 +2441,7 @@ def render_panorama_svg(
     facets = {f["id"]: f for f in payload["facets"]}
 
     _svg_short_titles: dict[str, str] = {
-        "algebra_operator": "代数、预层与非对易",
+        "algebra_operator": "代数、局部层与非对易",
         "diff_geom_measure": "微分流形与黎曼分岔",
         "measure_stochastic": "测度、滤子鞅与随机",
         "param_manifold_nlp": "参数流形与广义规划",
@@ -2506,7 +2507,7 @@ def render_panorama_svg(
         # Band 0: 顶心 1 纯逻辑根
         card(90, 86, 860, 54, "logic_identifiability", "零 Int/Nat/Bool · 语义三态 · 爆炸原理 · 商映射可辨识"),
         # Band 1: 内环 5 纯数学核心四扇区与测度随机扇区
-        card(90, 170, 164, 62, "algebra_operator", "预层粘合与导子"),
+        card(90, 170, 164, 62, "algebra_operator", "层粘合与导子"),
         card(264, 170, 164, 62, "diff_geom_measure", "度规体积与斯托克斯"),
         card(438, 170, 164, 62, "measure_stochastic", "鞅塔律与伊藤修正"),
         card(612, 170, 164, 62, "param_manifold_nlp", "流形松弛与全局下界"),

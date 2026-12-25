@@ -140,8 +140,8 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         self.assertEqual(by_name["多对一同像不可区分性"]["facets"], ["logic_identifiability"])
         self.assertIn(by_name["商映射拉回合取封闭性"]["cid"], closure[mc_cid]["upstream_cids"])
 
-        # 网格求积载体延迟至深层 Z=5 才出现，严禁早绑
-        self.assertGreaterEqual(closure[by_name["正权离散求积载体假设"]["cid"]]["topo_depth"], 5)
+        # 网格求积载体延迟至深层 Z>=4 才出现（且零超累加器虚假依赖），严禁早绑
+        self.assertGreaterEqual(closure[by_name["正权离散求积载体假设"]["cid"]]["topo_depth"], 4)
         self.assertGreaterEqual(closure[by_name["全局连续参考空间同残差投影对照定理"]["cid"]]["topo_depth"], 5)
 
         # 运动奇异面通量跃度平衡假设保留显式界面源项端口，无界面源压力跳跃定理继承该母假设
@@ -430,9 +430,11 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                             "params": {
                                 "K1": "左控制区域 Omega1",
                                 "K2": "右控制区域 Omega2",
-                                "b1": "左区域外边界通量",
-                                "b2": "右区域外边界通量",
+                                "b1": "左区域净收支",
+                                "b2": "右区域净收支",
                                 "Q": "广延量泛函",
+                                "s1": "左区域外边界与体积源供给",
+                                "s2": "右区域外边界与体积源供给",
                                 "d": "离散 L2 度量",
                                 "g": "零点保零的单调增益映射",
                                 "r": "局部截断残差",
@@ -482,6 +484,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                     "scope": {
                         "params": {
                             "K1": "Omega1", "K2": "Omega2", "b1": "b1", "b2": "b2", "Q": "Q",
+                            "s1": "s1", "s2": "s2",
                             "d": "L2", "g": "g", "r": "r", "u": "u", "u0": "u0", "b": "b",
                         },
                         "hypotheses": [
@@ -691,12 +694,14 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         self.assertIn("CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump", by_case_id["CAE-AX-0050"]["lean_theorems"])
         self.assertIn("CaeAxioms.Core.per_index_bound_not_uniform_family_convergence", by_case_id["CAE-AX-0038"]["lean_theorems"])
 
-        # SKILL.md 遵循 sync -> status -> since 顺序并要求同步就绪且非截断方可推进水位
+        # SKILL.md 遵循 sync -> status -> since 顺序，允许有效空时间窗推进水位并拦截截断与目录失配
         skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
         self.assertLess(skill_md.index("{{HISTORY_CMD}} sync"), skill_md.index("{{HISTORY_CMD}} status"))
         self.assertLess(skill_md.index("{{HISTORY_CMD}} status"), skill_md.index("{{HISTORY_CMD}} since"))
+        self.assertIn("no_match", skill_md)
+        self.assertIn("`truncated: false`", skill_md)
+        self.assertIn("`omitted_sessions: 0`", skill_md)
         self.assertIn("cwd_unmatched", skill_md)
-        self.assertIn("任一命令状态非 `ok`", skill_md)
         self.assertIn("`truncated: true`", skill_md)
         self.assertIn("严禁推进 `last_reorganized_at`", skill_md)
 
@@ -1223,9 +1228,9 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         self.assertEqual(live_res["audit_returncode"], 0)
         self.assertIn("4.36.0", live_res["lean_version"])
         mods_by_name = {m["module"]: m for m in live_res["kernel_report"]["modules"]}
-        self.assertEqual(mods_by_name["CoreSignatures"]["theorem_count"], 246)
+        self.assertEqual(mods_by_name["CoreSignatures"]["theorem_count"], 248)
         self.assertEqual(mods_by_name["GeneratedLexicon"]["theorem_count"], 105)
-        self.assertEqual(mods_by_name["CaseWitnesses"]["theorem_count"], 97)
+        self.assertEqual(mods_by_name["CaseWitnesses"]["theorem_count"], 98)
         # F1.1: 纯逻辑根在三模块中均保持严格零算术/机器/Bool 载体污染
         core_arith = mods_by_name["CoreSignatures"]["decl_used_arith_carriers"]
         for dname, dfacet in lexicon_engine.CORE_DECL_FACETS.items():
@@ -1589,8 +1594,9 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                 ]),
             )
             self.assertEqual(rc_vac6, 2, out_vac6)
-            for expected_vac in ("FakeTag.unit.injEq", "triv_conj_sneak", "triv_exists_sneak", "triv_ne_sneak"):
+            for expected_vac in ("FakeTag.unit.injEq", "triv_conj_sneak", "triv_ne_sneak"):
                 self.assertIn(expected_vac, out_vac6["vacuous_decls"], out_vac6)
+            self.assertNotIn("triv_exists_sneak", out_vac6["vacuous_decls"], out_vac6)
 
             rc_unref, out_unref = _compile_and_audit(
                 "AdvUnrefPropField",
@@ -1776,7 +1782,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         self.assertEqual(s["mutex_count"], 6)
         self.assertEqual(s["gap_count"], 4)
         self.assertEqual(s["non_entailment_count"], 6)
-        self.assertEqual(s["lean_theorem_count"], 448)
+        self.assertEqual(s["lean_theorem_count"], 451)
         self.assertEqual(s["lean_struct_count"], 108)
         self.assertEqual(s["case_count"], len(expected_case_rows))
         self.assertEqual(len(payload["presets"]), 12)
@@ -1960,7 +1966,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             svg_root = _ET.fromstring(rendered_svg)
             self.assertIn(svg_root.tag, ("svg", "{http://www.w3.org/2000/svg}svg"))
             self.assertIn("141 现役概念", rendered_svg)
-            self.assertIn("448 公开定理", rendered_svg)
+            self.assertIn("451 公开定理", rendered_svg)
             self.assertIn("14 学科扇区", rendered_svg)
             self.assertEqual(rendered_svg.count("…"), 0)
             self.assertNotRegex(rendered_svg, r"<text\b[^>]*>[ \t]+\S")
@@ -2404,7 +2410,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         bilinear_metric_cid = by_name["双线性度规张量"]
         riemann_cid = by_name["黎曼正定度规零锥排除定理"]
         add_grp_cid = by_name["可消去交换加法群"]
-        synth_cid = by_name["预层斯托克斯与全局连续参考空间汇合定理"]
+        synth_cid = by_name["局部层斯托克斯与全局连续参考空间汇合定理"]
         marginal_cid = by_name["有限维边缘投影测度同像不可分定理"]
         ito_cid = by_name["布朗非零二次变差伊藤二阶修正定理"]
 
@@ -2446,7 +2452,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
 
         # 参数类型引用边（非逻辑前提边）不得误判为逻辑蕴涵路径
         res_param_only = lexicon_engine.analyze_pair_paths(state, add_grp_cid, synth_cid)
-        self.assertEqual(res_param_only["status"], "INDEPENDENT_UNCONNECTED", res_param_only)
+        self.assertEqual(res_param_only["status"], "UNPROVEN_NO_GRAPH_PATH", res_param_only)
         self.assertEqual(res_param_only["consistent_paths"], [])
 
         res_sde_nonent = lexicon_engine.analyze_pair_paths(state, marginal_cid, ito_cid)
@@ -2717,7 +2723,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         self.assertIn("pair_add_left", core_src)
         self.assertIn("horizon_covers", core_src)
         self.assertNotIn("reaches_macro :", core_src)
-        synth_node = by_cid[by_name["预层斯托克斯与全局连续参考空间汇合定理"]]
+        synth_node = by_cid[by_name["局部层斯托克斯与全局连续参考空间汇合定理"]]
         self.assertGreaterEqual(len(synth_node["params"]), 3)
 
         # 4. F2.4 / F2.5: proven_non_entailments 非自指替代证书、严格单向非蕴涵、后代锥匹配、无上游误报与独立无路径
@@ -2737,16 +2743,24 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         r_fwd = lexicon_engine.analyze_pair_paths(state, quad_hyp, jensen_thm)
         self.assertEqual(r_fwd["status"], "PROVEN_NON_ENTAILMENT", r_fwd)
         r_rev = lexicon_engine.analyze_pair_paths(state, jensen_thm, quad_hyp)
-        self.assertEqual(r_rev["status"], "INDEPENDENT_UNCONNECTED", r_rev)
+        self.assertEqual(r_rev["status"], "UNPROVEN_NO_GRAPH_PATH", r_rev)
         self.assertGreaterEqual(len(r_rev["reverse_non_entailments"]), 1)
 
-        # 后代锥匹配断口与单向非蕴涵，且不误报共同祖先
-        self.assertEqual(lexicon_engine.analyze_pair_paths(state, gr_thm, qm_thm)["status"], "EPISTEMIC_INCOMPLETENESS_GAP")
-        self.assertEqual(lexicon_engine.analyze_pair_paths(state, quad_thm, entropy_hyp)["status"], "PROVEN_NON_ENTAILMENT")
-        self.assertEqual(lexicon_engine.analyze_pair_paths(state, entropy_hyp, quad_thm)["status"], "INDEPENDENT_UNCONNECTED")
-        self.assertEqual(lexicon_engine.analyze_pair_paths(state, region_cid, jensen_thm)["status"], "INDEPENDENT_UNCONNECTED")
-        self.assertEqual(lexicon_engine.analyze_pair_paths(state, region_cid, smooth_thm)["status"], "INDEPENDENT_UNCONNECTED")
-        self.assertEqual(lexicon_engine.analyze_pair_paths(state, region_cid, region_cid)["status"], "INDEPENDENT_UNCONNECTED")
+        # 后代锥仅作上游背景提示，不越级继承弱前提断口或非蕴涵，且不误报共同祖先
+        r_gr_qm_desc = lexicon_engine.analyze_pair_paths(state, gr_thm, qm_thm)
+        self.assertEqual(r_gr_qm_desc["status"], "UNPROVEN_NO_GRAPH_PATH")
+        self.assertGreaterEqual(len(r_gr_qm_desc["epistemic_gaps"]), 1)
+        r_quad_ent_desc = lexicon_engine.analyze_pair_paths(state, quad_thm, entropy_hyp)
+        self.assertEqual(r_quad_ent_desc["status"], "UNPROVEN_NO_GRAPH_PATH")
+        self.assertGreaterEqual(len(r_quad_ent_desc["proven_non_entailments"]), 1)
+        self.assertEqual(lexicon_engine.analyze_pair_paths(state, entropy_hyp, quad_thm)["status"], "UNPROVEN_NO_GRAPH_PATH")
+        self.assertEqual(lexicon_engine.analyze_pair_paths(state, region_cid, jensen_thm)["status"], "UNPROVEN_NO_GRAPH_PATH")
+        self.assertEqual(lexicon_engine.analyze_pair_paths(state, region_cid, smooth_thm)["status"], "UNPROVEN_NO_GRAPH_PATH")
+        r_refl_region = lexicon_engine.analyze_pair_paths(state, region_cid, region_cid)
+        self.assertEqual(r_refl_region["status"], "CONSISTENT_MULTI_PATH")
+        self.assertEqual(r_refl_region["reverse_paths"], [])
+        self.assertEqual(r_refl_region["epistemic_gaps"], [])
+        self.assertEqual(r_refl_region["proven_non_entailments"], [])
 
         # 5. F2.3: expand_hypothesis_cone 在 audit_document 中的传递闭包语义（子假设 #061 自动覆盖父假设 #063 并与 GR 互斥）
         gal_hyp = by_name["正质量伽利略平行轴变换假设"]
@@ -2926,7 +2940,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         # 8. F2.6 与 AX-BP-P0-04 / P1-10: panorama.py HTML 反向切换按钮修复、19,881 全序偶状态与路径次序零差异实测
         rendered = panorama.render_panorama_html(LEXICON_DIR, CASES_PATH, LEAN_DIR, include_local=False)
         for token in (
-            "INDEPENDENT_UNCONNECTED",
+            "UNPROVEN_NO_GRAPH_PATH",
             ".verdict.indep",
             "btn-swap-pair",
             "adjLogicDown",
@@ -4907,8 +4921,8 @@ class TestSequentEngineAndPacket(unittest.TestCase):
         bal_hyp_cid = by_name["不交剖分控制体广延量可加平衡假设"]
         macro_hyp_cid = by_name["宏观正测度闭合连续框架相对完备价值取舍假设"]
         self.assertEqual(lexicon_engine.analyze_pair_paths(state, meas_cid, int_pot_cid)["status"], "CONSISTENT_MULTI_PATH")
-        self.assertEqual(lexicon_engine.analyze_pair_paths(state, bal_hyp_cid, ens_hyp_cid)["status"], "INDEPENDENT_UNCONNECTED")
-        self.assertEqual(lexicon_engine.analyze_pair_paths(state, ens_hyp_cid, bal_hyp_cid)["status"], "INDEPENDENT_UNCONNECTED")
+        self.assertEqual(lexicon_engine.analyze_pair_paths(state, bal_hyp_cid, ens_hyp_cid)["status"], "UNPROVEN_NO_GRAPH_PATH")
+        self.assertEqual(lexicon_engine.analyze_pair_paths(state, ens_hyp_cid, bal_hyp_cid)["status"], "UNPROVEN_NO_GRAPH_PATH")
         self.assertEqual(lexicon_engine.analyze_pair_paths(state, bal_hyp_cid, macro_hyp_cid)["status"], "CONSISTENT_MULTI_PATH")
         self.assertEqual(lexicon_engine.analyze_pair_paths(state, ens_hyp_cid, macro_hyp_cid)["status"], "CONSISTENT_MULTI_PATH")
 
@@ -5614,9 +5628,9 @@ class TestSequentEngineAndPacket(unittest.TestCase):
                 self.assertIn(unused_decl, mod_rep["unused_premise_decls"], mod_rep)
             for vac_decl in (
                 "NegKernelCheck.vacuous_forall_true",
-                "NegKernelCheck.vacuous_exists_true",
             ):
                 self.assertIn(vac_decl, mod_rep["vacuous_decls"], mod_rep)
+            self.assertNotIn("NegKernelCheck.vacuous_exists_true", mod_rep["vacuous_decls"], mod_rep)
 
     def test_slice_cjk_conjunction_split_and_kernel_audit_nat_fold_and_pure_data_wrappers(self) -> None:
         """覆盖 slice 中文并列连词二次切分、SKILL.md 仓外保真包示例及 KernelAudit 小常数算术折叠与纯数据退化包装拦截。"""
@@ -5644,12 +5658,12 @@ class TestSequentEngineAndPacket(unittest.TestCase):
 
         res_exact = lexicon_engine.slice_lexicon(
             LEXICON_DIR,
-            "预层斯托克斯与全局连续参考空间汇合定理",
+            "局部层斯托克斯与全局连续参考空间汇合定理",
             cases_path=CASES_PATH,
             lean_dir=LEAN_DIR,
         )
         self.assertTrue(res_exact["ok"], res_exact)
-        self.assertEqual(res_exact["matched_surfaces"][0]["surface"], "预层斯托克斯与全局连续参考空间汇合定理")
+        self.assertEqual(res_exact["matched_surfaces"][0]["surface"], "局部层斯托克斯与全局连续参考空间汇合定理")
         self.assertEqual(res_exact["matched_surfaces"][0]["match_mode"], "exact")
 
         # 3) KernelAudit.lean 真内核拦截：Fin 小常数算术折叠与单构造器零 Prop 纯数据退化包装，同时放行多构造子与非退化纯数据载体
@@ -5766,8 +5780,8 @@ class TestSequentEngineAndPacket(unittest.TestCase):
             rep_cached_builtin_2 = cae_axioms.run_lean_kernel_audit(
                 LEAN_DIR, LEXICON_DIR, run_lean=True, lean_cmd=lean_exe or ""
             )
-            self.assertEqual(rep_cached_builtin_2["kernel_report"]["modules"][0]["theorem_count"], 246)
-            self.assertEqual(len(rep_cached_builtin_2["kernel_report"]["modules"][0]["theorem_names"]), 246)
+            self.assertEqual(rep_cached_builtin_2["kernel_report"]["modules"][0]["theorem_count"], 248)
+            self.assertEqual(len(rep_cached_builtin_2["kernel_report"]["modules"][0]["theorem_names"]), 248)
 
             mut_lean_dir = td / "mut_lean"
             shutil.copytree(LEAN_DIR, mut_lean_dir)
@@ -5780,6 +5794,873 @@ class TestSequentEngineAndPacket(unittest.TestCase):
                 mut_lean_dir, LEXICON_DIR, run_lean=True, lean_cmd=lean_exe or ""
             )
             self.assertFalse(rep_mut["ok"], rep_mut)
+
+    def test_v700_wave4a_lexicon_quadrature_balance_and_sheaf_contracts(self) -> None:
+        state = lexicon_engine.verify_lexicon(LEXICON_DIR)
+        self.assertTrue(state["ok"], state["errors"])
+        by_name = {n["name_zh"]: n for n in state["nodes"]}
+        closure = state["closure"]
+
+        # 1) #L91 正权离散求积载体假设不得依赖精确超累加器定理
+        quad_node = by_name["正权离散求积载体假设"]
+        superacc_cid = by_name["整数格点精确超累加顺序无关定理"]["cid"]
+        self.assertNotIn(superacc_cid, quad_node["conditions"])
+        self.assertNotIn(superacc_cid, closure[quad_node["cid"]]["upstream_cids"])
+        self.assertNotIn("超累加", quad_node["def_zh"])
+
+        # 2) #L56 与 #L59 显式绑定双子域外源供给参数 s1, s2，且 #L59 等式含 s1 与 s2 之和
+        bal_node = by_name["不交剖分控制体广延量可加平衡假设"]
+        flux_node = by_name["相邻控制体界面通量抵消定理"]
+        bal_param_names = [p["name"] for p in bal_node["params"]]
+        flux_param_names = [p["name"] for p in flux_node["params"]]
+        self.assertIn("s1", bal_param_names)
+        self.assertIn("s2", bal_param_names)
+        self.assertIn("s1", flux_param_names)
+        self.assertIn("s2", flux_param_names)
+        self.assertIn("s1与s2之和", flux_node["def_zh"])
+
+        # 3) #L94 与 #L104 区分满足层粘合公理的层规格 Sheaf 与一般预层 Presheaf，且采用全称量词 ∀ s1 s2
+        self.assertIn("局部层重叠粘合定理", by_name)
+        self.assertNotIn("局部预层重叠粘合定理", by_name)
+        self.assertIn("局部层斯托克斯与全局连续参考空间汇合定理", by_name)
+        sheaf_node = by_name["局部层重叠粘合定理"]
+        self.assertNotIn("预层粘合唯一截面", sheaf_node["aliases"])
+        self.assertIn("Sheaf", sheaf_node["disambiguation"])
+        self.assertIn("Presheaf", sheaf_node["disambiguation"])
+        sheaf_param_names = [p["name"] for p in sheaf_node["params"]]
+        self.assertNotIn("s1", sheaf_param_names)
+        self.assertNotIn("s2", sheaf_param_names)
+        self.assertIn("s1", sheaf_node["bound_vars"])
+        self.assertIn("s2", sheaf_node["bound_vars"])
+        self.assertIn("对任意局部截面s1与s2", sheaf_node["def_zh"])
+        self.assertIn("CaeAxioms.Core.SheafOverlapGluingSpec", sheaf_node["lean_sig"]["core_refs"])
+
+    def test_v700_wave4a_query_relation_monotonicity_and_unproven_status(self) -> None:
+        state = lexicon_engine.verify_lexicon(LEXICON_DIR)
+        self.assertTrue(state["ok"], state["errors"])
+        by_name = {n["name_zh"]: n["cid"] for n in state["nodes"]}
+
+        quad_hyp = by_name["正权离散求积载体假设"]
+        quad_thm = by_name["正权离散求积总测度非负定理"]
+        jensen_thm = by_name["连通凸域泛函组合上界定理"]
+        entropy_hyp = by_name["凸数学熵对单步耗散假设"]
+        gr_hyp = by_name["动态时空度规曲率响应假设"]
+        gr_thm = by_name["有源动态度规偏离平直背景定理"]
+        qm_hyp = by_name["量子非对易投影测量反作用假设"]
+        qm_thm = by_name["量子投影测量改变演化轨线定理"]
+        region_cid = by_name["抽象点集区域"]
+
+        # 直接登记对保持 PROVEN_NON_ENTAILMENT / EPISTEMIC_INCOMPLETENESS_GAP
+        self.assertEqual(
+            lexicon_engine.analyze_pair_paths(state, quad_hyp, jensen_thm)["status"],
+            "PROVEN_NON_ENTAILMENT",
+        )
+        self.assertEqual(
+            lexicon_engine.analyze_pair_paths(state, gr_hyp, qm_hyp)["status"],
+            "EPISTEMIC_INCOMPLETENESS_GAP",
+        )
+
+        # 增强前提后的后代节点严禁越级继承弱前提的非蕴涵或断口结论，统一返回 UNPROVEN_NO_GRAPH_PATH 并保留上游提示
+        r_strong_ne = lexicon_engine.analyze_pair_paths(state, quad_thm, entropy_hyp)
+        self.assertEqual(r_strong_ne["status"], "UNPROVEN_NO_GRAPH_PATH", r_strong_ne)
+        self.assertGreaterEqual(len(r_strong_ne["proven_non_entailments"]), 1)
+
+        r_strong_gap = lexicon_engine.analyze_pair_paths(state, gr_thm, qm_thm)
+        self.assertEqual(r_strong_gap["status"], "UNPROVEN_NO_GRAPH_PATH", r_strong_gap)
+        self.assertGreaterEqual(len(r_strong_gap["epistemic_gaps"]), 1)
+
+        # 无路径无冲突统一返回 UNPROVEN_NO_GRAPH_PATH，彻底消除 INDEPENDENT_UNCONNECTED
+        r_unconn = lexicon_engine.analyze_pair_paths(state, region_cid, jensen_thm)
+        self.assertEqual(r_unconn["status"], "UNPROVEN_NO_GRAPH_PATH", r_unconn)
+
+    def test_v700_wave4a_domain_scope_subregion_mutex_isolation(self) -> None:
+        state = lexicon_engine.verify_lexicon(LEXICON_DIR)
+        self.assertTrue(state["ok"], state["errors"])
+        by_name = {n["name_zh"]: n["cid"] for n in state["nodes"]}
+        qm_hyp = by_name["量子非对易投影测量反作用假设"]
+        qm_thm = by_name["量子投影测量改变演化轨线定理"]
+        ro_hyp = by_name["零反作用只读观测通道假设"]
+        ro_thm = by_name["只读观测通道零回灌轨迹不变定理"]
+
+        with tempfile.TemporaryDirectory(prefix="test-w4a-dscope-") as tmp:
+            td = Path(tmp).resolve()
+            prose = "近场采用量子投影测量改变演化轨线定理，远场采用只读观测通道零回灌轨迹不变定理。\n"
+            doc = td / "multiscale.md"
+            doc.write_text(prose, encoding="utf-8")
+            doc_sha = hashlib.sha256(doc.read_bytes()).hexdigest()
+
+            def span_of(s: str) -> list[int]:
+                i = prose.index(s)
+                return [i, i + len(s)]
+
+            base_params = {
+                "A": "第一投影测量算子",
+                "B": "第二演化算子",
+                "u": "量子演化态",
+                "s": "系统状态",
+                "E": "演化映射",
+                "D": "诊断映射",
+                "L": "调度列表",
+            }
+
+            # 1) audit-doc: 不同非 global 子区域合法分域放行并标注分域隔离说明
+            lock_split = td / "split.lexlock.json"
+            lock_split.write_text(
+                json.dumps({
+                    "doc_sha256": doc_sha,
+                    "scope": {
+                        "params": base_params,
+                        "hypotheses": [
+                            {"cid": qm_hyp, "domain_scope": "near_field_quantum"},
+                            {"cid": ro_hyp, "domain_scope": "far_field_classical"},
+                        ],
+                    },
+                    "bindings": [
+                        {
+                            "span": span_of("量子投影测量改变演化轨线定理"),
+                            "surface": "量子投影测量改变演化轨线定理",
+                            "cid": qm_thm,
+                            "domain_scope": "near_field_quantum",
+                        },
+                        {
+                            "span": span_of("只读观测通道零回灌轨迹不变定理"),
+                            "surface": "只读观测通道零回灌轨迹不变定理",
+                            "cid": ro_thm,
+                            "domain_scope": "far_field_classical",
+                        },
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rep_split = lexicon_engine.audit_document(LEXICON_DIR, doc, lock_split)
+            self.assertTrue(rep_split["ok"], rep_split["violations"])
+            self.assertTrue(rep_split.get("domain_isolated_mutex_pairs"))
+
+            # 2) audit-doc: 同一子区域共现立即触发 CHAIN_HYPOTHESIS_CONTRADICTION
+            lock_same = td / "same.lexlock.json"
+            lock_same.write_text(
+                json.dumps({
+                    "doc_sha256": doc_sha,
+                    "scope": {
+                        "params": base_params,
+                        "hypotheses": [
+                            {"cid": qm_hyp, "domain_scope": "near_field_quantum"},
+                            {"cid": ro_hyp, "domain_scope": "near_field_quantum"},
+                        ],
+                    },
+                    "bindings": [
+                        {
+                            "span": span_of("量子投影测量改变演化轨线定理"),
+                            "surface": "量子投影测量改变演化轨线定理",
+                            "cid": qm_thm,
+                            "domain_scope": "near_field_quantum",
+                        },
+                        {
+                            "span": span_of("只读观测通道零回灌轨迹不变定理"),
+                            "surface": "只读观测通道零回灌轨迹不变定理",
+                            "cid": ro_thm,
+                            "domain_scope": "near_field_quantum",
+                        },
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rep_same = lexicon_engine.audit_document(LEXICON_DIR, doc, lock_same)
+            self.assertFalse(rep_same["ok"])
+            self.assertIn("CHAIN_HYPOTHESIS_CONTRADICTION", {v["code"] for v in rep_same["violations"]})
+
+            # 3) audit-doc: global 与局部子区域重叠立即触发 CHAIN_HYPOTHESIS_CONTRADICTION
+            lock_glob_overlap = td / "glob_overlap.lexlock.json"
+            lock_glob_overlap.write_text(
+                json.dumps({
+                    "doc_sha256": doc_sha,
+                    "scope": {
+                        "params": base_params,
+                        "hypotheses": [
+                            {"cid": qm_hyp, "domain_scope": "global"},
+                            {"cid": ro_hyp, "domain_scope": "far_field_classical"},
+                        ],
+                    },
+                    "bindings": [
+                        {
+                            "span": span_of("量子投影测量改变演化轨线定理"),
+                            "surface": "量子投影测量改变演化轨线定理",
+                            "cid": qm_thm,
+                        },
+                        {
+                            "span": span_of("只读观测通道零回灌轨迹不变定理"),
+                            "surface": "只读观测通道零回灌轨迹不变定理",
+                            "cid": ro_thm,
+                            "domain_scope": "far_field_classical",
+                        },
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rep_glob = lexicon_engine.audit_document(LEXICON_DIR, doc, lock_glob_overlap)
+            self.assertFalse(rep_glob["ok"])
+            self.assertIn("CHAIN_HYPOTHESIS_CONTRADICTION", {v["code"] for v in rep_glob["violations"]})
+
+            # 4) check-ir: 不同子区域步骤合法分域放行，同子区域或 global 重叠阻断
+            ir_split = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "Elem"}],
+                "operators": [
+                    {"name": "P", "params": [{"var": "x", "sort": "Elem"}], "ret_sort": "Prop"},
+                    {"name": "Q", "params": [{"var": "x", "sort": "Elem"}], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [
+                    {"context": [{"var": "x", "sort": "Elem"}], "formula": ["app", "P", [["var", "x"]]]},
+                    {"context": [{"var": "x", "sort": "Elem"}], "formula": ["app", "Q", [["var", "x"]]]},
+                ],
+                "steps": [
+                    {
+                        "id": "s_near",
+                        "domain_scope": "near_field_quantum",
+                        "concept_cids": [qm_thm],
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [],
+                        "output": ["app", "P", [["var", "x"]]],
+                        "source": "open_premise",
+                    },
+                    {
+                        "id": "s_far",
+                        "domain_scope": "far_field_classical",
+                        "concept_cids": [ro_thm],
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [],
+                        "output": ["app", "Q", [["var", "x"]]],
+                        "source": "open_premise",
+                    },
+                    {
+                        "id": "s_join",
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [
+                            ["app", "P", [["var", "x"]]],
+                            ["app", "Q", [["var", "x"]]],
+                        ],
+                        "output": ["and", ["app", "P", [["var", "x"]]], ["app", "Q", [["var", "x"]]]],
+                        "source": "standard_sig",
+                        "rule": "and_intro",
+                        "input_steps": ["s_near", "s_far"],
+                    },
+                ],
+                "target_step_id": "s_join",
+            }
+            res_ir_split = sequent_engine.evaluate_sequent_ir(
+                ir_split, td, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR
+            )
+            self.assertTrue(res_ir_split["ok"], res_ir_split)
+            self.assertTrue(res_ir_split.get("domain_isolated_mutex_pairs"))
+
+            ir_same = json.loads(json.dumps(ir_split))
+            ir_same["steps"][1]["domain_scope"] = "near_field_quantum"
+            res_ir_same = sequent_engine.evaluate_sequent_ir(
+                ir_same, td, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR
+            )
+            self.assertFalse(res_ir_same["ok"])
+            self.assertEqual(res_ir_same["error_code"], "CHAIN_HYPOTHESIS_CONTRADICTION")
+
+            ir_glob = json.loads(json.dumps(ir_split))
+            del ir_glob["steps"][1]["domain_scope"]
+            res_ir_glob = sequent_engine.evaluate_sequent_ir(
+                ir_glob, td, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR
+            )
+            self.assertFalse(res_ir_glob["ok"])
+            self.assertEqual(res_ir_glob["error_code"], "CHAIN_HYPOTHESIS_CONTRADICTION")
+
+            # 5) 非法空串或非字符串 domain_scope 及越出 allowed_hypotheses 声明子域均被静态拦截
+            ir_bad_ds = json.loads(json.dumps(ir_split))
+            ir_bad_ds["steps"][0]["domain_scope"] = "   "
+            res_bad_ds = sequent_engine.evaluate_sequent_ir(
+                ir_bad_ds, td, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR
+            )
+            self.assertFalse(res_bad_ds["ok"])
+            self.assertEqual(res_bad_ds["error_code"], "INVALID_DOMAIN_SCOPE")
+
+            ir_scope_leak = json.loads(json.dumps(ir_split))
+            ir_scope_leak["allowed_hypotheses"] = [
+                {"cid": qm_hyp, "domain_scope": "other_region"},
+                {"cid": ro_hyp, "domain_scope": "far_field_classical"},
+            ]
+            res_scope_leak = sequent_engine.evaluate_sequent_ir(
+                ir_scope_leak, td, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR
+            )
+            self.assertFalse(res_scope_leak["ok"])
+            self.assertEqual(res_scope_leak["error_code"], "UNDECLARED_HYPOTHESIS_CONE")
+
+    def test_v700_wave4a_audit_doc_render_table_no_false_endorsement(self) -> None:
+        state = lexicon_engine.verify_lexicon(LEXICON_DIR)
+        self.assertTrue(state["ok"], state["errors"])
+        by_name = {n["name_zh"]: n["cid"] for n in state["nodes"]}
+        err_thm = by_name["近似解误差上界定理"]
+
+        with tempfile.TemporaryDirectory(prefix="test-w4a-table-") as tmp:
+            td = Path(tmp).resolve()
+
+            # 1) 空绑定未覆盖文本：绝不得输出“纯数学推导”或笼统“无待定项”
+            doc_unbound = td / "unbound.md"
+            doc_unbound.write_text("假设流场在全区域内无粘绝热且忽略热传导耗散效应。\n", encoding="utf-8")
+            rep_unbound = lexicon_engine.audit_document(LEXICON_DIR, doc_unbound, None)
+            self.assertEqual(rep_unbound["resolved"], [])
+            table_unbound = rep_unbound["audit_table_md"]
+            self.assertNotIn("纯数学推导", table_unbound)
+            self.assertNotIn("- 无待定项。", table_unbound)
+            self.assertIn("未检出受管词表绑定（未覆盖文本不作无假设背书）", table_unbound)
+
+            # 2) 部分绑定但含未绑定陈述句：绝不得输出“纯数学推导”，须显式声明未绑定文本不作全文无额外假设背书
+            prose_partial = "在壁面经验涡粘滑移假定下，讨论近似解误差上界定理。\n"
+            doc_partial = td / "partial.md"
+            doc_partial.write_text(prose_partial, encoding="utf-8")
+            idx_err = prose_partial.index("近似解误差上界定理")
+            lock_partial = td / "partial.lexlock.json"
+            lock_partial.write_text(
+                json.dumps({
+                    "doc_sha256": hashlib.sha256(doc_partial.read_bytes()).hexdigest(),
+                    "scope": {
+                        "params": {"d": "L2度量", "g": "增益映射", "r": "残差泛函", "u": "近似解", "u0": "参考解", "b": "上界"},
+                        "hypotheses": [],
+                    },
+                    "bindings": [
+                        {"span": [idx_err, idx_err + len("近似解误差上界定理")], "surface": "近似解误差上界定理", "cid": err_thm}
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rep_partial = lexicon_engine.audit_document(LEXICON_DIR, doc_partial, lock_partial)
+            self.assertTrue(rep_partial["ok"], rep_partial["violations"])
+            table_partial = rep_partial["audit_table_md"]
+            self.assertNotIn("纯数学推导", table_partial)
+            self.assertNotIn("- 无待定项。", table_partial)
+            self.assertIn("仅针对已绑定受管词条汇总；文档含未绑定文本，不作全文无额外假设背书", table_partial)
+            self.assertIn("已绑定词条不含受管可选建模假设", table_partial)
+
+    def test_v700_wave4b1_lean_kernel_audit_exists_ordered_domain_and_dae_uniqueness(self) -> None:
+        """覆盖 V7.0.0 4B-1：KernelAudit Exists 合取双向防误杀与真空洞拦截、OrderedValueDomain.add_pos_lt 与同轨线混沌收缩互斥定理、DAE/PDE 系统类二阶唯一性待定定理及分片线性凹熵定性勘误。"""
+        lean_exe = cae_axioms.find_lean_executable()
+        self.assertIsNotNone(lean_exe)
+        cli_path = str(REPO_ROOT / "runtime" / "axioms" / "cae_axioms.py")
+
+        # 1) 外部 --target 真内核审计：¬ (∃ n : Nat, n = n ∧ P n) 前提与 ∃ n : Nat, n = n ∧ Q n 结论合法放行，真恒真结论与矛盾前提严格拦截
+        with self.subTest("kernel_audit_exists_non_vacuous_and_true_vacuous_guarded"):
+            with tempfile.TemporaryDirectory(prefix="test-w4b1-ka-") as tmp:
+                td = Path(tmp).resolve()
+                valid_lean = td / "ExtExistsValid.lean"
+                valid_lean.write_text(
+                    "set_option autoImplicit false\n"
+                    "namespace ExtExistsValid\n\n"
+                    "theorem ext_neg_exists_premise_valid (P : Nat → Prop) (m : Nat)\n"
+                    "    (hNo : ¬ (∃ (n : Nat), n = n ∧ P n)) : ¬ P m :=\n"
+                    "  fun hPm => hNo ⟨m, ⟨rfl, hPm⟩⟩\n\n"
+                    "theorem ext_exists_conj_conclusion_valid (Q : Nat → Prop) (k : Nat) (hQk : Q k) :\n"
+                    "    ∃ (n : Nat), n = n ∧ Q n :=\n"
+                    "  ⟨k, ⟨rfl, hQk⟩⟩\n\n"
+                    "theorem ext_neg_exists_two_eq_valid (s1 : Int) (s2 : Int) (hNe : s1 ≠ s2) :\n"
+                    "    ¬ (∃ (g : Int), g = s1 ∧ g = s2) :=\n"
+                    "  fun ⟨_, h1, h2⟩ => hNe (Eq.trans (Eq.symm h1) h2)\n\n"
+                    "end ExtExistsValid\n",
+                    encoding="utf-8",
+                )
+                p_valid = subprocess.run(
+                    [
+                        sys.executable, "-B", "-X", "utf8", cli_path,
+                        "audit-lean", "--run-lean",
+                        "--target", f"ExtExistsValid={valid_lean}",
+                    ],
+                    cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=180,
+                )
+                self.assertEqual(p_valid.returncode, 0, p_valid.stdout + p_valid.stderr)
+                rep_valid = json.loads(p_valid.stdout)
+                self.assertTrue(rep_valid["ok"], rep_valid)
+                mod_valid = next(m for m in rep_valid["kernel_report"]["modules"] if m["module"] == "ExtExistsValid")
+                self.assertEqual(mod_valid["vacuous_decls"], [], mod_valid)
+
+                invalid_lean = td / "ExtVacuousBlocked.lean"
+                invalid_lean.write_text(
+                    "set_option autoImplicit false\n"
+                    "namespace ExtVacuousBlocked\n\n"
+                    "theorem vac_forall_refl : ∀ (x : Nat), x = x := fun _ => rfl\n\n"
+                    "theorem vac_false_hyp (P : Prop) (h : False) : P := False.elim h\n\n"
+                    "theorem vac_ne_self_hyp (P : Prop) (h : (1 : Nat) ≠ 1) : P := False.elim (h rfl)\n\n"
+                    "theorem vac_exists_empty_hyp (P : Empty → Prop) (Q : Prop) (h : ∃ (x : Empty), P x) : Q :=\n"
+                    "  Exists.elim h (fun x _ => Empty.elim x)\n\n"
+                    "theorem vac_exists_false_body_hyp (Q : Prop) (h : ∃ (n : Nat), (n : Nat) ≠ n) : Q :=\n"
+                    "  Exists.elim h (fun _ hne => False.elim (hne rfl))\n\n"
+                    "theorem vac_not_exists_false_concl : ¬ (∃ (n : Nat), (n : Nat) ≠ n) :=\n"
+                    "  fun ⟨_, hne⟩ => hne rfl\n\n"
+                    "end ExtVacuousBlocked\n",
+                    encoding="utf-8",
+                )
+                p_invalid = subprocess.run(
+                    [
+                        sys.executable, "-B", "-X", "utf8", cli_path,
+                        "audit-lean", "--run-lean",
+                        "--target", f"ExtVacuousBlocked={invalid_lean}",
+                    ],
+                    cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=180,
+                )
+                self.assertNotEqual(p_invalid.returncode, 0, p_invalid.stdout + p_invalid.stderr)
+                rep_invalid = json.loads(p_invalid.stdout)
+                self.assertFalse(rep_invalid["ok"], rep_invalid)
+                mod_invalid = next(m for m in rep_invalid["kernel_report"]["modules"] if m["module"] == "ExtVacuousBlocked")
+                for expected_vac in (
+                    "ExtVacuousBlocked.vac_forall_refl",
+                    "ExtVacuousBlocked.vac_false_hyp",
+                    "ExtVacuousBlocked.vac_ne_self_hyp",
+                    "ExtVacuousBlocked.vac_exists_empty_hyp",
+                    "ExtVacuousBlocked.vac_exists_false_body_hyp",
+                    "ExtVacuousBlocked.vac_not_exists_false_concl",
+                ):
+                    self.assertIn(expected_vac, mod_invalid["vacuous_decls"], mod_invalid)
+
+        # 2) OrderedValueDomain.add_pos_lt 正增量严格保序字段与混沌收缩同轨线互斥爆炸定理、系统类二阶唯一性待定定理及见证登记
+        with self.subTest("ordered_domain_add_pos_lt_and_new_core_witness_theorems"):
+            struct_fields = lexicon_engine.lean_registry._extract_lean_struct_fields(LEAN_DIR)
+            self.assertIn("add_pos_lt", struct_fields)
+            self.assertIn("overlap_compat", struct_fields)
+            pub_decls = lexicon_engine.extract_lean_public_decls(LEAN_DIR)
+            pub_thms = lexicon_engine.extract_lean_public_theorems(LEAN_DIR)
+            self.assertIn("CaeAxioms.Core.HasUniqueSolution", pub_decls)
+            self.assertIn("CaeAxioms.Core.positive_lyapunov_and_global_contraction_inconsistent", pub_thms)
+            self.assertIn("CaeAxioms.Core.dae_pde_system_class_uniqueness_undetermined", pub_thms)
+            self.assertIn("CaeAxioms.Witnesses.dae_pde_system_class_uniqueness_undetermined_witness", pub_thms)
+            self.assertEqual(
+                lexicon_engine.CORE_DECL_FACETS.get("CaeAxioms.Core.positive_lyapunov_and_global_contraction_inconsistent"),
+                "chaos_multiscale",
+            )
+            self.assertEqual(
+                lexicon_engine.CORE_DECL_FACETS.get("CaeAxioms.Core.HasUniqueSolution"),
+                "continuous_dae_pde",
+            )
+            self.assertEqual(
+                lexicon_engine.CORE_DECL_FACETS.get("CaeAxioms.Core.dae_pde_system_class_uniqueness_undetermined"),
+                "continuous_dae_pde",
+            )
+            self.assertEqual(
+                lexicon_engine.WITNESS_DECL_FACETS.get("CaeAxioms.Witnesses.dae_pde_system_class_uniqueness_undetermined_witness"),
+                "continuous_dae_pde",
+            )
+
+        # 3) .lean 源码零“分片线性严格凹”错误数学定性，统一更正为“四斜率分片线性凹齐次熵”
+        with self.subTest("no_piecewise_linear_strictly_concave_misnomer"):
+            for lean_file in sorted(LEAN_DIR.glob("*.lean")):
+                src = lean_file.read_text(encoding="utf-8")
+                self.assertFalse("分片线性严格凹" in src, lean_file.name)
+            self.assertIn("四斜率分片线性凹齐次熵", (LEAN_DIR / "CoreSignatures.lean").read_text(encoding="utf-8"))
+            self.assertIn("四斜率分片线性凹齐次熵", (LEAN_DIR / "CaseWitnesses.lean").read_text(encoding="utf-8"))
+
+    def test_v700_wave4b2_cases_references_column_and_empty_window_sync(self) -> None:
+        """覆盖 V7.0.0 4B-2：案例分册精确数学修订、参考手册与十篇专栏同步、零旧 CID/符号与零分片线性严格凹残留、以及双端 SKILL.md 空时间窗重整死锁消除。"""
+        res_cases = lexicon_engine.verify_cases(LEXICON_DIR, CASES_PATH, lean_dir=LEAN_DIR, include_local=False)
+        self.assertTrue(res_cases["ok"], res_cases["errors"])
+        by_case_id = {c["case_id"]: c for c in res_cases["cases"]}
+
+        # 1) CAE-AX-0083：消除“越过/超越/超过宏观阈值”过强措辞，收口为达到（≥）宏观阈值，并绑定同轨线混沌收缩互斥定理
+        c83 = by_case_id["CAE-AX-0083"]
+        c83_blob = json.dumps(c83, ensure_ascii=False)
+        for bad_phrase in ("越过宏观", "超越宏观", "超过宏观", "越界至宏观阈值", "达到并超过有限可预测视界"):
+            self.assertNotIn(bad_phrase, c83_blob)
+        self.assertIn("达到", c83["title"])
+        self.assertIn("达到", c83["claim"])
+        self.assertIn(
+            "CaeAxioms.Core.positive_lyapunov_and_global_contraction_inconsistent",
+            c83["lean_theorems"],
+        )
+
+        # 2) CAE-AX-0146：补齐达到 m 阶局部收敛的唯一最低次数（2m-1 次）奇次多项式族限定及放宽次数 15/8 < 2 反例说明
+        c146 = by_case_id["CAE-AX-0146"]
+        self.assertIn("2m-1", c146["repair"])
+        self.assertIn("最低次数", c146["repair"])
+        self.assertIn("奇次多项式", c146["repair"])
+        self.assertIn("15/8", c146["repair"])
+
+        # 3) CAE-AX-0075：显式区分系统类二阶 HasUniqueSolution 语义待定与多解系统内一阶特定解点态身份待定，绑定二阶定理与见证
+        c75 = by_case_id["CAE-AX-0075"]
+        for req_thm in (
+            "CaeAxioms.Core.dae_pde_zero_residual_uniqueness_undetermined",
+            "CaeAxioms.Core.dae_pde_system_class_uniqueness_undetermined",
+            "CaeAxioms.Witnesses.dae_pde_system_class_uniqueness_undetermined_witness",
+        ):
+            self.assertIn(req_thm, c75["lean_theorems"])
+        c75_blob = json.dumps(c75, ensure_ascii=False)
+        self.assertIn("HasUniqueSolution", c75_blob)
+        self.assertIn("二阶", c75_blob)
+        self.assertIn("一阶", c75_blob)
+
+        # 4) CAE-AX-0084（及同册案例）：对齐正名“局部层重叠粘合”，区分满足粘合公理的层规格与一般预层
+        c84 = by_case_id["CAE-AX-0084"]
+        c84_blob = json.dumps(c84, ensure_ascii=False)
+        self.assertNotIn("局部预层", c84_blob)
+        self.assertIn("局部层重叠", c84["title"])
+        self.assertIn("Sheaf", c84["claim"])
+        self.assertIn("Presheaf", c84["claim"])
+
+        # 5) 案例、参考手册与十篇专栏零旧 CID、零旧预层定理名、零 INDEPENDENT_UNCONNECTED、零“分片线性严格凹”残留
+        retired_tokens = (
+            "h_0058269026a7",
+            "h_964a359c6c06",
+            "h_dfe7d9373465",
+            "h_d323f1ba6e22",
+            "h_1936cd49c0c0",
+            "h_809714943905",
+            "h_d7ffdf6d496b",
+            "h_ba322920d44a",
+            "PresheafOverlapGluingSpec",
+            "presheaf_overlap_agreement_glues_unique_global_section",
+            "presheaf_stokes_c0_single_valued_synthesis",
+            "thm_h_1936cd49c0c0",
+            "thm_h_809714943905",
+            "thm_h_d7ffdf6d496b",
+            "INDEPENDENT_UNCONNECTED",
+            "分片线性严格凹",
+        )
+        ref_dir = SKILL_ROOT / "references"
+        col_dir = REPO_ROOT / "docs" / "axiom-column"
+        packs_dir = SKILL_ROOT / "cases" / "packs"
+        doc_targets = (
+            [CASES_PATH]
+            + sorted(packs_dir.glob("*.jsonl"))
+            + sorted(ref_dir.glob("*.md"))
+            + sorted(col_dir.glob("*.md"))
+        )
+        for doc_path in doc_targets:
+            text = doc_path.read_text(encoding="utf-8")
+            for tok in retired_tokens:
+                self.assertNotIn(tok, text, f"{doc_path.name} 残留已退役标识或误称: {tok}")
+
+        ref_01 = (ref_dir / "01-logic-grammar-and-identifiability.md").read_text(encoding="utf-8")
+        self.assertIn("UNPROVEN_NO_GRAPH_PATH", ref_01)
+        self.assertIn("domain_scope", ref_01)
+        ref_03 = (ref_dir / "03-spacetime-quantum-continuum-and-chaos.md").read_text(encoding="utf-8")
+        self.assertIn("四斜率分片线性凹齐次熵", ref_03)
+        self.assertIn("dae_pde_system_class_uniqueness_undetermined", ref_03)
+        self.assertIn("positive_lyapunov_and_global_contraction_inconsistent", ref_03)
+
+        col_00 = (col_dir / "00-index-and-methodology.md").read_text(encoding="utf-8")
+        self.assertIn("451 条公开定理：CoreSignatures 248 条、GeneratedLexicon 105 条、CaseWitnesses 98 条", col_00)
+        self.assertIn("UNPROVEN_NO_GRAPH_PATH", col_00)
+        self.assertIn("domain_scope", col_00)
+        col_06 = (col_dir / "06-continuum-jump-closure-and-scale.md").read_text(encoding="utf-8")
+        self.assertIn("四斜率分片线性凹齐次熵", col_06)
+
+        res_refs = lexicon_engine.verify_reference_manuals(ref_dir, LEXICON_DIR, LEAN_DIR)
+        self.assertTrue(res_refs["ok"], res_refs["errors"])
+        res_cols = lexicon_engine.verify_column_articles(col_dir, LEXICON_DIR, CASES_PATH, LEAN_DIR)
+        self.assertTrue(res_cols["ok"], res_cols["errors"])
+
+        # 6) cae-axioms/SKILL.md 与 cae-history/SKILL.md 双端空时间窗（status == "no_match" 且 reason == "no_match"）推进水位与异常拦截一致
+        axioms_skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        history_skill = (REPO_ROOT / "template" / "skills" / "cae-history" / "SKILL.md").read_text(encoding="utf-8")
+        for label, s_txt in (("cae-axioms/SKILL.md", axioms_skill), ("cae-history/SKILL.md", history_skill)):
+            self.assertIn("status", s_txt, label)
+            self.assertIn("reason", s_txt, label)
+            self.assertIn("no_match", s_txt, label)
+            self.assertIn("`truncated: false`", s_txt, label)
+            self.assertIn("`omitted_sessions: 0`", s_txt, label)
+            self.assertIn("`truncated: true`", s_txt, label)
+            self.assertIn("`omitted_sessions > 0`", s_txt if label == "cae-axioms/SKILL.md" else "`omitted_sessions > 0`", label)
+            self.assertIn("`cwd_unmatched`", s_txt, label)
+            self.assertIn("严禁推进 `last_reorganized_at`", s_txt, label)
+
+    def test_v700_wave4b3b_domain_inheritance_reflexive_query_and_doc_symmetry(self) -> None:
+        """覆盖 V7.0.0 4B-3b：纯字符串父假设防子假设分域收窄、混合全局与子域核对表标签、希腊与数学符号未绑定文本检出、组合 DAG 作用域校验、自反关系查询及预层/上边缘跃度文档对称性。"""
+        state = lexicon_engine.verify_lexicon(LEXICON_DIR)
+        self.assertTrue(state["ok"], state["errors"])
+        by_name = {n["name_zh"]: n["cid"] for n in state["nodes"]}
+
+        # 1) 自反关系查询 analyze_pair_paths(state, c, c) / query_relation(state, c, c)
+        for sample_name in (
+            "抽象点集区域",
+            "正体积有限控制区域假设",
+            "无源刚性平直时空背景假设",
+            "伽利略变换缩放内能不变定理",
+        ):
+            cid = by_name[sample_name]
+            r_self = lexicon_engine.query_relation(state, cid, cid)
+            self.assertTrue(r_self["ok"], sample_name)
+            self.assertEqual(r_self["status"], "CONSISTENT_MULTI_PATH", (sample_name, r_self))
+            self.assertEqual(len(r_self["consistent_paths"]), 1, sample_name)
+            self.assertEqual(r_self["consistent_paths"][0]["nodes"], [cid], sample_name)
+            self.assertEqual(r_self["reverse_paths"], [], sample_name)
+            self.assertEqual(r_self["epistemic_gaps"], [], sample_name)
+            self.assertEqual(r_self["proven_non_entailments"], [], sample_name)
+
+        # 2) audit_document: 纯字符串全局父假设 + 带子域子假设不得收窄父假设，混合 global 与 sub_a 不误标“限定子区域”，跨子域互斥严格阻断，纯希腊/算符文本检出未绑定
+        ens_parent = by_name["静态平衡统计系综正样本测度假设"]
+        ens_thm = by_name["共轭强度势梯度二次型半正定耗散与原始梯度失配定理"]
+        macro_child = by_name["宏观正测度闭合连续框架相对完备价值取舍假设"]
+        bal_thm = by_name["相邻控制体界面通量抵消定理"]
+
+        flat_parent = by_name["无源刚性平直时空背景假设"]
+        gal_child = by_name["正质量伽利略平行轴变换假设"]
+        gal_thm = by_name["伽利略变换缩放内能不变定理"]
+        gr_mutex = by_name["动态时空度规曲率响应假设"]
+        gr_thm = by_name["有源动态度规偏离平直背景定理"]
+
+        with tempfile.TemporaryDirectory(prefix="test-w4b3b-") as tmp:
+            td = Path(tmp).resolve()
+            prose_ok = "共轭强度势梯度二次型半正定耗散与原始梯度失配定理。相邻控制体界面通量抵消定理。\n"
+            doc_ok = td / "mixed_global_sub.md"
+            doc_ok.write_text(prose_ok, encoding="utf-8")
+            sha_ok = hashlib.sha256(doc_ok.read_bytes()).hexdigest()
+            s_ens = prose_ok.index("共轭强度势梯度二次型半正定耗散与原始梯度失配定理")
+            s_bal = prose_ok.index("相邻控制体界面通量抵消定理")
+            all_params = {
+                "R": "有序实数环", "O": "序结构", "L": "昂萨格矩阵",
+                "gp": "强度梯度", "gr": "原始梯度", "gs": "对称梯度",
+                "K1": "子域一", "K2": "子域二", "b1": "边界一", "b2": "边界二",
+                "Q": "广延量", "s1": "源项一", "s2": "源项二",
+                "m": "正质量", "q": "广义坐标", "e": "内能", "q1": "变换坐标", "e1": "变换内能",
+                "gf": "平直度规", "gc": "弯曲度规", "K": "时空区域",
+            }
+            lock_ok = td / "mixed_global_sub.lexlock.json"
+            lock_ok.write_text(
+                json.dumps({
+                    "doc_sha256": sha_ok,
+                    "scope": {
+                        "params": all_params,
+                        "hypotheses": [
+                            ens_parent,
+                            {"cid": macro_child, "domain_scope": "sub_a"},
+                        ],
+                    },
+                    "bindings": [
+                        {
+                            "span": [s_ens, s_ens + len("共轭强度势梯度二次型半正定耗散与原始梯度失配定理")],
+                            "surface": "共轭强度势梯度二次型半正定耗散与原始梯度失配定理",
+                            "cid": ens_thm,
+                        },
+                        {
+                            "span": [s_bal, s_bal + len("相邻控制体界面通量抵消定理")],
+                            "surface": "相邻控制体界面通量抵消定理",
+                            "cid": bal_thm,
+                            "domain_scope": "sub_a",
+                        },
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rep_ok = lexicon_engine.audit_document(LEXICON_DIR, doc_ok, lock_ok)
+            self.assertTrue(rep_ok["ok"], rep_ok["violations"])
+            table_lines = rep_ok["audit_table_md"].splitlines()
+            ens_line = next(ln for ln in table_lines if ens_parent in ln and ln.startswith("- "))
+            self.assertNotIn("限定子区域", ens_line, ens_line)
+            bal_hyp_cid = by_name["不交剖分控制体广延量可加平衡假设"]
+            bal_line = next(ln for ln in table_lines if bal_hyp_cid in ln and ln.startswith("- "))
+            self.assertIn("限定子区域：`sub_a`", bal_line, bal_line)
+
+            # 纯字符串全局父假设 + sub_a 子假设 + sub_b 互斥假设：必须检出 CHAIN_HYPOTHESIS_CONTRADICTION
+            prose_boom = "伽利略变换缩放内能不变定理。有源动态度规偏离平直背景定理。\n"
+            doc_boom = td / "parent_global_mutex_sub.md"
+            doc_boom.write_text(prose_boom, encoding="utf-8")
+            sha_boom = hashlib.sha256(doc_boom.read_bytes()).hexdigest()
+            s_gal = prose_boom.index("伽利略变换缩放内能不变定理")
+            s_gr = prose_boom.index("有源动态度规偏离平直背景定理")
+            lock_boom = td / "parent_global_mutex_sub.lexlock.json"
+            lock_boom.write_text(
+                json.dumps({
+                    "doc_sha256": sha_boom,
+                    "scope": {
+                        "params": all_params,
+                        "hypotheses": [
+                            flat_parent,
+                            {"cid": gal_child, "domain_scope": "sub_a"},
+                            {"cid": gr_mutex, "domain_scope": "sub_b"},
+                        ],
+                    },
+                    "bindings": [
+                        {
+                            "span": [s_gal, s_gal + len("伽利略变换缩放内能不变定理")],
+                            "surface": "伽利略变换缩放内能不变定理",
+                            "cid": gal_thm,
+                            "domain_scope": "sub_a",
+                        },
+                        {
+                            "span": [s_gr, s_gr + len("有源动态度规偏离平直背景定理")],
+                            "surface": "有源动态度规偏离平直背景定理",
+                            "cid": gr_thm,
+                            "domain_scope": "sub_b",
+                        },
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rep_boom = lexicon_engine.audit_document(LEXICON_DIR, doc_boom, lock_boom)
+            self.assertFalse(rep_boom["ok"], rep_boom)
+            self.assertIn("CHAIN_HYPOTHESIS_CONTRADICTION", {v["code"] for v in rep_boom["violations"]})
+
+            # 纯希腊字母与数学算符构成的未绑定断言须置 has_unbound_prose = True
+            err_thm = by_name["近似解误差上界定理"]
+            prose_greek = "∀ α ∈ Ω, ∇ · σ = β。近似解误差上界定理。\n"
+            doc_greek = td / "greek_unbound.md"
+            doc_greek.write_text(prose_greek, encoding="utf-8")
+            s_err = prose_greek.index("近似解误差上界定理")
+            lock_greek = td / "greek_unbound.lexlock.json"
+            lock_greek.write_text(
+                json.dumps({
+                    "doc_sha256": hashlib.sha256(doc_greek.read_bytes()).hexdigest(),
+                    "scope": {
+                        "params": {"d": "L2度量", "g": "增益映射", "r": "残差泛函", "u": "近似解", "u0": "参考解", "b": "上界"},
+                        "hypotheses": [],
+                    },
+                    "bindings": [
+                        {
+                            "span": [s_err, s_err + len("近似解误差上界定理")],
+                            "surface": "近似解误差上界定理",
+                            "cid": err_thm,
+                        }
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rep_greek = lexicon_engine.audit_document(LEXICON_DIR, doc_greek, lock_greek)
+            self.assertTrue(rep_greek["ok"], rep_greek["violations"])
+            self.assertTrue(rep_greek["has_unbound_prose"])
+            self.assertIn("文档含未绑定文本，不作全文无额外假设背书", rep_greek["audit_table_md"])
+
+            # 3) evaluate_sequent_ir: 纯字符串全局父假设防子假设收窄 + 跨子域互斥阻断 + 组合 DAG dag_hyps 作用域越界拦截
+            base_ir = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "Elem"}],
+                "operators": [{"name": "P", "params": [{"var": "x", "sort": "Elem"}], "ret_sort": "Prop"}],
+                "claimed_premises": [{"context": [{"var": "x", "sort": "Elem"}], "formula": ["app", "P", [["var", "x"]]]}],
+                "steps": [
+                    {
+                        "id": "s_glob",
+                        "concept_cids": [ens_thm],
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [],
+                        "output": ["app", "P", [["var", "x"]]],
+                        "source": "open_premise",
+                    }
+                ],
+                "target_step_id": "s_glob",
+            }
+            ir_parent_ok = {
+                **base_ir,
+                "allowed_hypotheses": [
+                    ens_parent,
+                    {"cid": macro_child, "domain_scope": "sub_a"},
+                ],
+            }
+            res_parent_ok = sequent_engine.evaluate_sequent_ir(
+                ir_parent_ok, td, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR
+            )
+            self.assertTrue(res_parent_ok["ok"], res_parent_ok)
+
+            ir_parent_boom = {
+                **base_ir,
+                "allowed_hypotheses": [
+                    flat_parent,
+                    {"cid": gal_child, "domain_scope": "sub_a"},
+                    {"cid": gr_mutex, "domain_scope": "sub_b"},
+                ],
+                "steps": [
+                    {
+                        "id": "s_sub_a",
+                        "domain_scope": "sub_a",
+                        "concept_cids": [gal_thm],
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [],
+                        "output": ["app", "P", [["var", "x"]]],
+                        "source": "open_premise",
+                    }
+                ],
+                "target_step_id": "s_sub_a",
+            }
+            res_parent_boom = sequent_engine.evaluate_sequent_ir(
+                ir_parent_boom, td, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR
+            )
+            self.assertFalse(res_parent_boom["ok"], res_parent_boom)
+            self.assertEqual(res_parent_boom["error_code"], "CHAIN_HYPOTHESIS_CONTRADICTION")
+
+            # 组合 DAG 内核重放 dag_hyps 越出 allowed_hypotheses 子域时必须抛出 UNDECLARED_HYPOTHESIS_CONE
+            proof_lean = td / "SubProof.lean"
+            proof_lean.write_text(
+                "set_option autoImplicit false\n"
+                "theorem sub_id (Elem : Type) (P : Elem → Prop) (x : Elem) (h : P x) : P x := h\n",
+                encoding="utf-8",
+            )
+
+            def fake_lean_runner(*_args: object, **_kwargs: object) -> dict[str, object]:
+                return {"ok": True}
+
+            ir_dag_leak = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "allowed_hypotheses": [{"cid": gr_mutex, "domain_scope": "sub_a"}],
+                "sorts": [{"name": "Elem"}],
+                "operators": [{"name": "P", "params": [{"var": "x", "sort": "Elem"}], "ret_sort": "Prop"}],
+                "claimed_premises": [{"context": [{"var": "x", "sort": "Elem"}], "formula": ["app", "P", [["var", "x"]]]}],
+                "steps": [
+                    {
+                        "id": "s_prem",
+                        "domain_scope": "sub_a",
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [],
+                        "output": ["app", "P", [["var", "x"]]],
+                        "source": "open_premise",
+                    },
+                    {
+                        "id": "s_obj",
+                        "domain_scope": "sub_a",
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [["app", "P", [["var", "x"]]]],
+                        "output": ["app", "P", [["var", "x"]]],
+                        "source": "object_proof",
+                        "input_steps": ["s_prem"],
+                        "proof": {
+                            "kind": "lean_file",
+                            "file": "SubProof.lean",
+                            "theorem": "sub_id",
+                        },
+                    },
+                    {
+                        "id": "s_end",
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [["app", "P", [["var", "x"]]]],
+                        "output": ["app", "P", [["var", "x"]]],
+                        "source": "standard_sig",
+                        "rule": "id",
+                        "input_steps": ["s_obj"],
+                    },
+                ],
+                "target_step_id": "s_end",
+            }
+            from unittest import mock
+            with mock.patch.object(
+                sequent_engine,
+                "_compile_dag_to_lean",
+                return_value={
+                    "compiled": True,
+                    "used_cae_constants": [f"CaeAxioms.Generated.thm_{gr_thm}"],
+                    "used_arith_carriers": [],
+                },
+            ), mock.patch.object(
+                sequent_engine.sequent_lean,
+                "_audit_project_lean_proof",
+                return_value={
+                    "ok": True,
+                    "compiled_lean_binding": True,
+                    "lean_binding": "sub_id",
+                    "used_cae_constants": [],
+                    "used_arith_carriers": [],
+                },
+            ):
+                res_dag_leak = sequent_engine.evaluate_sequent_ir(
+                    ir_dag_leak, td, run_lean=True, lean_runner=fake_lean_runner,
+                    lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR,
+                )
+            self.assertFalse(res_dag_leak["ok"], res_dag_leak)
+            self.assertEqual(res_dag_leak["error_code"], "UNDECLARED_HYPOTHESIS_CONE")
+
+        # 4) 文档对称性：cae-axioms/SKILL.md 括号作用域与字段名对齐，02 参考手册与 09 专栏区分一般预层与 overlap_compat
+        ax_skill_txt = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("前者的 `index.current` 与后者的 `index_current` 均为 `true`", ax_skill_txt)
+        self.assertIn("`omitted_sessions > 0`", ax_skill_txt)
+        ref02_txt = (SKILL_ROOT / "references" / "02-pure-math-and-generalized-nlp.md").read_text(encoding="utf-8")
+        col09_txt = (REPO_ROOT / "docs" / "axiom-column" / "09-sheaf-manifold-riemann-and-sde.md").read_text(encoding="utf-8")
+        self.assertIn("overlap_compat", ref02_txt)
+        self.assertIn("overlap_compat", col09_txt)
 
 
 if __name__ == "__main__":
