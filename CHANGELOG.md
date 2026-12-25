@@ -1,6 +1,28 @@
 # 更新日志
 
-版本号以 `template/user-guard/plugin.json` 为准。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
+版本号以仓库顶层 `VERSION` 文件为唯一基准（与 `template/user-guard/plugin.json`、`CITATION.cff` 保持一致）。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
+
+## [8.0.0] - 2026-12-25
+
+### 六包运行期架构、双套四节基准恢复配额与无清单新路径冲突保护
+
+- **六包平铺架构、五端通用入口简化与未登记新路径同名冲突保护（`runtime/l3_meta/`、`template/`）**：`runtime/` 严格锁定为六个平铺子包（`l0_core`、`l1_continuity`、`history`、`l2_interop`、`axioms`、`l3_meta`，由目录枚举与抽象语法树校验六个子包集合严格相等及单向导入）；裁撤仅面向部分客户端分发的 `template/commands/*.md` 五份自定义斜杠命令、Antigravity 单端生成的 `skills/self-check/SKILL.md` 及跨目录复制至用户技能目录的 `author-inquiry-checklist.md`，统一依托五客户端原生 `/plan`、五项受管技能与四张 `readonly-*` 隔离只读角色（DSH 使用内置只读子代理）开展研发；从 `render.py` `_OPENCODE_MANAGED_DEFAULTS` 剥离全部 21 条 `providers.*` 具体模型默认项，转入只读 `_OPENCODE_RETIRED_DEFAULTS` 并在升级、归属卸载与无清单回退剥离三处统一实施供应商协议元数据原子保留；升级、预演与卸载统一复用 `legacy_v7_hashes.json` 静态 SHA-256 与跨平台路径槽位 LF 归一规范化模板，拒绝覆盖受管清单与历史账本均未登记路径上的已有不同内容同名文件，缺失清单回退卸载仅删除字节与现役渲染产物或历史账本完全一致的文件，保留用户改写文件与不同内容的自建同名文件。
+- **双套四节基准标题统一解析、后三节优先保活配额与独立状态历史库（`VERSION`、`runtime/l0_core/`、`runtime/l1_continuity/`、`runtime/history/`）**：新增仓库顶层单行版本基准文件 `VERSION`（`8.0.0`），固定 `ON_STOP_CLI_ARGS`、`PEER_EXIT_CODES` 与 `SUBAGENT_RECEIPT_KEYS`；`core.py` 单源导出新默认通用四节标题（`REQUIRED_ANCHOR_HEADINGS`）与旧版兼容四节标题（`LEGACY_ANCHOR_HEADINGS`），按严格遵循 CommonMark 0.31 的 `_ATX_HEADING_RE` 统一扫描标题并输出 `heading_set_kind`；`recovery.py` 将四节基准预算改为两步保底分配——先预留不切碎标题行的最小头部保底额，再将剩余预算按第 2、3、4 节优先、第 1 节最后的次序分配；`readonly_sqlite_snapshot` 先行写入 `owner.json` 并通过 `PRAGMA quick_check(1)` 执行有界退避重试，`advisory_file_lock` 补充加锁后 `fstat` 与 `lstat` 二次身份复核；移除 `handoff.py` 的 `Stop` 阻断续接逻辑，在钩子入口统一实施硬超时非阻塞放行、进程级重入防护与窄域凭据掩码；`cae-history` 独立报告 `local_capture_ok`、`local_index_ok`（按 `state/watermarks.json` 的 `index_gen >= capture_gen` 且空 `dirty_doc_ids` 判定）与 `cloud_sync_status` 三项状态，`on-stop` 采集后即时执行单文档索引更新，排除规则零正文留存，`since` 支持任意 `--cwd` 规范化跨侧前缀匹配、最新活动优先排序与 `--cursor` 确定性翻页，Windows 定时任务切换为 UTF-16 Task Scheduler XML 注册。
+
+### 可用模型与配置挡位核对、分片体积预算与三参数防派生回源核验
+
+- **五端实机命令行可用模型核对与 Codex 配置推理挡位白名单识别（`runtime/l2_interop/catalog.py`、`fleet_profile.json`）**：将 `fleet_profile.json` 升级至 Schema v2，统一声明各模型家族的有效净上下文窗口与客户端支持范围；`catalog.py` 读取 Codex `config.toml` 的 `model_reasoning_effort` 后校验其属于 `ALL_EFFORTS`（含 `max`、`ultra`、`persistent`）并绑定为 `configured_effort`，对模型能力表显式不支持的挡位按 `AUTO_EFFORTS` 安全回退；按模型族前缀规则动态派生 OpenCode 离线回退目录，并在已安装 `agy` 或 `opencode` 时分别调用 `agy models` 或 `opencode models` 完整保留对应客户端实机现役型号（`missing_live_models == []`），以 `auto_selectable` 与 `filtered_out` 标注过滤原因，未探测时如实记为 `discovery_completeness: "unprobed"`。
+- **输入分片体积上限、无头 Codex 三参数防派生与回执引用行号校验（`slice_budget.py`、`peer_agent.py`、`r6_verify.py`）**：新增 `slice_budget.py`，在派发前同步校验上下文窗口比例上限（不超过有效净窗口的 `40%`）与文件原始 UTF-8 字节上限（常规任务 `240 KiB`、`--audit` 独立审查模式 `120 KiB`），拒绝目录或通配符输入，并限制主会话单轮并发子任务数（`<= 6`）与单份回执字节数（`<= 4096 B`）；`peer_agent.py` 顶层退出码限定于 `{0, 1, 2, 3, 4, 5, 124, 130}`，无头 `codex exec` 分支显式追加 `--no-subagents`、`--disable multi_agent_v2`、`--disable multi_agent` 配合 `UGUARD_PEER_DEPTH=1` 实施单层防派生，支持排版引号折算配额错误识别、Antigravity `denied_actions` 分类、Codex 跨回合峰值输入统计、运行期有损压缩检测与审查结论自动降级（退出码 `5`）以及 `--allow-write` 越界修改自动回滚与未跟踪文件清理（退出码 `3`）；新增 `r6_verify.py`，逐处校验回执中的 `path#L<start>-L<end>` 原文件行号区间有效且无倒置越界，并拦截夹带预设结论暗示或本机用户主目录绝对路径的审查提示词。
+
+### 零领域词典形式化前提核验与按附加结构递进的计算验证及写作规范
+
+- **基于 Lean 4.36.0 `Init` 的零领域词典形式化前提核验器（`runtime/axioms/`、`KernelMetaAudit.lean`）**：退役绑定特定学科的静态概念词表、案例分册、JSON 推导脚本与公理专栏，重构为仅依赖固定版本 **Lean 4.36.0** `Init` 的 `lean/KernelMetaAudit.lean`（协议与 `I1`–`I13` 不变量载于 `formal-audit-spec.md`）；`audit-claim` 在编译前调用 Lean 原生解析器扫描语法树拦截 `#eval`、宏、`run_cmd`、`run_tac`、编译器属性修饰、项级 `set_option`、自定义归纳族与额外公理，将源码复制至全新临时目录重编 `.olean` 并以 `trustLevel = 0` 重放内核，校验受限 `Ctx` 字段文法与非退化模型约束 `ND(c)`，按矛盾阻断优先序输出命题诊断状态 `claim_status` 与已提交补充前提合取子句逐项不可删减性分级 `delta_status`；新增 `anonymize` 对非 `Init` 用户标识符执行一对一匿名重命名并隔离重编校验逻辑等价；定稿封版在真实交互终端经 8 位随机挑战执行 `lock-project` 生成工作区外五文件 SHA-256 锁定摘要（与 `.cae/project_anchors.md` 解耦），`audit-anchors` 单源复用 L0 CommonMark ATX 标题扫描并扩充数学极值术语防误判保护。
+- **按附加结构递进的零脚本构造性计算验证与据实写作规范（`cae-numerical`、`cae-writing`）**：`cae-numerical` 作为零脚本按需方法论规范分发（配套 `references/verification-baseline.md`），第一级规定原命题定义与信息权限边界、未缩放原问题独立终验与原位状态事务保护、残差与真解误差界分及参考证据独立性定界、端到端全周期资源计量与多查询离线成本摊销及留出集防泄漏，第二级仅在原问题实际引入不等式约束（可行根、一阶 KKT 驻点及相对奇异值行归一化约束规范、最优性三层分离）、精确有理数域对称舒尔补 $LDL^T$ 与算子代数恒等式、参数延拓有向弧长追踪与简单分岔识别、或连续算子离散渐近收敛阶与特定连续介质物理结构时触发对应检验；`cae-writing` 统一核定唯一有效批次 `active_batch_id`，按各层已证实证据签发结论并引用 `cae-numerical` 披露实验指标。
+
+### 只读角色泛化收紧、两张静态流程图与升级迁移说明
+
+- **只读卡片泛化与权限收紧、钩子转义及静态矢量流程图（`runtime/l3_meta/`、`docs/assets/*.svg`、`.github/workflows/ci.yml`）**：移除旧版交互式 HTML 页面，由纯标准库 XML 转义确定性导出 `docs/assets/runtime-architecture-panorama.svg` 与 `docs/assets/axiom-machine-panorama.svg`；Antigravity 部署与升级保持宿主机 `~/.gemini/config/config.json` 与 `mcp_config.json` 零写入，POSIX 钩子采用单引号隔离命令替换，Windows Claude Code `settings.json` 钩子移除 PowerShell `& ` 前缀以适配 Git Bash，可执行程序探测剥离当前工作目录；四端 `readonly-*` 卡片全面收紧权限并将大文件止读保护泛化为大型二进制数据或场文件（如 `.vtk`、`.cgns`、`.h5`），`readonly-clean` 保持领域无关；`evolve.py` 纳入 `--no-subagents` 参数监控并严格校验跨侧布尔值 `adaptation_ok is True`；`charter_check.py`、`tests/run_mutation_gate.py`（14 项单点变异零幸存与基线预检）与持续集成全面切换至顶层 `VERSION` 与六包单向依赖架构。
+- **从 `V7.0.0` 升级至 `V8.0.0` 的迁移说明**：（1）形式化前提核验：旧版 `slice`、`check-ir`、`export-packet`、`audit-doc`、`verify-cases`、`verify-references`、`verify-column` 与 `.lexlock.json` 已退役，形式化推导统一编写 `ProjectAxioms.lean` 与 `Claim.lean` 后调用 `cae_axioms.py audit-claim`（锁定用 `lock-project`，匿名化用 `anonymize`）；（2）课题基准文件与新增脚本：`.cae/project_anchors.md` 升级为新默认通用四节标题并整组兼容旧版四节标题，客户端随附 `cae-interop/scripts/slice_budget.py`、`r6_verify.py` 及完整模式下的 `cae-numerical/references/verification-baseline.md`；（3）无损升级清理：运行安装器升级时自动按哈希精确回收未改动的历史斜杠命令、`self-check`、跨目录清单副本及旧版受管文件，平滑剥离 `opencode.json` 已退役默认模型项，对受管清单与历史账本均未登记路径上的已有不同内容同名文件执行冲突保护，手改文件与 `*.local.*` 扩展均原样保留；（4）流程图路径：架构与形式化核验流程图固定于 `docs/assets/runtime-architecture-panorama.svg` 与 `docs/assets/axiom-machine-panorama.svg`。
 
 ## [7.0.0] - 2026-12-24
 

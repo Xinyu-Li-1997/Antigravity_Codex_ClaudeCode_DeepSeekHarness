@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""零上下文跨端临时选型卡生成器：输出单个离线 HTML 文件与 <200 字节的 file:/// 链接。"""
+"""离线跨端临时选型卡生成器：输出单个离线 HTML 文件与小于 200 字节的 file:/// 链接。"""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ _CLIENT_LABELS = {
 
 _PRESETS = [
     ("review", "只读审查（保留技能）"),
-    ("clean", "纯净盲审（只读 + 禁用技能）"),
+    ("clean", "无先验独立审查（只读且禁用技能）"),
     ("work", "工作区可写（允许改文件）"),
     ("interactive", "交互窗口（人工接管）"),
 ]
@@ -58,6 +58,7 @@ def _sanitize_fleet_for_html(fleet: dict[str, Any]) -> dict[str, Any]:
                     "source": str(m.get("source") or ""),
                     "efforts": list(m.get("efforts") or []),
                     "active": bool(m.get("active")),
+                    "auto_selectable": bool(m.get("auto_selectable", True)),
                 }
                 for m in (info.get("models") or [])
                 if isinstance(m, dict)
@@ -146,7 +147,7 @@ def _render_html(fleet: dict[str, Any]) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>跨端协作选型卡（零上下文临时页）</title>
+<title>跨端协作离线选型卡</title>
 <style>
   body {{ font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif; margin: 20px; background: #f6f8fa; color: #1f2328; }}
   h1 {{ font-size: 18px; margin: 0 0 8px; }}
@@ -169,7 +170,7 @@ def _render_html(fleet: dict[str, Any]) -> str:
 </style>
 </head>
 <body>
-  <h1>五端实时跨端选型卡</h1>
+  <h1>五客户端实时选型卡</h1>
   <p class="sub">探测时间：{html.escape(str(sanitized.get("timestamp") or ""))} ｜ 本页完全离线，选好后复制下方一行短指令回复主会话即可。</p>
   <div class="grid">{''.join(cards_html)}</div>
   <div id="result">

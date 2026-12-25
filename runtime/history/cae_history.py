@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""独立轻量的 Google Drive 私人历史库命令行入口（Python 3.14 标准库内置 zstd）。"""
+"""独立轻量的私人历史库命令行入口（Python 3.14 标准库内置 zstd 与本机 SQLite FTS5）。"""
 
 from __future__ import annotations
 
@@ -80,21 +80,22 @@ def _normalize_since_client(value: str) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="私人科研工作历史库（Google Drive 与跨设备只读归档）")
+    p = argparse.ArgumentParser(description="私人科研工作历史库（本机归档索引与可选云盘跨设备同步）")
+    p.add_argument("--state-dir", default="", help="覆盖本机历史状态根目录（优先于 CAE_HISTORY_HOME）")
     sub = p.add_subparsers(dest="action", required=True)
 
     p_init = sub.add_parser("init", help="接入或创建私人历史库并首次回填")
-    p_init.add_argument("--dest", required=True, help="私人历史库上级目录（不含“科研工作历史”）")
-    p_init.add_argument("--device", required=True, help="本机设备别名")
+    p_init.add_argument("--dest", default="", help="私人历史库云盘上级目录（可选；省略时仅启用本机归档与检索）")
+    p_init.add_argument("--device", default="local", help="本机设备别名")
     p_init.add_argument("--project", action="append", default=[], help="课题映射 alias=path，可重复")
-    p_init.add_argument("--exclude", action="append", default=[], help="排除路径，可重复")
+    p_init.add_argument("--exclude", action="append", default=[], help="排除路径或 glob 规则，可重复")
     p_init.add_argument("--expect-library-sha256", default=None, help="已有库的 library.json SHA-256")
     p_init.add_argument("--include-dsh-headless", action=argparse.BooleanOptionalAction, default=None)
     p_init.add_argument("--dry-run", action="store_true")
 
-    p_sync = sub.add_parser("sync", help="增量同步")
+    p_sync = sub.add_parser("sync", help="增量采集同步与补建待更新索引")
     p_sync.add_argument("--dry-run", action="store_true")
-    p_sync.add_argument("--scheduled", action="store_true", help="定时补扫入口（启用跨重启冷却与失败退避保护）")
+    p_sync.add_argument("--scheduled", action="store_true", help="定时补扫入口（启用间隔冷却保护）")
     p_sync.add_argument("--interval-minutes", type=int, default=None, help="定时补扫间隔分钟数（1 至 1439）")
     p_sync.add_argument("--daily", default=None, help="每日定时补扫时刻 HH:MM")
 
@@ -105,9 +106,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--source", required=True)
     p_imp.add_argument("--dry-run", action="store_true")
 
-    sub.add_parser("status", help="查看当前接入状态与最近同步摘要")
-    sub.add_parser("reindex", help="重建本机全文检索索引")
-    sub.add_parser("disable", help="暂停自动采集")
+    p_status = sub.add_parser("status", help="查看本机归档、检索索引与云盘同步状态、批次序号及最近同步摘要")
+    p_reindex = sub.add_parser("reindex", help="重建本机全文检索索引")
+    p_disable = sub.add_parser("disable", help="暂停自动采集")
 
     p_search = sub.add_parser("search", help="检索本机历史索引")
     p_search.add_argument("query")
@@ -119,11 +120,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--limit", type=int, default=20)
     p_search.add_argument("--include-revisions", action="store_true")
 
-    p_since = sub.add_parser("since", help="只读按时间窗口增量提取多端对话记录与有界用户发言摘要")
+    p_since = sub.add_parser("since", help="只读按时间窗口最新优先提取多端对话记录与游标分页摘要")
     p_since.add_argument("--after", required=True, help="起始时间（含），支持 YYYY-MM-DD 或带时区 ISO-8601 时间戳")
     p_since.add_argument("--until", default=None, help="截止时间（可选），YYYY-MM-DD 按含当日处理，时间戳按半开区间处理")
     p_since.add_argument("--project", default=None, help="按项目别名或完整项目标识筛选")
-    p_since.add_argument("--cwd", default=None, help="按课题目录词法匹配项目（支持 Windows 与 WSL 跨侧路径）")
+    p_since.add_argument("--cwd", default=None, help="按课题目录规范化路径前缀匹配（支持未登记目录及跨侧路径）")
     p_since.add_argument(
         "--client",
         default=None,
@@ -131,7 +132,8 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=history_store._CHAT_CLIENTS,
         help="按客户端筛选（支持 opencode 及短别名 oc）",
     )
-    p_since.add_argument("--limit", type=int, default=30, help="返回会话上限（1 至 200，默认 30）")
+    p_since.add_argument("--limit", type=int, default=30, help="单页返回会话上限（1 至 200，默认 30）")
+    p_since.add_argument("--cursor", default=None, help="分页游标（传入上一页 next_cursor 继续向早期会话翻页）")
     p_since.add_argument("--with-user-turns", action="store_true", help="提取每条会话在时间窗口内的有界用户发言摘要")
     p_since.add_argument("--include-revisions", action="store_true", help="包含历史修订与已重分类旧副本")
 
@@ -142,16 +144,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sched.add_argument("--resume", action="store_true", help="显式恢复已暂停的受管定时补扫任务")
     p_sched.add_argument("--dry-run", action="store_true")
 
-    p_stop = sub.add_parser("on-stop", help="内部入口：会话结束钩子增量归档")
+    p_stop = sub.add_parser("on-stop", help="内部入口：会话结束钩子即时归档与单文档索引更新")
     p_stop.add_argument("--client", required=True)
-    p_stop.add_argument("--cwd", required=True)
     p_stop.add_argument("--session-id", default="")
-    p_stop.add_argument("--transcript", default="")
+    p_stop.add_argument("--cwd", required=True)
+    p_stop.add_argument("--transcript-path", "--transcript", dest="transcript_path", default="")
+
+    for sp in (p_init, p_sync, p_bf, p_imp, p_status, p_reindex, p_disable, p_search, p_since, p_sched, p_stop):
+        sp.add_argument("--state-dir", dest="_sub_state_dir", default="", help=argparse.SUPPRESS)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    explicit_state = (getattr(args, "_sub_state_dir", "") or getattr(args, "state_dir", "")).strip() or None
     if args.action == "schedule":
         return history_schedule.schedule_history(
             args.op,
@@ -162,9 +168,19 @@ def main(argv: list[str] | None = None) -> int:
             resume=args.resume,
         )
     if args.action == "on-stop":
-        tp = Path(args.transcript) if args.transcript else None
+        raw_tp = (args.transcript_path or "").strip()
+        tp = Path(raw_tp) if raw_tp else None
+        raw_cwd = (args.cwd or "").strip()
+        cwd_path = Path(raw_cwd) if raw_cwd else None
         try:
-            res = history_core.on_stop(tp, Path(args.cwd), args.client, args.session_id, decompress_zstd_lines)
+            res = history_core.on_stop(
+                tp,
+                cwd_path,
+                args.client,
+                args.session_id,
+                decompress_zstd_lines,
+                state_dir=explicit_state,
+            )
         except (ValueError, OSError) as exc:
             print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
             return 2
@@ -173,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        res = history_core.run(args, _detect_side(), decompress_zstd_lines)
+        res = history_core.run(args, _detect_side(), decompress_zstd_lines, state_dir=explicit_state)
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
         return 2

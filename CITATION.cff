@@ -1,9 +1,9 @@
 cff-version: 1.2.0
-title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的五客户端配置、历史归档与形式化公理核验套件"
+title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 多客户端研发配置、形式化前提核验与构造性计算验证规范"
 message: "If you use this software or workflow specification in academic research or engineering projects, please cite it using the metadata below."
 type: software
-version: "7.0.0"
-date-released: "2026-12-24"
+version: "8.0.0"
+date-released: "2026-12-25"
 authors:
   - family-names: Li
     given-names: Xinyu
@@ -12,38 +12,41 @@ url: "https://doi.org/10.5281/zenodo.24293507"
 doi: 10.5281/zenodo.24293507
 license: Apache-2.0
 abstract: >-
-  This toolkit distributes a compact always-on global rule budget, five
-  on-demand skills (cae-interop, cae-history, cae-writing, cae-numerical, and
-  cae-axioms), native read-only and cleanroom subagent specifications
-  (readonly-*) across four card-capable clients, silent session continuity
-  hooks, non-destructive client configurations and slash commands,
-  zero-context cross-client selection cards with headless context-watermark
-  and compaction telemetry, and a standalone private cloud history archiver
-  across Antigravity, Codex, Claude Code, DeepSeek Harness, and OpenCode.
-  Built on a single-repo dual-domain architecture, all runtime utilities rely
-  exclusively on the Python 3.14 standard library on Windows and Linux. They
-  support Lean-free --runtime-only deployment and self-tests, read-only SQLite
-  snapshots, Windows extended-length paths, and managed cross-release asset
-  retirement while preserving user customizations. The decoupled scientific
-  domain provides quantitative numerical operator and solver verification
-  criteria, academic and engineering writing specifications, and a modular
-  formal axiom engine that models a 3D unidirectional acyclic axiom graph
-  spanning 14 disciplinary sectors in a multi-ring architecture with
-  three-tier anti-backflow rules and global C0 continuous reference spaces,
-  together with a multi-state logical relation verifier, a ten-pack mechanism
-  case library across five categories, and a typed sequent DAG engine verified
-  through Lean 4.36.0 KernelAudit replay (Init only).
+  This repository provides unified multi-client configuration, lossy-channel
+  session recovery, zero-domain formal premise auditing, and constructive
+  computational verification specifications across Antigravity, Codex, Claude
+  Code, DeepSeek Harness, and OpenCode on Windows, WSL 2, and Linux. Governed
+  by a single VERSION baseline file, the six flat Python packages in runtime/
+  rely solely on the Python 3.14 standard library. The installer renders
+  compact client rules, five on-demand skills (cae-interop, cae-history,
+  cae-axioms, cae-numerical, and cae-writing), four isolated read-only subagent
+  specifications (readonly-*) across card-capable clients, and non-blocking
+  session recovery hooks while protecting unrecorded user files in
+  manifest-free environments and retiring unmodified legacy files via exact
+  path-and-SHA-256 verification. Cross-client coordination reconciles live CLI
+  model catalogs and configured reasoning efforts, enforces single-depth
+  execution and context-window and byte limits on task inputs, and verifies
+  exact source line ranges in subagent receipts. The history archiver records
+  redacted conversations into local SQLite FTS5 indexes and optional private
+  cloud storage with latest-first cursor pagination. The formal premise auditor
+  (cae-axioms with KernelMetaAudit.lean on pinned Lean 4.36.0 Init) performs
+  isolated source recompilation, restricted Ctx grammar and non-degenerate
+  model checks, contradiction-priority claim diagnostics, clause-by-clause
+  irreducibility checks for submitted supplemental premises, AST-level
+  identifier anonymization, out-of-workspace SHA-256 lock digests, and
+  four-section project baseline audits. The zero-script methodological
+  specifications (cae-numerical and cae-writing) separate universal
+  original-problem verification, evidence independence, and full-lifecycle
+  resource accounting baselines from structure-conditioned checks and
+  evidence-bounded technical writing.
 keywords:
-  - scientific-computing
-  - computer-aided-engineering
-  - computational-fluid-dynamics
-  - finite-element-analysis
-  - numerical-pde
   - coding-agents
-  - verification-harness
-  - static-verification
-  - documentation-hygiene
+  - reproducible-workflows
   - formal-verification
   - lean4
-  - axiom-verification
-  - reproducible-workflows
+  - meta-logic
+  - computational-verification
+  - scientific-computing
+  - software-engineering
+  - static-verification
+  - documentation-standards

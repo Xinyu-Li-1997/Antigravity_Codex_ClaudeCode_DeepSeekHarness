@@ -1,0 +1,1602 @@
+{
+  "baseline_commit": "a86bb47",
+  "baseline_version": "7.0.0",
+  "canonical_templates": {
+    "antigravity": {
+      "skills/self-check/SKILL.md": [
+        "36ed238caed80300fc6b104ffe4a3080b9fa7d8425a71ea263a19612a4d0adfd",
+        "79b6c15f869da2fd90f51f392186f40621471f13607df4086e064b4fd4ff3caa"
+      ]
+    },
+    "claude": {
+      "commands/peer-card.md": [
+        "5ec0484a0519f16404791037d6a1cd1479c990bafa46ade77dffae4a3114256e"
+      ],
+      "commands/self-check.md": [
+        "0295b681b6035d0f9ac713c7bca4d908aae7eac8487788fb8c0d92d1499220c5",
+        "669c932f2e22ee94b8c1cc7752f11cb55297b51f3d348b8c7dedfcdc3ef29c8e",
+        "b06823c1f476eacadfe6e72d9377129b291f12cd442fed4e7e89ab514ac504cc"
+      ]
+    },
+    "opencode": {
+      "commands/peer-card.md": [
+        "814e0d2d135921fee414a38a48d018ac2381ba5f2b7e8e752ed5f903425fc9bc"
+      ],
+      "commands/self-check.md": [
+        "4bcf75418b3ae3b820e1c597ac940ee278ead10601e7956c0d0140242be06f22",
+        "6697de9677091288962b7150d9a743ab0763869561270fb8adfa2b6de1767d48",
+        "aac69ae3c6602c8a402c6a415415952ac272e95b5ec3eae3cc7869a7fb4bc7d7"
+      ]
+    }
+  },
+  "clients": {
+    "antigravity": {
+      ".user-guard-antigravity.json": [
+        "7f3084e18bc18f3282e84a1c4766d35d30a7ce30128aac9b663ffeddceff9fed",
+        "9cbb33952c931a0b29eda61729704e26f1d33cb42d0b509815718c556637304b"
+      ],
+      "LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "README.md": [
+        "158e606fb290a7a50043e83e31f97f9a7ff9bcc9ff5d3e596a2b8c3be1254f09",
+        "ce6a1b39dc2056da52dce34da2c49fd6ce20f6e590b51fb373e91997acfacf8d"
+      ],
+      "agents/readonly-auditor.md": [
+        "b0b59e14876bac580e5c47e3a95cf746a74333486e0a6d6a89be2442509f703c",
+        "c4b3a2cda951907ec081038ddcf1deb27c4ee3be7e5a5d2b6edd12d8918c6b9d"
+      ],
+      "agents/readonly-clean.md": [
+        "25199bd522e5eaee38b6347c5d24ba3aa59ddd9f0f482fcea68bfd2a9b49a089",
+        "3d223be44fd6b0b7382d6f63643b1841b8f9212711ab90b76089ab4c87dd5c8a"
+      ],
+      "agents/readonly-collaborator.md": [
+        "1f4956054260054ef4bc636c6d0fda83797516a305ccdf3b1a339ada686f30a8",
+        "a86de7ca04476497c1333ba99184f058cdf37652faf1b77df5109929156d3b21"
+      ],
+      "agents/readonly-reader.md": [
+        "061d4d4bcbe45f80da49f0579bfba94e2b05a50d3f84836b3aa9c044164e9033",
+        "2944c46139a7fe2927fbfd94a1d26d49db8ed862fc1c16bb709fd77cfb8f3b57"
+      ],
+      "assets/logo.svg": [
+        "b19ff1dbf552f1b7e07920ae532c45e91715a9ff4a910298e95a685d4f2818cc",
+        "b3a5193a3c4ac70bb992423ca8da3f4b661d93388ac9004c0e61a306e2534cda"
+      ],
+      "hooks.json": [
+        "ae3c8496948a26ff0a54e932527c62c98f1f73b469da8dec4ca377ff42bed8b3",
+        "e334683c432d22e011f1fac6ad1e3e4a79f73b9007a3cf6caf64bda87ea6a05c"
+      ],
+      "hooks/_lib/__init__.py": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ],
+      "hooks/_lib/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "hooks/_lib/handoff.py": [
+        "5b7790286657afc380dad6ca75c27f1a292390acd9744e6075f2b7ce7bf68568",
+        "a0df8cabed1073826c6309853cb66ad009ede5409ea4a00d7b4daa5bdb8c6bce"
+      ],
+      "hooks/_lib/recovery.py": [
+        "2efffa75f2a8ecab2d139779e1619335ebf582d32a6225d29dedf45629203c31",
+        "46f0e73a62836fab155600d7b0cda7c38789b1499e73b3214f2b5d739a28a136"
+      ],
+      "hooks/_lib/transcript.py": [
+        "43a337d1c15e78ee0e1f0a06409a17be887327f9091c8640550605d4748b6c95",
+        "7dcf5b7e83adf24cf3eac14f4aa985be04b2a1eb37ab747a2867a422fefde9c7"
+      ],
+      "hooks/uguard_hook.py": [
+        "21325c0deb49135e4b81b5a2f3af8859bf9c386bc4ae74c9f5d4ccd4922ba50f",
+        "68d0437ab685dd5c4462d253ab8d3fceba44ae76471a2fd154af79ae8da17b2c"
+      ],
+      "plugin.json": [
+        "27bee01c1846a98f3f74e20d23178ac1e4a9a8ca0c56bcf9f7887b26dd3d4d07",
+        "e0cf0cfe4e67ad991fd035a7786dfcae6d17f5baf102bf6c978ccbfcb81c5300",
+        "f2993c09a2619272ceab551742de6dac66fd4a23fb00e1dea13fa30cff2ee130",
+        "f97e75e7d4b818d0789482fc7c21dab5c467e63de2cc976357e6a15fca5bcda1"
+      ],
+      "rules/AGENTS.md": [
+        "5b8f301eebd0196a85eab288345debd3a322c9089e51d87f3125151e77a22af8",
+        "666b5e3233f6578163274941ba7e7ad0dbe4fcd07aa0df4df8abe5678eed2319",
+        "70bc6b4f8b9ba24dc76ad8af3dad3b8980f8fab9cf58fc99c43908461e7d8414",
+        "755fd24bbfb72c8d22de6643de70aefcd6da488a20bde8bbf4b153e99dc3b9b4",
+        "80b5e3d7fe330785b061e899da2499c46e64043d3fb494abb39fffc91dc05bd3",
+        "95e310ca3c23b75601439ad651bc54bbfcdebb925d36df2361c60f121b65d4c4",
+        "991ac196db114de72e61722bb014e58709af9322212a666894c6c8ef3a6dcbb1",
+        "e9f400c3a97e0970842b06b5d3d390d99ec26fa8254b8af2ee2278ea5151fffe"
+      ],
+      "skills/cae-axioms/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-axioms/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-axioms/SKILL.md": [
+        "455e2a2caa63895baf1e6b18a8091a39eecec467a4b1f345bdec40a012fd8d3d",
+        "5d014ee318472c39296204c19f46eee476101aa44f01800116b52434d428990f",
+        "c54c690651677c5ccd3efa584507f3145c0aa7d283ffcef443acfc89ec612ac0",
+        "dd109f42d38753a4ee6c9e5309073f8771f6a84127ee9485eec21da8b563069f"
+      ],
+      "skills/cae-axioms/cases/cases.jsonl": [
+        "6aa9b3bd0a4c68280517bc113e3f18e62e0ff5d3f5ca538e2312c34ac9c1c847",
+        "ec47befacfd89f9b9e991833c67dbb3bc40c18bbcd183fbe8c64b8f2a8616a63"
+      ],
+      "skills/cae-axioms/lean/CaseWitnesses.lean": [
+        "7cc50d84c7d6043c7bea1460424a04b1557b2e1db9f594093ca15c17e7d86075",
+        "d04b418509fc017f1b16b08b31e575facaf11f5968c770e7e1293af6082ae00b"
+      ],
+      "skills/cae-axioms/lean/CoreSignatures.lean": [
+        "8fc17345c2a16239d22b23682523090ee62fbc7fe45b6a7cb84c3d3ba1824b30",
+        "ddd824ae8b9f0c08f7957bf2e0c6b3ff204854d169187de948be72a9465b656c"
+      ],
+      "skills/cae-axioms/lean/GeneratedLexicon.lean": [
+        "7aedab56d83d67c3f6186a5be3d589a56c727ae4b011b58ff15dd1eeb278d1b5",
+        "c5e382633c9f55dc31ba22891e3234ee9ad963c82f13d4f959314dd4b92db221"
+      ],
+      "skills/cae-axioms/lean/KernelAudit.lean": [
+        "8c12ece505644e8f575783ed71e2c6e8be2d2a951437f2eb963d066c76bdc138",
+        "90f1ba5020e78e0989dae51cae3999c84249a267b7194a8453ba022df289b781"
+      ],
+      "skills/cae-axioms/lexicon/concepts.jsonl": [
+        "bf496afdab5315790f806108a63fc3e89c4ec61ba3804f672429d9c1069483d7",
+        "d0712d0dc8385818f87a0ab20a50591e487504d60edf92bab9950d6a392cce32"
+      ],
+      "skills/cae-axioms/lexicon/grammar_core.json": [
+        "45191949f4ad3714b2d9b1909be50603ebcc432f305a75fc5553873a048923f9",
+        "e01b645c8cc93232538d133306954e836ff6253797b46244d2e558a324e8fab2"
+      ],
+      "skills/cae-axioms/references/01-logic-grammar-and-identifiability.md": [
+        "179a151b54877e4c19bdef0cd2f81b7d7c5c5ff3094b2b843ec22e7e44ec1363",
+        "47e820ad1c9c9ccc645e90e17c28ba19202e9b429c64d1b54e1938b4985d1bb9"
+      ],
+      "skills/cae-axioms/references/02-pure-math-and-generalized-nlp.md": [
+        "ec6e75bb71952c5dd181cd05b33b19dd42d0791e8d74898ed60e6d8210da8124",
+        "f17d90ef5b626ca9273e4ca2cab8f62f1dedf2081ef55daa163d94bbcc2aae4c"
+      ],
+      "skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md": [
+        "3b7132d15c589df33d37e3df1f30ba2aad503ea2d2e441d74ba2962fd17631a3",
+        "e191b75802e07797323ea3aa08cb3dc76dce4cec37ad5c2f9ee75a84eedfada4"
+      ],
+      "skills/cae-axioms/references/04-finite-machine-c0-reference-and-cost.md": [
+        "1a81a11fc910795e57551c4199a6f321d9207ebd3a4aaa5d1c7744643265c16a",
+        "d9a3fa3f30bbb67674a42f3dbf90b2d45f81f8fc1a745c41da9cf08ebfce4bb1"
+      ],
+      "skills/cae-axioms/scripts/anchor_audit.py": [
+        "2939b1f3197fb3cb3075d07754a156e409a2e7630b3ed71714f991319fa2c4e3",
+        "f254d29067b23b6b96c77496607c09d95e10144ccc2034807502e17e4148f1cd"
+      ],
+      "skills/cae-axioms/scripts/cae_axioms.py": [
+        "82df0e3341119ddd8e74c2d8b741e62d65520e7307d71798f863012a17e4b45b",
+        "95e2d7e04d20478c68aac523c86e8f8f31c7e379ed80d696653fe1578bf1c598"
+      ],
+      "skills/cae-axioms/scripts/case_audit.py": [
+        "84b2a24b1a90ef772bd7c71f05020d37e1f7371e7bfe725814b4c836d882447f",
+        "b72bfb99db0eb24e0d2ba98b2515db53134f092e562dffae9aeb4e8fd844a40e"
+      ],
+      "skills/cae-axioms/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-axioms/scripts/lean_registry.py": [
+        "5b3116a637fdeb9e3609aae9551fc019d2717697135f9680bbf63586f11157e1",
+        "cad4a6a2f6d01d8a672322a9200058c80fcb9175c52db973f57f0698026e79cd"
+      ],
+      "skills/cae-axioms/scripts/lexicon_core.py": [
+        "a511b4716ce8086f297fe2758fbd3c806a4c40eab3a8bde984dc8378ae74df9c",
+        "e05bd7b88eab6d0cc53e104dba0141a6cc50b81cfd836334d3f52c143b164805"
+      ],
+      "skills/cae-axioms/scripts/lexicon_engine.py": [
+        "0d4fcae3b18a7b39f5a180863a65202c0f31f6b097220f60999b99d44ecafa85",
+        "10146ead7010c03ea09121a2b239cb3824fc9d2312e6123d4ea65156fd7193f4"
+      ],
+      "skills/cae-axioms/scripts/panorama.py": [
+        "4e1ce3aab729eda08df93b69152c805e92626fa8ca1698d484790ae89d920f24",
+        "bb64ba33ebf8eeee96ed11f95a8f4380326e03ecaae6d44a4bbdc522ba333cae"
+      ],
+      "skills/cae-axioms/scripts/sequent_ast.py": [
+        "55f8a9bd0a4b0097fb0551312292b05a9b472fd36061d80d9f46620e30fdbc8e",
+        "66eb0e8d24b123f291e4cae124adfaa46304413801e1d293d7479638f49f6cb1"
+      ],
+      "skills/cae-axioms/scripts/sequent_engine.py": [
+        "600197049eca561b179189643cc76c117f772846fe7126d014f5f33c9704594f",
+        "87bde0f0a3d950cae7bbb934b604a859edea4f035f452b840fe217077ce5723d"
+      ],
+      "skills/cae-axioms/scripts/sequent_finite.py": [
+        "35d4f1b627ef3a30499bed5a8ba49d50f8fbf5df1020847324712eb1c903ad89",
+        "d80b34be2a19604e563a8f2268fab7bb6bf18fe7ce14ef7c538dbf13be1d7e27"
+      ],
+      "skills/cae-axioms/scripts/sequent_lean.py": [
+        "59003e6cd4bb45c2eabfba2faec8a1acbf88d58976cda48d179984e2b7637b56",
+        "890583c4ec93bab57d3b5bfd7de657232976d011dd37d0494c1b6b3027a3af07"
+      ],
+      "skills/cae-history/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-history/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-history/SKILL.md": [
+        "1764c8ae1ab4966726bb5e750373bcfb70cc6cdb652d2da55c677ae3df56d055",
+        "552de7f2ee554bb270682868c49bc93105b0ac1cb07fc0a2c9afcd972bf0c03b",
+        "679f0ad937cc924813b35851e3019ced883cd21470a7c5e0bae71abd143edf7f",
+        "84875100b5a2830fb7a1dd808dd3b8ebb5e298569329e0e8da0f97be04fe87dc",
+        "84a0c2c09b8c89e5ca49293c6f68484ebd6f1cc808629592ae3f1e8dfb110fc6",
+        "94105b8e4439cc58480ba9dd21d1939a1e5e333f61262e3066c87207e273b369",
+        "a11f74f252598c9976afc37e2c3208601c95132c3a0b44b53c0fe78586b6e7b1",
+        "a6d51d5a1487b41b9b5273d1925146e45e9cfddce04ca8fe697856f1d732203d"
+      ],
+      "skills/cae-history/scripts/cae_history.py": [
+        "302aca326e4f7fb6a74fe3d69c653f6fdad697a1db4b2c4f918b80ce84722987",
+        "9b86ed41e772b536a607ab84be9d993dff1cf509d5521839a46386e7353f32d9"
+      ],
+      "skills/cae-history/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-history/scripts/history_core.py": [
+        "93de3442bcdc807f2e2885cc96b7087c639ee0bb3640f5448a97b54f8b66a673",
+        "d9a92e3be3e6649d3abb51d6af24fc4d7b5097e525ca84aa677757a9b6797e80"
+      ],
+      "skills/cae-history/scripts/history_schedule.py": [
+        "3bfe6b3241e81205a5677e48f7d7c0cd161f6047e9040e6b77e8a46a3f7963ad",
+        "fd3ca3eb56c742849f21b8c6fe57bd36938294ecf2600693caecdb7d0cbfcf30"
+      ],
+      "skills/cae-history/scripts/history_store.py": [
+        "9ab188ba00c799d63bd49cf42d0ed27aba4e75e6b7b9a7748ba9b1c433cd3e36",
+        "b95c8a36763b4b9381109fb40ae67085bb6827a449673c05098a286279552d7c"
+      ],
+      "skills/cae-history/scripts/transcript_events.py": [
+        "622ce9584833f9b4aec1e65869c1b406a05282eb4f132e5ab4830ee68b944392",
+        "75719552e78a05464f075c910bbf081d4afabbecc4ababf7218b682005930ba0"
+      ],
+      "skills/cae-interop/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-interop/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-interop/SKILL.md": [
+        "0e86c574ecde5c833ef7162191e4b19756af5f9de0e114a52dd9486a6b093ab8",
+        "1902522d40f2b50d62a1dafd55de20e52835863aab22f94eba6d01350be85a6d",
+        "36b0931cfde340c92f417e6b128b0a899aa913d1c827c911c5d005d1b0b7e53a",
+        "4788f8d6a81437383b16b0a39fc9c9a26b153eafb3198820ed9d85e14660b85a",
+        "4bb33c2528332f75bfe361cad6ab19d5784cf666d26b72737d70786b88cc4161",
+        "7566983a33ffcb66d1999f69b321e4e6abef2c07d9de12478c218c801836b7e0",
+        "7629b7fe0703ee9e58a13031e94b1964c963a6fc384d75c590c7b309cb7baa34",
+        "e5ada038a5f1b959a48cc6257ee6dd58424e682ef8b577fc04b94063749ccd97"
+      ],
+      "skills/cae-interop/fleet_profile.json": [
+        "27c35f5b0e12c60fc9d6f72b48d027bf907c766a9f61eed331146d8bf96994a0",
+        "7da542016de41383e989a1d5b8ea47dd1d9520d335ce05283bb763be388b974a"
+      ],
+      "skills/cae-interop/references/author-inquiry-checklist.md": [
+        "052c2efbed785743cecfbc157590ef8f950f335c8dd6f59ebbb91795edab3850",
+        "0d6edfe199a345c9aef2271e6eca223703725efbb8cfd48950dec1059b292ff9",
+        "335f13df77fa19cba9717f340c078e8c6b09875d8dc3200fb14a6d22c4956b82",
+        "4c9a4ef89f520235066830bcc691fc6e23790291c03868e5276a36b3a9ee3433",
+        "67509d4f1a9e087f4a3342f9dcdcfeb4b3f35d397204136cb5d9d13a329dd5c7",
+        "6b0f7db43169e072b0a7ebed177e3724aaab3795e3abb9ce2b5c29e6feac1a80",
+        "787fa87decacb62274b4d68c38023c1cf9b106d1e9bab23e608c272abf1b3019",
+        "79874fdef50852ec8c48f88ef0d5f38ee91f2dc5ba06e47a79c70f31708590fb",
+        "d1197c82122a38c6f5411e94f008b7c1e80cad449636837dfb287acbde053a6c",
+        "e719cfd0214afab440bf4c416e03e52b9cf8a27a4e7ada84a79ef97c1d266414"
+      ],
+      "skills/cae-interop/scripts/catalog.py": [
+        "2b0be6f3fddc0cbbaad60651c904a7bb90caee1581f137dc1b7560aad0d86b50",
+        "840f09cd67158d120247ce16c4c5f2333770e29eb4b0c1e1235f79e0f6943287"
+      ],
+      "skills/cae-interop/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-interop/scripts/peer_agent.py": [
+        "0ed17b4c054776fc00e86ca9bd3e199acffad579d58a8625b5c4a187de558448",
+        "75db4ae23dfe8cc53c89a1883a3386acf696973d30c1cdf079e4051ddf562abd"
+      ],
+      "skills/cae-interop/scripts/select_card.py": [
+        "2c553f457ba3f5b7372422bf4cfede9773f18d85bd6ad77a91de0d0e58d48dc4",
+        "c575a78b33509c822aab1f6ad012c33705cedccda423c5bbab991a0a000ef44b"
+      ],
+      "skills/cae-numerical/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-numerical/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-numerical/SKILL.md": [
+        "8c502300721e68f49223c840ea0b7feccce05ea6de5ef4a59cb02d69bb70ef7b",
+        "c426a66bfa31a4ab084c0555332580ebf155de75e8d528d205646018ea721c4b"
+      ],
+      "skills/cae-writing/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-writing/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-writing/SKILL.md": [
+        "3235fa6322b8db77221bd75f76c8dff1c77887042b110fb898c723e953a064c3",
+        "9704b59f3e36270b7979bb583bcd6f6b11a451b3009f88efd0ba31aae16c996c"
+      ],
+      "skills/cae-writing/references/formal-report.md": [
+        "65f883168cf9056ea5b10ae2922f3dd0ea595851e81668bdc2beccd47f543d08",
+        "bd30e66a8effa47e61cf34dafbde0249047fdcee0808d49337014a4f108265d9"
+      ],
+      "skills/cae-writing/references/journal-en.md": [
+        "2e26afb04b6b1d0e35a5e63f23f7fd13fcf1b839d2879c133f29dcfaac0e3bf2",
+        "b182a7d2b89a76acd4d9873e3369b8d3c54ee93bc9e0d07c8fd38cfb12a091ce"
+      ],
+      "skills/cae-writing/references/journal-zh.md": [
+        "bb1726b46807e5c648b659a3fe2efca2f5c0a16d41f53dc7bf675f014db96589",
+        "d3ffb8e80b8c96eaa5d0e471303bad87a72a2fa42984b63fe65cb19d772384fd"
+      ],
+      "skills/cae-writing/references/monograph.md": [
+        "3abc93e34ecd1e2f1ae4aee6e58c169ddc8b65994a2bd83161c588570b9f88ce",
+        "d9dcdf2a322ef5482e9691ef1ad8e4b522e8bf07236288d7d5c660ce775fb38e"
+      ],
+      "skills/cae-writing/references/presubmission-and-rebuttal.md": [
+        "8eddc676487c18fcbdc968278b40f24aecd15c924c733cb1db2f65ae2eec7301",
+        "d1a767e2928e51e329f168daa92968eabeed3c8a91665a89aa9c542f6e039c54"
+      ],
+      "skills/cae-writing/references/prose-baseline.md": [
+        "8ab5ed1e6c1634c8a68ee8235e398f14e69c32a074bb6efef4e6303f79f899fd",
+        "eb5d9c57e43eba491568d1a147f5bb79acf59add719e73b5e0442889c2a3f380"
+      ],
+      "skills/self-check/SKILL.md": [
+        "13f7da846e97d97e649dc532f0f66b7e4a755aa6c665a61cb94eb383ed69da15",
+        "30b96fad43bc6b30760294b35103346758c48161d8143930d39dc7c73706f620",
+        "7e4b3b7e57cce1c1026d4a25dbfbfd96b50b899fc27e13ba7e97edd704a5d4ff",
+        "80cac27b4c625bb0ce193e4d1f920ffb375e1207a54c2f2fa4b59d7e42b576b3",
+        "bf78642b1b0ee3435221ea2171a93ed6620b8b5ffaf858b475f22595e5c66cab",
+        "cf1f75f1fe35fb5bbe55f07f5f7c110493e352664068a6bc8725c896a94c1eb4",
+        "d68f6e74804bd583b8b3efa0f94127da2eeb284a14eb8018d9e2d58732ed6a7a",
+        "d9e3342254b38678d08fa47f5a800dddfc5d864b78fdd43888fb317d0adcca50"
+      ]
+    },
+    "claude": {
+      "CLAUDE.md": [
+        "18fea6f4c515405fe1cdcf74bdc2e922a35daeed06fa49ba263ac52999e19d9d",
+        "19737225814296e360ddf5f25b975ba0fd4d5c272f59addbdd39fbb210490139",
+        "8b437195e093052f25c93b1c9a92432144fef75c9b104c8a1e2b198254d47f8c",
+        "8bd56f255c1f5a90d519394c5df4a96d7fd677763739bcdcc6e05752f263ce1b",
+        "9a33c931a4e0b3b4ac4b6fa4d642922cbd85269d7e7583a318a24da2736e6344",
+        "b096a07ae4a47694b7c17422e5925b936e2275ea52178804a8fef28999f558e0",
+        "b388562e6ccc465b9bb47df6c134bc300174d36a16d2316d37d83f9bb590c04f",
+        "ed363236e90051eed584e9ec54f8adf9c57c9a81aeb34ea0cd58cf28487438cb"
+      ],
+      "agents/readonly-auditor.md": [
+        "6ddc296c42ca1341d5204dedd2d38ac342df7e1975bb799e154f1c925ab2f785",
+        "6e46453cf25e393083220fa62dd5e9909390b8ba6f6ad6b8b2f08dee3a00c804"
+      ],
+      "agents/readonly-clean.md": [
+        "351ffa0b2177f95136048ef7a355d11319940286ac1de94ce808a78061fd197e",
+        "bf56d59676f49d5fe81d0a0c803932fc90bc04f0bf5cdc5d6c4518492ab1edfa"
+      ],
+      "agents/readonly-collaborator.md": [
+        "6e2ab5c6d3b4aa28baa4a3b9091bd6d3f943119e20603a54b104cf99d9b32af5",
+        "a26bf3bfacbe4b68d6b23629ba4ed32f12f806ea8e6e61f77c5b02d42f37ea4e"
+      ],
+      "agents/readonly-reader.md": [
+        "0c1f83f7745578285291ecbab491bb21d3cfe9b52600a3f1bafd043b81ac2028",
+        "ffe4a0e7d76fc34ec32aa637557f8ba3905c043288bbee868957cf4078ff4176"
+      ],
+      "commands/clean-review.md": [
+        "24804c832ce35d44018b3a45a3bb8ec084f85dbdd14ace762ad4c38144aba377",
+        "42bf14daee9bdb372f03ddc76e85c7e56419a8efb480e095362e7872ff74a004",
+        "a4f8347e2251874052018d5ff7221110d900181f3219db6f3145a45e41608167",
+        "e5dde36d5b9ea63548d9870c4a5438c142d11042721f86d6e1a2bc3df66b4b52"
+      ],
+      "commands/grill-me.md": [
+        "6f1a3a037ff828eaace9b53733f16325a7d60c47479b6232156bfeb9f192284a",
+        "b37d5313d0e5ac301195346655d563e85bb71103efd42063d269d2f5d84cf57b"
+      ],
+      "commands/peer-card.md": [
+        "3b467f8d5034fd4b5cc780abcfaf4e9370d5f1a39005930feacc590b3280375a",
+        "3c28294795375c0de796679f7da972debadeadb53988bb1f26ccc30f6cd7e123",
+        "5d84663d334a9aa01d24d518f1e00f19ec8a8dd9d28e3ee44e918c88511080e8",
+        "5e5a4e5ec4631e03e86b5772e08f3bad9fac739f8931dc43f16a2b15e837f092",
+        "67102c1db74654b175b08fa531e2c4de55ebf981c1cd2e1f9d9bc8e61c73715f",
+        "8419863ee2970424a9568766e35cc72196def336c2c59be2f59b25e4aa01ef55",
+        "df6e68e17c513cf6aab4ae39c91c3935a466500426de1d43ad03caed74a6890c",
+        "f2a610077c6adfcfa18b562088a08edbaece54e67ebe14fd0d2896f0844cbe37"
+      ],
+      "commands/review.md": [
+        "b807f9d1b7634a5db7e552dfced2ae246e5b8526f1730383fa3850f64846a27b",
+        "d035ab1b7ac22c5fd81d2b23742921d40e47c85fa8dcc00d5b063c1b4e5f56d1"
+      ],
+      "commands/self-check.md": [
+        "3764353f4d3ca694dd6a9e8eb0911dbec8d4eb194c6775013bd14b1f3dd2fdd0",
+        "60ba30fae9ba97a57276a1d143bcbc6a92d378db6bdf9b1745f62f24ab72ee08",
+        "61178f86db7781158df005fd46dbd69660a6621ff332993283092f929fe6e9f3",
+        "a43bafb7d8b85ec23b11ce17df5a6cad4da1f80872fbf41dbf12133c97cc218c",
+        "a5cb5ff721b31b4c5edcc16c676e4169fe6237017d4ba2cf3b65e48a1fa08f96",
+        "a7fb2aa85753077a8349dfaf4c7b7959c97f79d14bc73e47837d85ff768a4e93",
+        "c5c9ed55b1ad70fd46607ed81ad283bf920fa91d37a5fad20a2793b6e27c14ef",
+        "cbdc06bb65ab93337dc1050f913f88f44d4b0ddef357e37410ef81c5991c6df5",
+        "d5ecd9ba42c5ee4ddf063ab1e961dbd3c248bbe71ce3bd1715f0c4b484b1994b",
+        "dc7f85923953fab847b968dafa3cf6cee4f3195a66ff71fc7fb9e4faa7349604"
+      ],
+      "hooks/_lib/__init__.py": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ],
+      "hooks/_lib/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "hooks/_lib/handoff.py": [
+        "5b7790286657afc380dad6ca75c27f1a292390acd9744e6075f2b7ce7bf68568",
+        "a0df8cabed1073826c6309853cb66ad009ede5409ea4a00d7b4daa5bdb8c6bce"
+      ],
+      "hooks/_lib/recovery.py": [
+        "2efffa75f2a8ecab2d139779e1619335ebf582d32a6225d29dedf45629203c31",
+        "46f0e73a62836fab155600d7b0cda7c38789b1499e73b3214f2b5d739a28a136"
+      ],
+      "hooks/_lib/transcript.py": [
+        "43a337d1c15e78ee0e1f0a06409a17be887327f9091c8640550605d4748b6c95",
+        "7dcf5b7e83adf24cf3eac14f4aa985be04b2a1eb37ab747a2867a422fefde9c7"
+      ],
+      "hooks/uguard_hook.py": [
+        "21325c0deb49135e4b81b5a2f3af8859bf9c386bc4ae74c9f5d4ccd4922ba50f",
+        "68d0437ab685dd5c4462d253ab8d3fceba44ae76471a2fd154af79ae8da17b2c"
+      ],
+      "settings.json": [
+        "095a82a8316cfec783ae2af8a9835b829e4ffd5e757b7ef287a9659f06af16a6",
+        "1f39499efad1321acc38907c839d9b6d027c189cfb8f93746cb4ea97d58b41de",
+        "2e5df9202a56b964910b2811a5c60e8f66fe583363ab86d50ca434e1136696ea",
+        "2f59cd3afdc5b61a5240a72e4787cf57dc76bba0af767044a3d04448afc984f1",
+        "5a584c68d6558a56947c3becfd23fb036c04ed44e0183f2c52fbd02c4826e035",
+        "95a78946a7164be3bd36cfc415ff68cdb8dee02017a115dc5b2f390950c641f6",
+        "9956a5b79b71e06f331b549adfc90c94e52552f8b72c6a74a3ff76a9c5fd6869",
+        "babf2321541dffd65980ca161015fbc133fcacc2d86665d79e29490624f2c226"
+      ],
+      "skills/cae-axioms/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-axioms/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-axioms/SKILL.md": [
+        "02647354728cd3c96dbff8d50ef093727d21774d473600cc18ef6193b093c59a",
+        "3bae0078a052f9a166c4fc7eb3c7bf26406ef1726909652ee9820e5ce963a9b9",
+        "f51d551e11e1ad3e035a3fa468e236829cd694fe459aa5b1fc2145f6cf091043",
+        "fa236eec9b90e197a59c211a30798be740be723d3774fea65c078d66df4b9a76"
+      ],
+      "skills/cae-axioms/cases/cases.jsonl": [
+        "6aa9b3bd0a4c68280517bc113e3f18e62e0ff5d3f5ca538e2312c34ac9c1c847",
+        "ec47befacfd89f9b9e991833c67dbb3bc40c18bbcd183fbe8c64b8f2a8616a63"
+      ],
+      "skills/cae-axioms/lean/CaseWitnesses.lean": [
+        "7cc50d84c7d6043c7bea1460424a04b1557b2e1db9f594093ca15c17e7d86075",
+        "d04b418509fc017f1b16b08b31e575facaf11f5968c770e7e1293af6082ae00b"
+      ],
+      "skills/cae-axioms/lean/CoreSignatures.lean": [
+        "8fc17345c2a16239d22b23682523090ee62fbc7fe45b6a7cb84c3d3ba1824b30",
+        "ddd824ae8b9f0c08f7957bf2e0c6b3ff204854d169187de948be72a9465b656c"
+      ],
+      "skills/cae-axioms/lean/GeneratedLexicon.lean": [
+        "7aedab56d83d67c3f6186a5be3d589a56c727ae4b011b58ff15dd1eeb278d1b5",
+        "c5e382633c9f55dc31ba22891e3234ee9ad963c82f13d4f959314dd4b92db221"
+      ],
+      "skills/cae-axioms/lean/KernelAudit.lean": [
+        "8c12ece505644e8f575783ed71e2c6e8be2d2a951437f2eb963d066c76bdc138",
+        "90f1ba5020e78e0989dae51cae3999c84249a267b7194a8453ba022df289b781"
+      ],
+      "skills/cae-axioms/lexicon/concepts.jsonl": [
+        "bf496afdab5315790f806108a63fc3e89c4ec61ba3804f672429d9c1069483d7",
+        "d0712d0dc8385818f87a0ab20a50591e487504d60edf92bab9950d6a392cce32"
+      ],
+      "skills/cae-axioms/lexicon/grammar_core.json": [
+        "45191949f4ad3714b2d9b1909be50603ebcc432f305a75fc5553873a048923f9",
+        "e01b645c8cc93232538d133306954e836ff6253797b46244d2e558a324e8fab2"
+      ],
+      "skills/cae-axioms/references/01-logic-grammar-and-identifiability.md": [
+        "179a151b54877e4c19bdef0cd2f81b7d7c5c5ff3094b2b843ec22e7e44ec1363",
+        "47e820ad1c9c9ccc645e90e17c28ba19202e9b429c64d1b54e1938b4985d1bb9"
+      ],
+      "skills/cae-axioms/references/02-pure-math-and-generalized-nlp.md": [
+        "ec6e75bb71952c5dd181cd05b33b19dd42d0791e8d74898ed60e6d8210da8124",
+        "f17d90ef5b626ca9273e4ca2cab8f62f1dedf2081ef55daa163d94bbcc2aae4c"
+      ],
+      "skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md": [
+        "3b7132d15c589df33d37e3df1f30ba2aad503ea2d2e441d74ba2962fd17631a3",
+        "e191b75802e07797323ea3aa08cb3dc76dce4cec37ad5c2f9ee75a84eedfada4"
+      ],
+      "skills/cae-axioms/references/04-finite-machine-c0-reference-and-cost.md": [
+        "1a81a11fc910795e57551c4199a6f321d9207ebd3a4aaa5d1c7744643265c16a",
+        "d9a3fa3f30bbb67674a42f3dbf90b2d45f81f8fc1a745c41da9cf08ebfce4bb1"
+      ],
+      "skills/cae-axioms/scripts/anchor_audit.py": [
+        "2939b1f3197fb3cb3075d07754a156e409a2e7630b3ed71714f991319fa2c4e3",
+        "f254d29067b23b6b96c77496607c09d95e10144ccc2034807502e17e4148f1cd"
+      ],
+      "skills/cae-axioms/scripts/cae_axioms.py": [
+        "82df0e3341119ddd8e74c2d8b741e62d65520e7307d71798f863012a17e4b45b",
+        "95e2d7e04d20478c68aac523c86e8f8f31c7e379ed80d696653fe1578bf1c598"
+      ],
+      "skills/cae-axioms/scripts/case_audit.py": [
+        "84b2a24b1a90ef772bd7c71f05020d37e1f7371e7bfe725814b4c836d882447f",
+        "b72bfb99db0eb24e0d2ba98b2515db53134f092e562dffae9aeb4e8fd844a40e"
+      ],
+      "skills/cae-axioms/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-axioms/scripts/lean_registry.py": [
+        "5b3116a637fdeb9e3609aae9551fc019d2717697135f9680bbf63586f11157e1",
+        "cad4a6a2f6d01d8a672322a9200058c80fcb9175c52db973f57f0698026e79cd"
+      ],
+      "skills/cae-axioms/scripts/lexicon_core.py": [
+        "a511b4716ce8086f297fe2758fbd3c806a4c40eab3a8bde984dc8378ae74df9c",
+        "e05bd7b88eab6d0cc53e104dba0141a6cc50b81cfd836334d3f52c143b164805"
+      ],
+      "skills/cae-axioms/scripts/lexicon_engine.py": [
+        "0d4fcae3b18a7b39f5a180863a65202c0f31f6b097220f60999b99d44ecafa85",
+        "10146ead7010c03ea09121a2b239cb3824fc9d2312e6123d4ea65156fd7193f4"
+      ],
+      "skills/cae-axioms/scripts/panorama.py": [
+        "4e1ce3aab729eda08df93b69152c805e92626fa8ca1698d484790ae89d920f24",
+        "bb64ba33ebf8eeee96ed11f95a8f4380326e03ecaae6d44a4bbdc522ba333cae"
+      ],
+      "skills/cae-axioms/scripts/sequent_ast.py": [
+        "55f8a9bd0a4b0097fb0551312292b05a9b472fd36061d80d9f46620e30fdbc8e",
+        "66eb0e8d24b123f291e4cae124adfaa46304413801e1d293d7479638f49f6cb1"
+      ],
+      "skills/cae-axioms/scripts/sequent_engine.py": [
+        "600197049eca561b179189643cc76c117f772846fe7126d014f5f33c9704594f",
+        "87bde0f0a3d950cae7bbb934b604a859edea4f035f452b840fe217077ce5723d"
+      ],
+      "skills/cae-axioms/scripts/sequent_finite.py": [
+        "35d4f1b627ef3a30499bed5a8ba49d50f8fbf5df1020847324712eb1c903ad89",
+        "d80b34be2a19604e563a8f2268fab7bb6bf18fe7ce14ef7c538dbf13be1d7e27"
+      ],
+      "skills/cae-axioms/scripts/sequent_lean.py": [
+        "59003e6cd4bb45c2eabfba2faec8a1acbf88d58976cda48d179984e2b7637b56",
+        "890583c4ec93bab57d3b5bfd7de657232976d011dd37d0494c1b6b3027a3af07"
+      ],
+      "skills/cae-history/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-history/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-history/SKILL.md": [
+        "3b77cb6efe7752060f1f2f0dacd9ae33e91490c918149f218f097cde52d72d76",
+        "80b8303186263618cbf43011eb3af2064724c7d82fe6cfdc146fb665afc9fe3d",
+        "9014bcdd3ab06fa1c36849cb8ec997b0ed1643a260bb0631d9764dc4a82e5308",
+        "b0c6d08e4a7f60c9d00829a657d880090a207535af3f2672204d37326c1a5624",
+        "c70d62c9988e89477099ff08733f301991a081a1b1ddbdec1850dc483ce3020a",
+        "cf218692c33013f79b0d075fe261c89d97be6c217822f71ce6fe20a883294d01",
+        "d0fb0effc6f19077a763cd57e10ad8dcf1cdba56917ea4877f9e6587b8aefe7e",
+        "f223554b9a86902ad0733236c1b961c104a37a52ba28255506e39af69a8f8ba8"
+      ],
+      "skills/cae-history/scripts/cae_history.py": [
+        "302aca326e4f7fb6a74fe3d69c653f6fdad697a1db4b2c4f918b80ce84722987",
+        "9b86ed41e772b536a607ab84be9d993dff1cf509d5521839a46386e7353f32d9"
+      ],
+      "skills/cae-history/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-history/scripts/history_core.py": [
+        "93de3442bcdc807f2e2885cc96b7087c639ee0bb3640f5448a97b54f8b66a673",
+        "d9a92e3be3e6649d3abb51d6af24fc4d7b5097e525ca84aa677757a9b6797e80"
+      ],
+      "skills/cae-history/scripts/history_schedule.py": [
+        "3bfe6b3241e81205a5677e48f7d7c0cd161f6047e9040e6b77e8a46a3f7963ad",
+        "fd3ca3eb56c742849f21b8c6fe57bd36938294ecf2600693caecdb7d0cbfcf30"
+      ],
+      "skills/cae-history/scripts/history_store.py": [
+        "9ab188ba00c799d63bd49cf42d0ed27aba4e75e6b7b9a7748ba9b1c433cd3e36",
+        "b95c8a36763b4b9381109fb40ae67085bb6827a449673c05098a286279552d7c"
+      ],
+      "skills/cae-history/scripts/transcript_events.py": [
+        "622ce9584833f9b4aec1e65869c1b406a05282eb4f132e5ab4830ee68b944392",
+        "75719552e78a05464f075c910bbf081d4afabbecc4ababf7218b682005930ba0"
+      ],
+      "skills/cae-interop/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-interop/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-interop/SKILL.md": [
+        "0b293e9e6d5edfed8eccbab5126e7898919e4cf92192c8f005ff63446fe90364",
+        "19354276eb0363a9b08b93e843c111ed20be9abbee736f0e4035c485d2209031",
+        "292aa133f796c4cd79db0cd718d20198407b15139a00de5548de7b9969dbd957",
+        "37485fb5330a8e15515d91e1d8ee8a310e9e302ae4b6069b562b918bbd3b05c6",
+        "802f2c83dad91d49ab3e670396bc84653f2f03313fa089e459e69d3ac62f79c6",
+        "9be17b2fb8db28c58bfa3f5a96d11edfbe8d5e0aa44b3f213b8da03b6db01f47",
+        "a51fae9286448b60678b9af6b8883d8daee20d953b88a634dd5ded2487e25957",
+        "eb09aac00a34f3cb653c3b51a09059ea83ec2548e95ec5a594f7018503a09c83"
+      ],
+      "skills/cae-interop/fleet_profile.json": [
+        "27c35f5b0e12c60fc9d6f72b48d027bf907c766a9f61eed331146d8bf96994a0",
+        "7da542016de41383e989a1d5b8ea47dd1d9520d335ce05283bb763be388b974a"
+      ],
+      "skills/cae-interop/references/author-inquiry-checklist.md": [
+        "052c2efbed785743cecfbc157590ef8f950f335c8dd6f59ebbb91795edab3850",
+        "0d6edfe199a345c9aef2271e6eca223703725efbb8cfd48950dec1059b292ff9",
+        "335f13df77fa19cba9717f340c078e8c6b09875d8dc3200fb14a6d22c4956b82",
+        "4c9a4ef89f520235066830bcc691fc6e23790291c03868e5276a36b3a9ee3433",
+        "67509d4f1a9e087f4a3342f9dcdcfeb4b3f35d397204136cb5d9d13a329dd5c7",
+        "6b0f7db43169e072b0a7ebed177e3724aaab3795e3abb9ce2b5c29e6feac1a80",
+        "787fa87decacb62274b4d68c38023c1cf9b106d1e9bab23e608c272abf1b3019",
+        "79874fdef50852ec8c48f88ef0d5f38ee91f2dc5ba06e47a79c70f31708590fb",
+        "d1197c82122a38c6f5411e94f008b7c1e80cad449636837dfb287acbde053a6c",
+        "e719cfd0214afab440bf4c416e03e52b9cf8a27a4e7ada84a79ef97c1d266414"
+      ],
+      "skills/cae-interop/scripts/catalog.py": [
+        "2b0be6f3fddc0cbbaad60651c904a7bb90caee1581f137dc1b7560aad0d86b50",
+        "840f09cd67158d120247ce16c4c5f2333770e29eb4b0c1e1235f79e0f6943287"
+      ],
+      "skills/cae-interop/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-interop/scripts/peer_agent.py": [
+        "0ed17b4c054776fc00e86ca9bd3e199acffad579d58a8625b5c4a187de558448",
+        "75db4ae23dfe8cc53c89a1883a3386acf696973d30c1cdf079e4051ddf562abd"
+      ],
+      "skills/cae-interop/scripts/select_card.py": [
+        "2c553f457ba3f5b7372422bf4cfede9773f18d85bd6ad77a91de0d0e58d48dc4",
+        "c575a78b33509c822aab1f6ad012c33705cedccda423c5bbab991a0a000ef44b"
+      ],
+      "skills/cae-numerical/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-numerical/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-numerical/SKILL.md": [
+        "8c502300721e68f49223c840ea0b7feccce05ea6de5ef4a59cb02d69bb70ef7b",
+        "c426a66bfa31a4ab084c0555332580ebf155de75e8d528d205646018ea721c4b"
+      ],
+      "skills/cae-writing/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-writing/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-writing/SKILL.md": [
+        "3235fa6322b8db77221bd75f76c8dff1c77887042b110fb898c723e953a064c3",
+        "9704b59f3e36270b7979bb583bcd6f6b11a451b3009f88efd0ba31aae16c996c"
+      ],
+      "skills/cae-writing/references/formal-report.md": [
+        "65f883168cf9056ea5b10ae2922f3dd0ea595851e81668bdc2beccd47f543d08",
+        "bd30e66a8effa47e61cf34dafbde0249047fdcee0808d49337014a4f108265d9"
+      ],
+      "skills/cae-writing/references/journal-en.md": [
+        "2e26afb04b6b1d0e35a5e63f23f7fd13fcf1b839d2879c133f29dcfaac0e3bf2",
+        "b182a7d2b89a76acd4d9873e3369b8d3c54ee93bc9e0d07c8fd38cfb12a091ce"
+      ],
+      "skills/cae-writing/references/journal-zh.md": [
+        "bb1726b46807e5c648b659a3fe2efca2f5c0a16d41f53dc7bf675f014db96589",
+        "d3ffb8e80b8c96eaa5d0e471303bad87a72a2fa42984b63fe65cb19d772384fd"
+      ],
+      "skills/cae-writing/references/monograph.md": [
+        "3abc93e34ecd1e2f1ae4aee6e58c169ddc8b65994a2bd83161c588570b9f88ce",
+        "d9dcdf2a322ef5482e9691ef1ad8e4b522e8bf07236288d7d5c660ce775fb38e"
+      ],
+      "skills/cae-writing/references/presubmission-and-rebuttal.md": [
+        "8eddc676487c18fcbdc968278b40f24aecd15c924c733cb1db2f65ae2eec7301",
+        "d1a767e2928e51e329f168daa92968eabeed3c8a91665a89aa9c542f6e039c54"
+      ],
+      "skills/cae-writing/references/prose-baseline.md": [
+        "8ab5ed1e6c1634c8a68ee8235e398f14e69c32a074bb6efef4e6303f79f899fd",
+        "eb5d9c57e43eba491568d1a147f5bb79acf59add719e73b5e0442889c2a3f380"
+      ]
+    },
+    "codex": {
+      "AGENTS.md": [
+        "35f93004827d9c3928992c682a88c807d18d8995df72b66cbfcda97fa57dad18",
+        "3f5af3221b3ea1313824cbcc3f0dec184258d4ea1bc6ded3f5e61a1f3836ca75",
+        "7f16abf3be1ac73921b3c2cbb8f9929a0f012d9f9f4c8c9dfddda671454ba13a",
+        "83b892223edb5f80ca2fe06ae2557cd259893cb7842946af7b1497c8df8b2fa6",
+        "9623a504f8b882ed919277924ccfdc561f22515040668fa4ba97d1b24ac33429",
+        "b4ca68fd12565bd83e40b266eaaa009f38ad2c8c4536e87785e91d411301e961",
+        "bc4fa99644ec4da299f89d4eeb4142904f1a7017e1bf05ada12e4a51aa98d285",
+        "c095f0754d8fa5dd6405dc045f75cb2c4412075f5366dfc08441770f470b5ea5"
+      ],
+      "agents/readonly-auditor.toml": [
+        "5473f9ecb76855993a203ba8c6f279f8627386dc1dd7bbf88b0a90617d52f485",
+        "a3fbdabaf71966cbb21bb20497f4cc33c0da3db8fc686d7f9e8a058f20e42c57"
+      ],
+      "agents/readonly-clean.toml": [
+        "0a96c2012c55da34ccd255fd1306d69c56ff82051afbf3126e5751c171ccc2c3",
+        "32171c75b0dd7a69016388ba45262dd67ea641ecdc940a94838a947ee8e651a2"
+      ],
+      "agents/readonly-collaborator.toml": [
+        "a28534ad0fcd5b94a0e5579b00ec7ab92493d9d0e4725719fd146abe68fa3095",
+        "b031e5a5046c033f4cc6058d2c3cd2590e95fdef3aa8666064ba294b7edbb51b"
+      ],
+      "agents/readonly-reader.toml": [
+        "1f2162d6420eaf15dea29544c79854f25b2212f027e9724f98831f5de1dbaf8e",
+        "b66ecfc08b9ad3475a3d54fd392d7cb64d324cb8d6030626470c4b83e6c99ab0"
+      ],
+      "config.toml": [
+        "489823a3f687251cbaacdd7f26ba4ef9aacb55804d02fdef15b85838f9e8b148",
+        "d37497c3278121598a663564ab38b53f658969717f78decb661ddd11c66551ea"
+      ],
+      "hooks.json": [
+        "166fa8e66e7bf51eeeb5cde4553251ef5bea740b543244f387a5320e59292788",
+        "1f8172da3977c3e2d9614bc8fa2d863092962fcd2f4494fec556357c3aacab70",
+        "4e78333375834d55c64e15fef9a06d40c3b4aeac537c1d2c6eaba3c4e03e0066",
+        "9d424dce9fdbe42b8bcb529417b8730b8dd0fb29b58205982008fa779397be06",
+        "c47062b69cba15c14aefdc5e55f447e7c031d05a1c7d5e277aef8d9c9f7c2878",
+        "c8e54cf2c4263d803c259741854d490988ffb67d35df417219e86a64e82ff879",
+        "d09fc6fda48b477dd8ab02ead9950091eb89c7690a2616493c5117258809666d",
+        "e734c8d6d00429f2e121f2a42de3f8a6ee20214c1a679c182a6e8915bf9902bc"
+      ],
+      "hooks/_lib/__init__.py": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ],
+      "hooks/_lib/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "hooks/_lib/handoff.py": [
+        "5b7790286657afc380dad6ca75c27f1a292390acd9744e6075f2b7ce7bf68568",
+        "a0df8cabed1073826c6309853cb66ad009ede5409ea4a00d7b4daa5bdb8c6bce"
+      ],
+      "hooks/_lib/recovery.py": [
+        "2efffa75f2a8ecab2d139779e1619335ebf582d32a6225d29dedf45629203c31",
+        "46f0e73a62836fab155600d7b0cda7c38789b1499e73b3214f2b5d739a28a136"
+      ],
+      "hooks/_lib/transcript.py": [
+        "43a337d1c15e78ee0e1f0a06409a17be887327f9091c8640550605d4748b6c95",
+        "7dcf5b7e83adf24cf3eac14f4aa985be04b2a1eb37ab747a2867a422fefde9c7"
+      ],
+      "hooks/uguard_hook.py": [
+        "21325c0deb49135e4b81b5a2f3af8859bf9c386bc4ae74c9f5d4ccd4922ba50f",
+        "68d0437ab685dd5c4462d253ab8d3fceba44ae76471a2fd154af79ae8da17b2c"
+      ],
+      "skills/cae-axioms/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-axioms/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-axioms/SKILL.md": [
+        "15c13ee850e8911b1daad505ab6b61938587528ccfb8a4fe0aa44bb6c9622c2b",
+        "38a984c6771fd6b51ac7bb8633947a96abe7d2ac6b8ff4a7706cc4170c8a3574",
+        "4330c79a73fecaf9962d9ae96927d1a82803efd4a5c543a7aad6d0db2faf9f21",
+        "f2faf18d267fba8ad310669194f6706bdbbf1cbd9d28ede8a97600822dd4ba5c"
+      ],
+      "skills/cae-axioms/cases/cases.jsonl": [
+        "6aa9b3bd0a4c68280517bc113e3f18e62e0ff5d3f5ca538e2312c34ac9c1c847",
+        "ec47befacfd89f9b9e991833c67dbb3bc40c18bbcd183fbe8c64b8f2a8616a63"
+      ],
+      "skills/cae-axioms/lean/CaseWitnesses.lean": [
+        "7cc50d84c7d6043c7bea1460424a04b1557b2e1db9f594093ca15c17e7d86075",
+        "d04b418509fc017f1b16b08b31e575facaf11f5968c770e7e1293af6082ae00b"
+      ],
+      "skills/cae-axioms/lean/CoreSignatures.lean": [
+        "8fc17345c2a16239d22b23682523090ee62fbc7fe45b6a7cb84c3d3ba1824b30",
+        "ddd824ae8b9f0c08f7957bf2e0c6b3ff204854d169187de948be72a9465b656c"
+      ],
+      "skills/cae-axioms/lean/GeneratedLexicon.lean": [
+        "7aedab56d83d67c3f6186a5be3d589a56c727ae4b011b58ff15dd1eeb278d1b5",
+        "c5e382633c9f55dc31ba22891e3234ee9ad963c82f13d4f959314dd4b92db221"
+      ],
+      "skills/cae-axioms/lean/KernelAudit.lean": [
+        "8c12ece505644e8f575783ed71e2c6e8be2d2a951437f2eb963d066c76bdc138",
+        "90f1ba5020e78e0989dae51cae3999c84249a267b7194a8453ba022df289b781"
+      ],
+      "skills/cae-axioms/lexicon/concepts.jsonl": [
+        "bf496afdab5315790f806108a63fc3e89c4ec61ba3804f672429d9c1069483d7",
+        "d0712d0dc8385818f87a0ab20a50591e487504d60edf92bab9950d6a392cce32"
+      ],
+      "skills/cae-axioms/lexicon/grammar_core.json": [
+        "45191949f4ad3714b2d9b1909be50603ebcc432f305a75fc5553873a048923f9",
+        "e01b645c8cc93232538d133306954e836ff6253797b46244d2e558a324e8fab2"
+      ],
+      "skills/cae-axioms/references/01-logic-grammar-and-identifiability.md": [
+        "179a151b54877e4c19bdef0cd2f81b7d7c5c5ff3094b2b843ec22e7e44ec1363",
+        "47e820ad1c9c9ccc645e90e17c28ba19202e9b429c64d1b54e1938b4985d1bb9"
+      ],
+      "skills/cae-axioms/references/02-pure-math-and-generalized-nlp.md": [
+        "ec6e75bb71952c5dd181cd05b33b19dd42d0791e8d74898ed60e6d8210da8124",
+        "f17d90ef5b626ca9273e4ca2cab8f62f1dedf2081ef55daa163d94bbcc2aae4c"
+      ],
+      "skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md": [
+        "3b7132d15c589df33d37e3df1f30ba2aad503ea2d2e441d74ba2962fd17631a3",
+        "e191b75802e07797323ea3aa08cb3dc76dce4cec37ad5c2f9ee75a84eedfada4"
+      ],
+      "skills/cae-axioms/references/04-finite-machine-c0-reference-and-cost.md": [
+        "1a81a11fc910795e57551c4199a6f321d9207ebd3a4aaa5d1c7744643265c16a",
+        "d9a3fa3f30bbb67674a42f3dbf90b2d45f81f8fc1a745c41da9cf08ebfce4bb1"
+      ],
+      "skills/cae-axioms/scripts/anchor_audit.py": [
+        "2939b1f3197fb3cb3075d07754a156e409a2e7630b3ed71714f991319fa2c4e3",
+        "f254d29067b23b6b96c77496607c09d95e10144ccc2034807502e17e4148f1cd"
+      ],
+      "skills/cae-axioms/scripts/cae_axioms.py": [
+        "82df0e3341119ddd8e74c2d8b741e62d65520e7307d71798f863012a17e4b45b",
+        "95e2d7e04d20478c68aac523c86e8f8f31c7e379ed80d696653fe1578bf1c598"
+      ],
+      "skills/cae-axioms/scripts/case_audit.py": [
+        "84b2a24b1a90ef772bd7c71f05020d37e1f7371e7bfe725814b4c836d882447f",
+        "b72bfb99db0eb24e0d2ba98b2515db53134f092e562dffae9aeb4e8fd844a40e"
+      ],
+      "skills/cae-axioms/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-axioms/scripts/lean_registry.py": [
+        "5b3116a637fdeb9e3609aae9551fc019d2717697135f9680bbf63586f11157e1",
+        "cad4a6a2f6d01d8a672322a9200058c80fcb9175c52db973f57f0698026e79cd"
+      ],
+      "skills/cae-axioms/scripts/lexicon_core.py": [
+        "a511b4716ce8086f297fe2758fbd3c806a4c40eab3a8bde984dc8378ae74df9c",
+        "e05bd7b88eab6d0cc53e104dba0141a6cc50b81cfd836334d3f52c143b164805"
+      ],
+      "skills/cae-axioms/scripts/lexicon_engine.py": [
+        "0d4fcae3b18a7b39f5a180863a65202c0f31f6b097220f60999b99d44ecafa85",
+        "10146ead7010c03ea09121a2b239cb3824fc9d2312e6123d4ea65156fd7193f4"
+      ],
+      "skills/cae-axioms/scripts/panorama.py": [
+        "4e1ce3aab729eda08df93b69152c805e92626fa8ca1698d484790ae89d920f24",
+        "bb64ba33ebf8eeee96ed11f95a8f4380326e03ecaae6d44a4bbdc522ba333cae"
+      ],
+      "skills/cae-axioms/scripts/sequent_ast.py": [
+        "55f8a9bd0a4b0097fb0551312292b05a9b472fd36061d80d9f46620e30fdbc8e",
+        "66eb0e8d24b123f291e4cae124adfaa46304413801e1d293d7479638f49f6cb1"
+      ],
+      "skills/cae-axioms/scripts/sequent_engine.py": [
+        "600197049eca561b179189643cc76c117f772846fe7126d014f5f33c9704594f",
+        "87bde0f0a3d950cae7bbb934b604a859edea4f035f452b840fe217077ce5723d"
+      ],
+      "skills/cae-axioms/scripts/sequent_finite.py": [
+        "35d4f1b627ef3a30499bed5a8ba49d50f8fbf5df1020847324712eb1c903ad89",
+        "d80b34be2a19604e563a8f2268fab7bb6bf18fe7ce14ef7c538dbf13be1d7e27"
+      ],
+      "skills/cae-axioms/scripts/sequent_lean.py": [
+        "59003e6cd4bb45c2eabfba2faec8a1acbf88d58976cda48d179984e2b7637b56",
+        "890583c4ec93bab57d3b5bfd7de657232976d011dd37d0494c1b6b3027a3af07"
+      ],
+      "skills/cae-history/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-history/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-history/SKILL.md": [
+        "11a69659839fb9dea42998a669c6f321d0c2c85ea1dafbb32085d440ec6b4193",
+        "46d276779029bd3a58fa4d9417c4218335b30a393276289934030e408df41ccd",
+        "57348c561643fb1c51f61e4ce71e88e20220ee21e6550be1624c71a9e39c9af0",
+        "6e7b09783bd12ba6250c3464107daef081428a5bebe582c7a0fd5cce8a4ca0a5",
+        "7a26f349f1001a93a495ca4ebaf5a00ae5e0f0a52b5892b4c83d3c692fa3af21",
+        "86a4c41c3b68501b5ebe21ee399fa73a767202e1abc02846720a8e81d94db6b3",
+        "f1f51702fe44ec571f4e25a048e71da7f634cbdd3e9d8854f258d8e42778cba6",
+        "ff41cc1f26f114c8b1deff62f758daa4ac0390afd91ca3facb166f73b29c5c25"
+      ],
+      "skills/cae-history/scripts/cae_history.py": [
+        "302aca326e4f7fb6a74fe3d69c653f6fdad697a1db4b2c4f918b80ce84722987",
+        "9b86ed41e772b536a607ab84be9d993dff1cf509d5521839a46386e7353f32d9"
+      ],
+      "skills/cae-history/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-history/scripts/history_core.py": [
+        "93de3442bcdc807f2e2885cc96b7087c639ee0bb3640f5448a97b54f8b66a673",
+        "d9a92e3be3e6649d3abb51d6af24fc4d7b5097e525ca84aa677757a9b6797e80"
+      ],
+      "skills/cae-history/scripts/history_schedule.py": [
+        "3bfe6b3241e81205a5677e48f7d7c0cd161f6047e9040e6b77e8a46a3f7963ad",
+        "fd3ca3eb56c742849f21b8c6fe57bd36938294ecf2600693caecdb7d0cbfcf30"
+      ],
+      "skills/cae-history/scripts/history_store.py": [
+        "9ab188ba00c799d63bd49cf42d0ed27aba4e75e6b7b9a7748ba9b1c433cd3e36",
+        "b95c8a36763b4b9381109fb40ae67085bb6827a449673c05098a286279552d7c"
+      ],
+      "skills/cae-history/scripts/transcript_events.py": [
+        "622ce9584833f9b4aec1e65869c1b406a05282eb4f132e5ab4830ee68b944392",
+        "75719552e78a05464f075c910bbf081d4afabbecc4ababf7218b682005930ba0"
+      ],
+      "skills/cae-interop/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-interop/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-interop/SKILL.md": [
+        "067ce6e6234db719f4960a8a69b967a40afd9caa47d237a6bbcf46480646a5a9",
+        "20a523fa0deb7a157f0b4f9df85730ea4a6be43eec003890d709e6b5f4be2cfc",
+        "23ed00e4fb36fb5c6befa4a8a29d54340a1de96dd3db2f8f34dd55ded4a8ff7f",
+        "993a2e9d80fceb4652dc2e907fdd6f6e885b6e6cbca99a0dbbc76ac102e532b9",
+        "b0bc5ed8a6bc1e09d78175736ebb817ed6e7ff542c77335412bc39c1ee1ffb46",
+        "c093ca160f803c4a71eb3d9ab5473d00485dc8527096921ac0f931d67ea75e18",
+        "d3af6348a39c5fa849732b8eaa7c917e0219101dc94019dab19ad0112ebbef68",
+        "e10e134e3d36e2500c11658f3954bc2743caa92d6bb891f1347e787f6c52e401"
+      ],
+      "skills/cae-interop/fleet_profile.json": [
+        "27c35f5b0e12c60fc9d6f72b48d027bf907c766a9f61eed331146d8bf96994a0",
+        "7da542016de41383e989a1d5b8ea47dd1d9520d335ce05283bb763be388b974a"
+      ],
+      "skills/cae-interop/references/author-inquiry-checklist.md": [
+        "052c2efbed785743cecfbc157590ef8f950f335c8dd6f59ebbb91795edab3850",
+        "0d6edfe199a345c9aef2271e6eca223703725efbb8cfd48950dec1059b292ff9",
+        "335f13df77fa19cba9717f340c078e8c6b09875d8dc3200fb14a6d22c4956b82",
+        "4c9a4ef89f520235066830bcc691fc6e23790291c03868e5276a36b3a9ee3433",
+        "67509d4f1a9e087f4a3342f9dcdcfeb4b3f35d397204136cb5d9d13a329dd5c7",
+        "6b0f7db43169e072b0a7ebed177e3724aaab3795e3abb9ce2b5c29e6feac1a80",
+        "787fa87decacb62274b4d68c38023c1cf9b106d1e9bab23e608c272abf1b3019",
+        "79874fdef50852ec8c48f88ef0d5f38ee91f2dc5ba06e47a79c70f31708590fb",
+        "d1197c82122a38c6f5411e94f008b7c1e80cad449636837dfb287acbde053a6c",
+        "e719cfd0214afab440bf4c416e03e52b9cf8a27a4e7ada84a79ef97c1d266414"
+      ],
+      "skills/cae-interop/scripts/catalog.py": [
+        "2b0be6f3fddc0cbbaad60651c904a7bb90caee1581f137dc1b7560aad0d86b50",
+        "840f09cd67158d120247ce16c4c5f2333770e29eb4b0c1e1235f79e0f6943287"
+      ],
+      "skills/cae-interop/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-interop/scripts/peer_agent.py": [
+        "0ed17b4c054776fc00e86ca9bd3e199acffad579d58a8625b5c4a187de558448",
+        "75db4ae23dfe8cc53c89a1883a3386acf696973d30c1cdf079e4051ddf562abd"
+      ],
+      "skills/cae-interop/scripts/select_card.py": [
+        "2c553f457ba3f5b7372422bf4cfede9773f18d85bd6ad77a91de0d0e58d48dc4",
+        "c575a78b33509c822aab1f6ad012c33705cedccda423c5bbab991a0a000ef44b"
+      ],
+      "skills/cae-numerical/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-numerical/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-numerical/SKILL.md": [
+        "8c502300721e68f49223c840ea0b7feccce05ea6de5ef4a59cb02d69bb70ef7b",
+        "c426a66bfa31a4ab084c0555332580ebf155de75e8d528d205646018ea721c4b"
+      ],
+      "skills/cae-writing/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-writing/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-writing/SKILL.md": [
+        "3235fa6322b8db77221bd75f76c8dff1c77887042b110fb898c723e953a064c3",
+        "9704b59f3e36270b7979bb583bcd6f6b11a451b3009f88efd0ba31aae16c996c"
+      ],
+      "skills/cae-writing/references/formal-report.md": [
+        "65f883168cf9056ea5b10ae2922f3dd0ea595851e81668bdc2beccd47f543d08",
+        "bd30e66a8effa47e61cf34dafbde0249047fdcee0808d49337014a4f108265d9"
+      ],
+      "skills/cae-writing/references/journal-en.md": [
+        "2e26afb04b6b1d0e35a5e63f23f7fd13fcf1b839d2879c133f29dcfaac0e3bf2",
+        "b182a7d2b89a76acd4d9873e3369b8d3c54ee93bc9e0d07c8fd38cfb12a091ce"
+      ],
+      "skills/cae-writing/references/journal-zh.md": [
+        "bb1726b46807e5c648b659a3fe2efca2f5c0a16d41f53dc7bf675f014db96589",
+        "d3ffb8e80b8c96eaa5d0e471303bad87a72a2fa42984b63fe65cb19d772384fd"
+      ],
+      "skills/cae-writing/references/monograph.md": [
+        "3abc93e34ecd1e2f1ae4aee6e58c169ddc8b65994a2bd83161c588570b9f88ce",
+        "d9dcdf2a322ef5482e9691ef1ad8e4b522e8bf07236288d7d5c660ce775fb38e"
+      ],
+      "skills/cae-writing/references/presubmission-and-rebuttal.md": [
+        "8eddc676487c18fcbdc968278b40f24aecd15c924c733cb1db2f65ae2eec7301",
+        "d1a767e2928e51e329f168daa92968eabeed3c8a91665a89aa9c542f6e039c54"
+      ],
+      "skills/cae-writing/references/prose-baseline.md": [
+        "8ab5ed1e6c1634c8a68ee8235e398f14e69c32a074bb6efef4e6303f79f899fd",
+        "eb5d9c57e43eba491568d1a147f5bb79acf59add719e73b5e0442889c2a3f380"
+      ]
+    },
+    "dsh": {
+      "AGENTS.md": [
+        "01e9a7fd2b96a8a375309cd6ef69406fb5c7ecd6792dd42bc54b70fa306d7f2a",
+        "074f54d5addfc3baa2f79d0c1b37043299fb6326957a5f881c3d21a50c6a1543",
+        "119a8cea23e118ad8dfbb705f9d39941020b7ed5415761a989cce10ba04d1049",
+        "69bafc5856087f152ed6d27d1477ba431efd7c78cc2a8537d0b3270f869b523c",
+        "6eb7a106c925e17b7c4a7d3be076eb9c76b48573b0e9e5e4392ec9e08c4ab28c",
+        "8c0e800696dbf9b005aab671a170dd50f763facaa628b208a957154be84bc15d",
+        "a5a14466568781a58c564e295b19f4b0f3e8690bd93811b261a77f4777014afe",
+        "e6f782972ee9446ae0b35f74fa16f8cb3070e5af1cdeb952ee3e087ae7362b60"
+      ],
+      "skills/cae-axioms/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-axioms/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-axioms/SKILL.md": [
+        "48a4ca116c488509f9b2d73cc2349f089fa142ef730df886221f1a84325d56ca",
+        "62f7759eab1518693b0887ded4cf36d653ecd86dc07d78298a4427691d822c85",
+        "d19e8483f1707ca3ccb0e08d0855c4c93e399b64dd9c67c6f3ecf7cf111a9b72",
+        "d264b8e74559f8e7355d0ba43668c079b6a4521682e21e8169c7977b77b3d07b"
+      ],
+      "skills/cae-axioms/cases/cases.jsonl": [
+        "6aa9b3bd0a4c68280517bc113e3f18e62e0ff5d3f5ca538e2312c34ac9c1c847",
+        "ec47befacfd89f9b9e991833c67dbb3bc40c18bbcd183fbe8c64b8f2a8616a63"
+      ],
+      "skills/cae-axioms/lean/CaseWitnesses.lean": [
+        "7cc50d84c7d6043c7bea1460424a04b1557b2e1db9f594093ca15c17e7d86075",
+        "d04b418509fc017f1b16b08b31e575facaf11f5968c770e7e1293af6082ae00b"
+      ],
+      "skills/cae-axioms/lean/CoreSignatures.lean": [
+        "8fc17345c2a16239d22b23682523090ee62fbc7fe45b6a7cb84c3d3ba1824b30",
+        "ddd824ae8b9f0c08f7957bf2e0c6b3ff204854d169187de948be72a9465b656c"
+      ],
+      "skills/cae-axioms/lean/GeneratedLexicon.lean": [
+        "7aedab56d83d67c3f6186a5be3d589a56c727ae4b011b58ff15dd1eeb278d1b5",
+        "c5e382633c9f55dc31ba22891e3234ee9ad963c82f13d4f959314dd4b92db221"
+      ],
+      "skills/cae-axioms/lean/KernelAudit.lean": [
+        "8c12ece505644e8f575783ed71e2c6e8be2d2a951437f2eb963d066c76bdc138",
+        "90f1ba5020e78e0989dae51cae3999c84249a267b7194a8453ba022df289b781"
+      ],
+      "skills/cae-axioms/lexicon/concepts.jsonl": [
+        "bf496afdab5315790f806108a63fc3e89c4ec61ba3804f672429d9c1069483d7",
+        "d0712d0dc8385818f87a0ab20a50591e487504d60edf92bab9950d6a392cce32"
+      ],
+      "skills/cae-axioms/lexicon/grammar_core.json": [
+        "45191949f4ad3714b2d9b1909be50603ebcc432f305a75fc5553873a048923f9",
+        "e01b645c8cc93232538d133306954e836ff6253797b46244d2e558a324e8fab2"
+      ],
+      "skills/cae-axioms/references/01-logic-grammar-and-identifiability.md": [
+        "179a151b54877e4c19bdef0cd2f81b7d7c5c5ff3094b2b843ec22e7e44ec1363",
+        "47e820ad1c9c9ccc645e90e17c28ba19202e9b429c64d1b54e1938b4985d1bb9"
+      ],
+      "skills/cae-axioms/references/02-pure-math-and-generalized-nlp.md": [
+        "ec6e75bb71952c5dd181cd05b33b19dd42d0791e8d74898ed60e6d8210da8124",
+        "f17d90ef5b626ca9273e4ca2cab8f62f1dedf2081ef55daa163d94bbcc2aae4c"
+      ],
+      "skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md": [
+        "3b7132d15c589df33d37e3df1f30ba2aad503ea2d2e441d74ba2962fd17631a3",
+        "e191b75802e07797323ea3aa08cb3dc76dce4cec37ad5c2f9ee75a84eedfada4"
+      ],
+      "skills/cae-axioms/references/04-finite-machine-c0-reference-and-cost.md": [
+        "1a81a11fc910795e57551c4199a6f321d9207ebd3a4aaa5d1c7744643265c16a",
+        "d9a3fa3f30bbb67674a42f3dbf90b2d45f81f8fc1a745c41da9cf08ebfce4bb1"
+      ],
+      "skills/cae-axioms/scripts/anchor_audit.py": [
+        "2939b1f3197fb3cb3075d07754a156e409a2e7630b3ed71714f991319fa2c4e3",
+        "f254d29067b23b6b96c77496607c09d95e10144ccc2034807502e17e4148f1cd"
+      ],
+      "skills/cae-axioms/scripts/cae_axioms.py": [
+        "82df0e3341119ddd8e74c2d8b741e62d65520e7307d71798f863012a17e4b45b",
+        "95e2d7e04d20478c68aac523c86e8f8f31c7e379ed80d696653fe1578bf1c598"
+      ],
+      "skills/cae-axioms/scripts/case_audit.py": [
+        "84b2a24b1a90ef772bd7c71f05020d37e1f7371e7bfe725814b4c836d882447f",
+        "b72bfb99db0eb24e0d2ba98b2515db53134f092e562dffae9aeb4e8fd844a40e"
+      ],
+      "skills/cae-axioms/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-axioms/scripts/lean_registry.py": [
+        "5b3116a637fdeb9e3609aae9551fc019d2717697135f9680bbf63586f11157e1",
+        "cad4a6a2f6d01d8a672322a9200058c80fcb9175c52db973f57f0698026e79cd"
+      ],
+      "skills/cae-axioms/scripts/lexicon_core.py": [
+        "a511b4716ce8086f297fe2758fbd3c806a4c40eab3a8bde984dc8378ae74df9c",
+        "e05bd7b88eab6d0cc53e104dba0141a6cc50b81cfd836334d3f52c143b164805"
+      ],
+      "skills/cae-axioms/scripts/lexicon_engine.py": [
+        "0d4fcae3b18a7b39f5a180863a65202c0f31f6b097220f60999b99d44ecafa85",
+        "10146ead7010c03ea09121a2b239cb3824fc9d2312e6123d4ea65156fd7193f4"
+      ],
+      "skills/cae-axioms/scripts/panorama.py": [
+        "4e1ce3aab729eda08df93b69152c805e92626fa8ca1698d484790ae89d920f24",
+        "bb64ba33ebf8eeee96ed11f95a8f4380326e03ecaae6d44a4bbdc522ba333cae"
+      ],
+      "skills/cae-axioms/scripts/sequent_ast.py": [
+        "55f8a9bd0a4b0097fb0551312292b05a9b472fd36061d80d9f46620e30fdbc8e",
+        "66eb0e8d24b123f291e4cae124adfaa46304413801e1d293d7479638f49f6cb1"
+      ],
+      "skills/cae-axioms/scripts/sequent_engine.py": [
+        "600197049eca561b179189643cc76c117f772846fe7126d014f5f33c9704594f",
+        "87bde0f0a3d950cae7bbb934b604a859edea4f035f452b840fe217077ce5723d"
+      ],
+      "skills/cae-axioms/scripts/sequent_finite.py": [
+        "35d4f1b627ef3a30499bed5a8ba49d50f8fbf5df1020847324712eb1c903ad89",
+        "d80b34be2a19604e563a8f2268fab7bb6bf18fe7ce14ef7c538dbf13be1d7e27"
+      ],
+      "skills/cae-axioms/scripts/sequent_lean.py": [
+        "59003e6cd4bb45c2eabfba2faec8a1acbf88d58976cda48d179984e2b7637b56",
+        "890583c4ec93bab57d3b5bfd7de657232976d011dd37d0494c1b6b3027a3af07"
+      ],
+      "skills/cae-history/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-history/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-history/SKILL.md": [
+        "390dab44fa3665846d1d901f12489c5ea0b9afac4ee47666ce22db3fed23f3f1",
+        "61adb023c084a276ad5bb0acef6e19fed2d4952cc390930ebe3d042a41f1ea46",
+        "62dbe2a7c0491452cb7c96d6b9616e23fd329565bd46ac79b5f64f83a03fa325",
+        "9dd184c39f6bc3bcbe5d2450e8c0432b08fa6fee05009289822aa5c54c382324",
+        "a5f8244cb281af617d9dd2e7a602448886a48c28cc908dac7041f4950bb2307b",
+        "a7c5e26196d1bf76c826367d01d5407ba7316181bdd70916ec2eca987061cc41",
+        "df613573babab88ba8a9b2692ed08a6f87ec568d787e0da80825f712745af3b0",
+        "fd70835df7f9c45a075b384ba312b7180af0bb2bb1c03046ec43fc54902b31e0"
+      ],
+      "skills/cae-history/scripts/cae_history.py": [
+        "302aca326e4f7fb6a74fe3d69c653f6fdad697a1db4b2c4f918b80ce84722987",
+        "9b86ed41e772b536a607ab84be9d993dff1cf509d5521839a46386e7353f32d9"
+      ],
+      "skills/cae-history/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-history/scripts/history_core.py": [
+        "93de3442bcdc807f2e2885cc96b7087c639ee0bb3640f5448a97b54f8b66a673",
+        "d9a92e3be3e6649d3abb51d6af24fc4d7b5097e525ca84aa677757a9b6797e80"
+      ],
+      "skills/cae-history/scripts/history_schedule.py": [
+        "3bfe6b3241e81205a5677e48f7d7c0cd161f6047e9040e6b77e8a46a3f7963ad",
+        "fd3ca3eb56c742849f21b8c6fe57bd36938294ecf2600693caecdb7d0cbfcf30"
+      ],
+      "skills/cae-history/scripts/history_store.py": [
+        "9ab188ba00c799d63bd49cf42d0ed27aba4e75e6b7b9a7748ba9b1c433cd3e36",
+        "b95c8a36763b4b9381109fb40ae67085bb6827a449673c05098a286279552d7c"
+      ],
+      "skills/cae-history/scripts/transcript_events.py": [
+        "622ce9584833f9b4aec1e65869c1b406a05282eb4f132e5ab4830ee68b944392",
+        "75719552e78a05464f075c910bbf081d4afabbecc4ababf7218b682005930ba0"
+      ],
+      "skills/cae-interop/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-interop/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-interop/SKILL.md": [
+        "1166147521cb1c72fd1b15e2f4d77f484ec49c10e30ee53c85ea29c2ef3b8c91",
+        "1e06a8fb1f4e63207be967899dc2be717f5a18c081682bac192432423a11e9c8",
+        "2fec78368827b8337a80bb594b4a3b9ab8384611024d5de5b05ca0ffa6e476ba",
+        "402cc9de002e1ce68414da1795222d86b2bf70f4f0d152e992d0c5948bbd7c92",
+        "b4cf297e203beab7acecefa54a300cd54881e87208b28c1bc8d7b691d06c5ee8",
+        "c8c950afe60ba35139391f886a47a8104efb30e2685eaf36a2477420893a77b2",
+        "d73b4aa8f8be42e5e51a14710fd2b45afc7db9c8979203201ad11f5d64e2a2ee",
+        "f105675eb838dab9505065c82613fd573c2d11650e24f858e97b71fa6c82ae7d"
+      ],
+      "skills/cae-interop/fleet_profile.json": [
+        "27c35f5b0e12c60fc9d6f72b48d027bf907c766a9f61eed331146d8bf96994a0",
+        "7da542016de41383e989a1d5b8ea47dd1d9520d335ce05283bb763be388b974a"
+      ],
+      "skills/cae-interop/references/author-inquiry-checklist.md": [
+        "052c2efbed785743cecfbc157590ef8f950f335c8dd6f59ebbb91795edab3850",
+        "0d6edfe199a345c9aef2271e6eca223703725efbb8cfd48950dec1059b292ff9",
+        "335f13df77fa19cba9717f340c078e8c6b09875d8dc3200fb14a6d22c4956b82",
+        "4c9a4ef89f520235066830bcc691fc6e23790291c03868e5276a36b3a9ee3433",
+        "67509d4f1a9e087f4a3342f9dcdcfeb4b3f35d397204136cb5d9d13a329dd5c7",
+        "6b0f7db43169e072b0a7ebed177e3724aaab3795e3abb9ce2b5c29e6feac1a80",
+        "787fa87decacb62274b4d68c38023c1cf9b106d1e9bab23e608c272abf1b3019",
+        "79874fdef50852ec8c48f88ef0d5f38ee91f2dc5ba06e47a79c70f31708590fb",
+        "d1197c82122a38c6f5411e94f008b7c1e80cad449636837dfb287acbde053a6c",
+        "e719cfd0214afab440bf4c416e03e52b9cf8a27a4e7ada84a79ef97c1d266414"
+      ],
+      "skills/cae-interop/scripts/catalog.py": [
+        "2b0be6f3fddc0cbbaad60651c904a7bb90caee1581f137dc1b7560aad0d86b50",
+        "840f09cd67158d120247ce16c4c5f2333770e29eb4b0c1e1235f79e0f6943287"
+      ],
+      "skills/cae-interop/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-interop/scripts/peer_agent.py": [
+        "0ed17b4c054776fc00e86ca9bd3e199acffad579d58a8625b5c4a187de558448",
+        "75db4ae23dfe8cc53c89a1883a3386acf696973d30c1cdf079e4051ddf562abd"
+      ],
+      "skills/cae-interop/scripts/select_card.py": [
+        "2c553f457ba3f5b7372422bf4cfede9773f18d85bd6ad77a91de0d0e58d48dc4",
+        "c575a78b33509c822aab1f6ad012c33705cedccda423c5bbab991a0a000ef44b"
+      ],
+      "skills/cae-numerical/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-numerical/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-numerical/SKILL.md": [
+        "8c502300721e68f49223c840ea0b7feccce05ea6de5ef4a59cb02d69bb70ef7b",
+        "c426a66bfa31a4ab084c0555332580ebf155de75e8d528d205646018ea721c4b"
+      ],
+      "skills/cae-writing/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-writing/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-writing/SKILL.md": [
+        "3235fa6322b8db77221bd75f76c8dff1c77887042b110fb898c723e953a064c3",
+        "9704b59f3e36270b7979bb583bcd6f6b11a451b3009f88efd0ba31aae16c996c"
+      ],
+      "skills/cae-writing/references/formal-report.md": [
+        "65f883168cf9056ea5b10ae2922f3dd0ea595851e81668bdc2beccd47f543d08",
+        "bd30e66a8effa47e61cf34dafbde0249047fdcee0808d49337014a4f108265d9"
+      ],
+      "skills/cae-writing/references/journal-en.md": [
+        "2e26afb04b6b1d0e35a5e63f23f7fd13fcf1b839d2879c133f29dcfaac0e3bf2",
+        "b182a7d2b89a76acd4d9873e3369b8d3c54ee93bc9e0d07c8fd38cfb12a091ce"
+      ],
+      "skills/cae-writing/references/journal-zh.md": [
+        "bb1726b46807e5c648b659a3fe2efca2f5c0a16d41f53dc7bf675f014db96589",
+        "d3ffb8e80b8c96eaa5d0e471303bad87a72a2fa42984b63fe65cb19d772384fd"
+      ],
+      "skills/cae-writing/references/monograph.md": [
+        "3abc93e34ecd1e2f1ae4aee6e58c169ddc8b65994a2bd83161c588570b9f88ce",
+        "d9dcdf2a322ef5482e9691ef1ad8e4b522e8bf07236288d7d5c660ce775fb38e"
+      ],
+      "skills/cae-writing/references/presubmission-and-rebuttal.md": [
+        "8eddc676487c18fcbdc968278b40f24aecd15c924c733cb1db2f65ae2eec7301",
+        "d1a767e2928e51e329f168daa92968eabeed3c8a91665a89aa9c542f6e039c54"
+      ],
+      "skills/cae-writing/references/prose-baseline.md": [
+        "8ab5ed1e6c1634c8a68ee8235e398f14e69c32a074bb6efef4e6303f79f899fd",
+        "eb5d9c57e43eba491568d1a147f5bb79acf59add719e73b5e0442889c2a3f380"
+      ]
+    },
+    "opencode": {
+      ".user-guard-opencode.json": [
+        "208ad7ba531c81a5018272cd90e5f1c2cb6279aaecd3fda2ef5436cc6caf159d",
+        "55bc8b64adeb4b8aaa51f9f54b3e22ab6f0f738521c4f05b41fed7df4c7bb72d"
+      ],
+      "AGENTS.md": [
+        "0a641aa5d58a5f6f1b2b5630e6541cf3969f13daa113060965816b0d0314a1f4",
+        "0d8671833b2ad3a2b0fd386ed812ef114dd3ae5f794d92017736b802f768eede",
+        "33e3e4a44a44602d5eaeb9ac3a97d1f5c594088e4c16f262a150dc3458355541",
+        "44164c809e5b11842d9eeb504a02257e657f90e5473742ce32ac99d479e6a8ae",
+        "542b4839d53398b9788e5be3bb0c848e62a4fc9a7cee3f27e465e583a4c6955a",
+        "5f5b76ed87a18445fee79fc7e52a67b754f7262b52bce1aa29abbc4006e7338a",
+        "b9272092195ec36007abff25c704ed8d26d84e7060fd8528e05e7993963fca8b",
+        "e9d791f2caf701aa70d65494d7aa160adcc560950a7ab96f520f9b95baccf015"
+      ],
+      "agents/readonly-auditor.md": [
+        "5381f4c98278f96cec956c240f394e890ca3b38acd4bae2546f7b227286a3d63",
+        "97c6a99711d2897f53cb6b46e59ec490c034034f83c0b1d605acd01906bc8525"
+      ],
+      "agents/readonly-clean.md": [
+        "05d47bd97f3b215e98aec0b6e7ea044cdb791542470a0f5db16f45ec6c58da53",
+        "5ede1f05ebc9550c84899097e78e402779b9b12be5cd0ce9d0a92d967b8e3004"
+      ],
+      "agents/readonly-collaborator.md": [
+        "27d3c536daebbdb3884916adb1b2bcd8b0cd5d672e486006ebb1aace364a8d3e",
+        "2c570d007d222efc84d59bd84818f521d0d5328498c53b420c04f74df120845a"
+      ],
+      "agents/readonly-reader.md": [
+        "0c301ed7cb1fdd1d751c1c2f4f57b426e575bd7a277f6e4064e082f3aa61666a",
+        "32441b56d1ca8ac2603193c320904d15c60cf844985dd66d00939dbcbce4f97f"
+      ],
+      "commands/clean-review.md": [
+        "639e96331519c29455776b5e8bea59d75cc212d2a4cf4f906b29e4549bbb54f7",
+        "6be5fb0b5282d0da2abb60bc5cf3b204afd5706d77d897a04a06bc65cb179202",
+        "9335b22f4075a74b7af74c252d12347ce9878d3130d4cb95dfbc3e8df9516a1c",
+        "c4716feb91d761ccd732c7b2ee28f474bff558a70922b19055f4ab8dffbe1309"
+      ],
+      "commands/grill-me.md": [
+        "7efbed73f59f8e3fa4e3353f077502fa267da195dc8d8aa40da13f687924edea",
+        "a592306e62d1ace2eda7087d53676ce9ea3f44fb38c1a8224fd2ef78003ac453"
+      ],
+      "commands/peer-card.md": [
+        "10594f5b0db547a321baa233f7d0de5fd701a2ef277b7210a411735b2f6edaab",
+        "16b7fce5450bbfc4a9de3125e55949167710d91c0f1675532acf992b4fe8bba4",
+        "1f322fa5d2222f75daeecbfb87db2bb1a53bf2af8238a86ac1104bc2b032eae3",
+        "3013e1c8bc9ca27f1beab5d2d479e181feeb99c92c7cf9378194d687f7b57e42",
+        "79e13f093b6c72be4f25a9676585470dcafebe1290100949971ec93abf4613e0",
+        "9c084f19e44b38238407fdaaf98bc627dd15d640a9df85d04c6eb68479aa8e40",
+        "b920a003c2cdb324e981bd46dce11eda5b0bb5074ca7c1a063fd63f9e78d0733",
+        "ef4d430864c9716a4eaf667f9e2d7226c39184026a7f8a49937b4df6d87e1dbb"
+      ],
+      "commands/review.md": [
+        "33654f8e91ba262e7eb2b58abcd0ad62ce3fa1d0e33fd155e73256fc016b85f4",
+        "58d20fec8a5ac6c8e152c8b993b1c93acd6f373f72f7aad237292ca9b4dfe37c"
+      ],
+      "commands/self-check.md": [
+        "25c8a3aa341ef372167d835824a26885e192c81f582d5d85ab586cda95d595f5",
+        "531075de7bcd9695bda16aedf91feaa605f3c3516b2c5e3a5df96e4a7c714698",
+        "66c94a2da4b08d84c0c780ae4f852857418adb976faa0a213e10f3ebec7e58bc",
+        "8282b7e1a574dc346af70811adf54b318432cfaefbaf5505b06745829bffffcc",
+        "a326b02a20fcc966369f773fc2cae781e1ee80eb62870cb2ffaac4c404d706f8",
+        "af7ac31ed5d650c2427bc6dc6821827d1982b414e058d3f0b748d84c82c993c9",
+        "bf399bf09496eca9c6ffb7083f51749f55f22db49064832a5ce31f86ab4ed172",
+        "c60221219ea229db8a0ce3adddf3322a2eafbff69efa1fe05f2e6c0e3f53ac1a",
+        "d0ddde3c12b131b394ced8219230eab0a7c1cdfc7d479fe1cdc17287ef0f843c",
+        "d3bb0166ad59892cc546ba14346a96587dc561bf2730fdea32474a2ed5d56f32"
+      ],
+      "opencode.json": [
+        "298d8bc22152db010dd703decf3a0c58ef3501efad331afbc937dc6055148ebe",
+        "9eb69ffea3454567aae8e9c7aa2a1472454d37c7bb171d9b61f223f3e4a4362d"
+      ],
+      "skills/cae-axioms/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-axioms/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-axioms/SKILL.md": [
+        "22bc0d39eafef0d2255df937e63dd41d7c6e053260584f399306f57078f78346",
+        "3bcd9d13bf8451b6a00e0ffdf7bb7ab9d2985a4d42d6b55cef38dc2d023765c9",
+        "7651b5c7bf6fe25279abf210e6e0a487c9150e574362e1ac6a2913b9293b6be4",
+        "a739256895da3c3bdcbba061920c659b514e69d4039f5ce618097e8dde320329"
+      ],
+      "skills/cae-axioms/cases/cases.jsonl": [
+        "6aa9b3bd0a4c68280517bc113e3f18e62e0ff5d3f5ca538e2312c34ac9c1c847",
+        "ec47befacfd89f9b9e991833c67dbb3bc40c18bbcd183fbe8c64b8f2a8616a63"
+      ],
+      "skills/cae-axioms/lean/CaseWitnesses.lean": [
+        "7cc50d84c7d6043c7bea1460424a04b1557b2e1db9f594093ca15c17e7d86075",
+        "d04b418509fc017f1b16b08b31e575facaf11f5968c770e7e1293af6082ae00b"
+      ],
+      "skills/cae-axioms/lean/CoreSignatures.lean": [
+        "8fc17345c2a16239d22b23682523090ee62fbc7fe45b6a7cb84c3d3ba1824b30",
+        "ddd824ae8b9f0c08f7957bf2e0c6b3ff204854d169187de948be72a9465b656c"
+      ],
+      "skills/cae-axioms/lean/GeneratedLexicon.lean": [
+        "7aedab56d83d67c3f6186a5be3d589a56c727ae4b011b58ff15dd1eeb278d1b5",
+        "c5e382633c9f55dc31ba22891e3234ee9ad963c82f13d4f959314dd4b92db221"
+      ],
+      "skills/cae-axioms/lean/KernelAudit.lean": [
+        "8c12ece505644e8f575783ed71e2c6e8be2d2a951437f2eb963d066c76bdc138",
+        "90f1ba5020e78e0989dae51cae3999c84249a267b7194a8453ba022df289b781"
+      ],
+      "skills/cae-axioms/lexicon/concepts.jsonl": [
+        "bf496afdab5315790f806108a63fc3e89c4ec61ba3804f672429d9c1069483d7",
+        "d0712d0dc8385818f87a0ab20a50591e487504d60edf92bab9950d6a392cce32"
+      ],
+      "skills/cae-axioms/lexicon/grammar_core.json": [
+        "45191949f4ad3714b2d9b1909be50603ebcc432f305a75fc5553873a048923f9",
+        "e01b645c8cc93232538d133306954e836ff6253797b46244d2e558a324e8fab2"
+      ],
+      "skills/cae-axioms/references/01-logic-grammar-and-identifiability.md": [
+        "179a151b54877e4c19bdef0cd2f81b7d7c5c5ff3094b2b843ec22e7e44ec1363",
+        "47e820ad1c9c9ccc645e90e17c28ba19202e9b429c64d1b54e1938b4985d1bb9"
+      ],
+      "skills/cae-axioms/references/02-pure-math-and-generalized-nlp.md": [
+        "ec6e75bb71952c5dd181cd05b33b19dd42d0791e8d74898ed60e6d8210da8124",
+        "f17d90ef5b626ca9273e4ca2cab8f62f1dedf2081ef55daa163d94bbcc2aae4c"
+      ],
+      "skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md": [
+        "3b7132d15c589df33d37e3df1f30ba2aad503ea2d2e441d74ba2962fd17631a3",
+        "e191b75802e07797323ea3aa08cb3dc76dce4cec37ad5c2f9ee75a84eedfada4"
+      ],
+      "skills/cae-axioms/references/04-finite-machine-c0-reference-and-cost.md": [
+        "1a81a11fc910795e57551c4199a6f321d9207ebd3a4aaa5d1c7744643265c16a",
+        "d9a3fa3f30bbb67674a42f3dbf90b2d45f81f8fc1a745c41da9cf08ebfce4bb1"
+      ],
+      "skills/cae-axioms/scripts/anchor_audit.py": [
+        "2939b1f3197fb3cb3075d07754a156e409a2e7630b3ed71714f991319fa2c4e3",
+        "f254d29067b23b6b96c77496607c09d95e10144ccc2034807502e17e4148f1cd"
+      ],
+      "skills/cae-axioms/scripts/cae_axioms.py": [
+        "82df0e3341119ddd8e74c2d8b741e62d65520e7307d71798f863012a17e4b45b",
+        "95e2d7e04d20478c68aac523c86e8f8f31c7e379ed80d696653fe1578bf1c598"
+      ],
+      "skills/cae-axioms/scripts/case_audit.py": [
+        "84b2a24b1a90ef772bd7c71f05020d37e1f7371e7bfe725814b4c836d882447f",
+        "b72bfb99db0eb24e0d2ba98b2515db53134f092e562dffae9aeb4e8fd844a40e"
+      ],
+      "skills/cae-axioms/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-axioms/scripts/lean_registry.py": [
+        "5b3116a637fdeb9e3609aae9551fc019d2717697135f9680bbf63586f11157e1",
+        "cad4a6a2f6d01d8a672322a9200058c80fcb9175c52db973f57f0698026e79cd"
+      ],
+      "skills/cae-axioms/scripts/lexicon_core.py": [
+        "a511b4716ce8086f297fe2758fbd3c806a4c40eab3a8bde984dc8378ae74df9c",
+        "e05bd7b88eab6d0cc53e104dba0141a6cc50b81cfd836334d3f52c143b164805"
+      ],
+      "skills/cae-axioms/scripts/lexicon_engine.py": [
+        "0d4fcae3b18a7b39f5a180863a65202c0f31f6b097220f60999b99d44ecafa85",
+        "10146ead7010c03ea09121a2b239cb3824fc9d2312e6123d4ea65156fd7193f4"
+      ],
+      "skills/cae-axioms/scripts/panorama.py": [
+        "4e1ce3aab729eda08df93b69152c805e92626fa8ca1698d484790ae89d920f24",
+        "bb64ba33ebf8eeee96ed11f95a8f4380326e03ecaae6d44a4bbdc522ba333cae"
+      ],
+      "skills/cae-axioms/scripts/sequent_ast.py": [
+        "55f8a9bd0a4b0097fb0551312292b05a9b472fd36061d80d9f46620e30fdbc8e",
+        "66eb0e8d24b123f291e4cae124adfaa46304413801e1d293d7479638f49f6cb1"
+      ],
+      "skills/cae-axioms/scripts/sequent_engine.py": [
+        "600197049eca561b179189643cc76c117f772846fe7126d014f5f33c9704594f",
+        "87bde0f0a3d950cae7bbb934b604a859edea4f035f452b840fe217077ce5723d"
+      ],
+      "skills/cae-axioms/scripts/sequent_finite.py": [
+        "35d4f1b627ef3a30499bed5a8ba49d50f8fbf5df1020847324712eb1c903ad89",
+        "d80b34be2a19604e563a8f2268fab7bb6bf18fe7ce14ef7c538dbf13be1d7e27"
+      ],
+      "skills/cae-axioms/scripts/sequent_lean.py": [
+        "59003e6cd4bb45c2eabfba2faec8a1acbf88d58976cda48d179984e2b7637b56",
+        "890583c4ec93bab57d3b5bfd7de657232976d011dd37d0494c1b6b3027a3af07"
+      ],
+      "skills/cae-history/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-history/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-history/SKILL.md": [
+        "12065135dcfb09e40adc18609e789ebe663ec569d0c548924e7fbe548a10041e",
+        "205a4c9581675a30ad2cfed32852182327fdb61c1e7d0baa5a744f55e983dec6",
+        "326a206ba0c2bd2f4f42a7016d1076243080d651ccbe6d40cdaf89dfe9563afa",
+        "66d85565789ed868bafabf49d6d49ba3fac6e49f960faa974c2571527528d3c0",
+        "6e408a55924366ed0d41967d109c749075996a5642fc97852a24e98a987b3067",
+        "9cfd3811f8e363a0f9aa15964c3122c05fa4ed557847c4ef6093f27e566ac4ff",
+        "a56ae99319bab18a96940fd4ba20cdb72ae6ad528cf1d34186170040b2198903",
+        "dbaea4c79c60508528dc8a6e07de76796601dd913533aa897a9b60515d7feeec"
+      ],
+      "skills/cae-history/scripts/cae_history.py": [
+        "302aca326e4f7fb6a74fe3d69c653f6fdad697a1db4b2c4f918b80ce84722987",
+        "9b86ed41e772b536a607ab84be9d993dff1cf509d5521839a46386e7353f32d9"
+      ],
+      "skills/cae-history/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-history/scripts/history_core.py": [
+        "93de3442bcdc807f2e2885cc96b7087c639ee0bb3640f5448a97b54f8b66a673",
+        "d9a92e3be3e6649d3abb51d6af24fc4d7b5097e525ca84aa677757a9b6797e80"
+      ],
+      "skills/cae-history/scripts/history_schedule.py": [
+        "3bfe6b3241e81205a5677e48f7d7c0cd161f6047e9040e6b77e8a46a3f7963ad",
+        "fd3ca3eb56c742849f21b8c6fe57bd36938294ecf2600693caecdb7d0cbfcf30"
+      ],
+      "skills/cae-history/scripts/history_store.py": [
+        "9ab188ba00c799d63bd49cf42d0ed27aba4e75e6b7b9a7748ba9b1c433cd3e36",
+        "b95c8a36763b4b9381109fb40ae67085bb6827a449673c05098a286279552d7c"
+      ],
+      "skills/cae-history/scripts/transcript_events.py": [
+        "622ce9584833f9b4aec1e65869c1b406a05282eb4f132e5ab4830ee68b944392",
+        "75719552e78a05464f075c910bbf081d4afabbecc4ababf7218b682005930ba0"
+      ],
+      "skills/cae-interop/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-interop/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-interop/SKILL.md": [
+        "272012d158ce73d8713ec6616a19f58288e55f61d21abc4fddbd3b6f8ac6a90d",
+        "326c2a1e10ba2a33f8591b52386a3dc55e34e16da7ab31a1d6f7d01900c34f90",
+        "3ed4406f0755e752741bf7521342724ac73495b3edd7036a6e4e6bf829dbb2ff",
+        "41bc78c91ff55c772f295a9d82aaa372131476a5e62c0d084366dd78ae66c261",
+        "603fda538ac6c211dbff210af8124b93b0ac91870428be802c06f708878b990f",
+        "6151d5de6d8e8e75c380d47c632e1d8b76c24f9a00c4f46ab46b2c2145c8da6f",
+        "9f9a55732f4afb71c8220273cb86203161879f3e37b23c41db061e5839e84709",
+        "e41d8d4f53813298950694c14a39b815420252f2de46498f56ec9580c9e8a347"
+      ],
+      "skills/cae-interop/fleet_profile.json": [
+        "27c35f5b0e12c60fc9d6f72b48d027bf907c766a9f61eed331146d8bf96994a0",
+        "7da542016de41383e989a1d5b8ea47dd1d9520d335ce05283bb763be388b974a"
+      ],
+      "skills/cae-interop/references/author-inquiry-checklist.md": [
+        "052c2efbed785743cecfbc157590ef8f950f335c8dd6f59ebbb91795edab3850",
+        "0d6edfe199a345c9aef2271e6eca223703725efbb8cfd48950dec1059b292ff9",
+        "335f13df77fa19cba9717f340c078e8c6b09875d8dc3200fb14a6d22c4956b82",
+        "4c9a4ef89f520235066830bcc691fc6e23790291c03868e5276a36b3a9ee3433",
+        "67509d4f1a9e087f4a3342f9dcdcfeb4b3f35d397204136cb5d9d13a329dd5c7",
+        "6b0f7db43169e072b0a7ebed177e3724aaab3795e3abb9ce2b5c29e6feac1a80",
+        "787fa87decacb62274b4d68c38023c1cf9b106d1e9bab23e608c272abf1b3019",
+        "79874fdef50852ec8c48f88ef0d5f38ee91f2dc5ba06e47a79c70f31708590fb",
+        "d1197c82122a38c6f5411e94f008b7c1e80cad449636837dfb287acbde053a6c",
+        "e719cfd0214afab440bf4c416e03e52b9cf8a27a4e7ada84a79ef97c1d266414"
+      ],
+      "skills/cae-interop/scripts/catalog.py": [
+        "2b0be6f3fddc0cbbaad60651c904a7bb90caee1581f137dc1b7560aad0d86b50",
+        "840f09cd67158d120247ce16c4c5f2333770e29eb4b0c1e1235f79e0f6943287"
+      ],
+      "skills/cae-interop/scripts/core.py": [
+        "2f68cf564091a619d5e701e42d51839f5c158d20ee69e5d47b9bcd17557f7dbe",
+        "4c818ce469d937147b7e233e32ade9631240e47bfcfad91dfcfbe0fa1ef9da8b"
+      ],
+      "skills/cae-interop/scripts/peer_agent.py": [
+        "0ed17b4c054776fc00e86ca9bd3e199acffad579d58a8625b5c4a187de558448",
+        "75db4ae23dfe8cc53c89a1883a3386acf696973d30c1cdf079e4051ddf562abd"
+      ],
+      "skills/cae-interop/scripts/select_card.py": [
+        "2c553f457ba3f5b7372422bf4cfede9773f18d85bd6ad77a91de0d0e58d48dc4",
+        "c575a78b33509c822aab1f6ad012c33705cedccda423c5bbab991a0a000ef44b"
+      ],
+      "skills/cae-numerical/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-numerical/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-numerical/SKILL.md": [
+        "8c502300721e68f49223c840ea0b7feccce05ea6de5ef4a59cb02d69bb70ef7b",
+        "c426a66bfa31a4ab084c0555332580ebf155de75e8d528d205646018ea721c4b"
+      ],
+      "skills/cae-writing/LICENSE": [
+        "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      ],
+      "skills/cae-writing/NOTICE": [
+        "db1c6fc97a8278e5336d35e84e8f233135a9a8fca7bc5d0531421b4b2c68df78",
+        "f79efaab4f500d9050d8e98f16947508ea6392eeeeed5dadff21badaa33e0c4b"
+      ],
+      "skills/cae-writing/SKILL.md": [
+        "3235fa6322b8db77221bd75f76c8dff1c77887042b110fb898c723e953a064c3",
+        "9704b59f3e36270b7979bb583bcd6f6b11a451b3009f88efd0ba31aae16c996c"
+      ],
+      "skills/cae-writing/references/formal-report.md": [
+        "65f883168cf9056ea5b10ae2922f3dd0ea595851e81668bdc2beccd47f543d08",
+        "bd30e66a8effa47e61cf34dafbde0249047fdcee0808d49337014a4f108265d9"
+      ],
+      "skills/cae-writing/references/journal-en.md": [
+        "2e26afb04b6b1d0e35a5e63f23f7fd13fcf1b839d2879c133f29dcfaac0e3bf2",
+        "b182a7d2b89a76acd4d9873e3369b8d3c54ee93bc9e0d07c8fd38cfb12a091ce"
+      ],
+      "skills/cae-writing/references/journal-zh.md": [
+        "bb1726b46807e5c648b659a3fe2efca2f5c0a16d41f53dc7bf675f014db96589",
+        "d3ffb8e80b8c96eaa5d0e471303bad87a72a2fa42984b63fe65cb19d772384fd"
+      ],
+      "skills/cae-writing/references/monograph.md": [
+        "3abc93e34ecd1e2f1ae4aee6e58c169ddc8b65994a2bd83161c588570b9f88ce",
+        "d9dcdf2a322ef5482e9691ef1ad8e4b522e8bf07236288d7d5c660ce775fb38e"
+      ],
+      "skills/cae-writing/references/presubmission-and-rebuttal.md": [
+        "8eddc676487c18fcbdc968278b40f24aecd15c924c733cb1db2f65ae2eec7301",
+        "d1a767e2928e51e329f168daa92968eabeed3c8a91665a89aa9c542f6e039c54"
+      ],
+      "skills/cae-writing/references/prose-baseline.md": [
+        "8ab5ed1e6c1634c8a68ee8235e398f14e69c32a074bb6efef4e6303f79f899fd",
+        "eb5d9c57e43eba491568d1a147f5bb79acf59add719e73b5e0442889c2a3f380"
+      ]
+    }
+  },
+  "schema_version": 1
+}

@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -15,27 +16,60 @@ sys.dont_write_bytecode = True
 
 try:
     from runtime.l0_core import core
-    from runtime.axioms import lexicon_core
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
     import core  # type: ignore[no-redef]
-    import lexicon_core  # type: ignore[no-redef]
 
-_ANCHOR_BANNED_TERMS = lexicon_core._ANCHOR_BANNED_TERMS
-_ANCHOR_MATH_EXTREMUM_GUARD_RE = lexicon_core._ANCHOR_MATH_EXTREMUM_GUARD_RE
-_HTTP_URI_RE = lexicon_core._HTTP_URI_RE
-_normalize_scan_text = lexicon_core._normalize_scan_text
-load_grammar_core = lexicon_core.load_grammar_core
-
-# 课题层活档案 (.cae/project_anchors.md) 规范常量
-ANCHOR_RECOVERY_MAX_CHARS = 2048
-REQUIRED_ANCHOR_HEADINGS: tuple[str, ...] = (
-    "一、上位问题与核心建模假设",
-    "二、现役数据批次与单源指针",
-    "三、下位实现约定与表示边界",
-    "四、已否决支线与待提纯反例",
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_HTTP_URI_RE = re.compile(r"https?://[^\s<>()\"'`，。；：！？、）》】]+", re.I)
+_ANCHOR_MATH_EXTREMUM_GUARD_RE = re.compile(
+    r"极(?:小|大)(?:值(?:原理|点|问题)?|化|似然|点|条件|元|子群|理想|性|前提|充分|模型|子集)"
 )
+_ANCHOR_BANNED_TERMS: tuple[str, ...] = (
+    "守卫",
+    "唯一真源",
+    "兜底",
+    "护栏",
+    "抓手",
+    "闭环",
+    "全绿",
+    "落盘",
+    "防套娃",
+    "防串味",
+    "硬契约",
+    "配置漂移",
+    "受管围栏",
+    "薄入口",
+    "幂等静默注入",
+    "对称一等主控",
+    "五层同构底座",
+    "动静提纯镜像",
+)
+_BANNED_DEGREE_MODIFIERS: tuple[str, ...] = (
+    "足够小",
+    "很大",
+    "极小",
+    "极大",
+    "低速",
+    "高速",
+    "极快",
+    "近似地",
+    "显然",
+    "天然",
+    "本质上",
+)
+
+
+def _normalize_scan_text(text: str) -> str:
+    return unicodedata.normalize("NFC", _ZERO_WIDTH_RE.sub("", text or ""))
+
+
+# 课题基准文件 (.cae/project_anchors.md) 规范常量（单源复用 L0 core）
+ANCHOR_RECOVERY_MAX_CHARS = 2048
+REQUIRED_ANCHOR_HEADINGS: tuple[str, ...] = core.REQUIRED_ANCHOR_HEADINGS
+LEGACY_ANCHOR_HEADINGS: tuple[str, ...] = core.LEGACY_ANCHOR_HEADINGS
+_ATX_HEADING_RE = core._ATX_HEADING_RE
 _STACKED_PATCH_HEADING_RE = re.compile(
     r"(?:补充更新|临时补丁|追加说明|增量补充|后续补丁|热修说明|补丁记录|增量追加|临时追加)"
 )
@@ -68,7 +102,7 @@ _ANCHOR_SEC1_VAGUE_DERIV_RE = re.compile(
     r"临时步长|临时阈值|临时放宽|硬编码阈值|权宜补丁)"
 )
 _ANCHOR_SEC1_CONCRETE_CARRIER_RE = re.compile(
-    r"(?:上位|所有|全部).{0,14}(?:载体|类型|域).{0,10}(?:Int|Bool|Nat|整数|布尔值?|自然数)"
+    r"(?:上位|核心|通用|抽象|公理|模型|所有|全部).{0,14}(?:载体|类型|域).{0,10}(?:Int|Bool|Nat|整数|布尔值?|自然数)"
 )
 _ANCHOR_RETIRED_BATCH_RE = re.compile(
     r"(?<![A-Za-z0-9_.#-])(?:BATCH|RUN|EXP|TRIAL)[-_][A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])",
@@ -107,7 +141,6 @@ _ANCHOR_LOCAL_ABS_PATH_RE = re.compile(
 
 
 def _parse_tz_iso_timestamp(raw: str) -> tuple[bool, str]:
-    """严格校核带时区 ISO-8601 时间戳（验证真实日历、时分秒范围及合法时区偏移 HH∈[0,14], MM∈[0,59]）。"""
     val = raw.strip()
     if not val:
         return False, "empty"
@@ -131,7 +164,6 @@ def _parse_tz_iso_timestamp(raw: str) -> tuple[bool, str]:
 
 
 def _find_matching_backticks_in_line(line: str, start: int, k: int) -> int:
-    """在单行内从 start 起查找长度恰好为 k 的闭合反引号串，返回闭合串之后的位置，未找到返回 -1。"""
     n = len(line)
     p = start
     while p < n:
@@ -148,7 +180,6 @@ def _find_matching_backticks_in_line(line: str, start: int, k: int) -> int:
 
 
 def _mask_inline_code_spans(text: str) -> str:
-    """按 CommonMark 规则精确屏蔽单反引号与多反引号行内代码（含跨行段落内代码），用空格替换并保留换行符与字符偏移。"""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -189,12 +220,10 @@ def _mask_inline_code_spans(text: str) -> str:
 
 
 def _strip_md_emphasis(cell: str) -> str:
-    """剥离表格单元格或表头中的 Markdown 强调标记（**、__、*、_、`、~~），保留正文字符。"""
     return re.sub(r"[*_`~]+", "", cell).strip()
 
 
 def _split_gfm_table_cells(line: str) -> list[str]:
-    """按 GFM 规则切分表格行单元格，忽略反斜杠转义 \\|、行内代码跨度与 $...$/$$...$$ 数学跨度内的竖线。"""
     s = line.strip()
     if not s:
         return []
@@ -273,7 +302,6 @@ def _norm_ref_label(label: str) -> str:
 
 
 def _parse_yaml_scalar(raw: str) -> tuple[bool, str]:
-    """严格解析单行 YAML 标量（拒绝空值、null、集合或映射字面量、未闭合引号及尖括号占位符）。"""
     s = raw.strip()
     if not s:
         return False, ""
@@ -296,7 +324,6 @@ def _parse_yaml_scalar(raw: str) -> tuple[bool, str]:
 
 
 def _leading_indent_columns(line: str) -> int:
-    """按 CommonMark 规则计算行首缩进列宽（空格计 1 列，制表符按 4 列对齐）。"""
     cols = 0
     for ch in line:
         if ch == " ":
@@ -309,7 +336,6 @@ def _leading_indent_columns(line: str) -> int:
 
 
 def _scan_markdown_lines(lines: list[str], start_lineno: int) -> list[dict[str, Any]]:
-    """单趟统一扫描 Markdown 围栏、4 空格或制表符缩进代码块、行内代码、多行 HTML 注释与引用块。"""
     records: list[dict[str, Any]] = []
     in_fence = False
     fence_char = ""
@@ -370,7 +396,6 @@ def _scan_markdown_lines(lines: list[str], start_lineno: int) -> list[dict[str, 
             })
             continue
 
-        # 识别 CommonMark 4 空格 / Tab 缩进代码块（排除列表项续行与嵌套列表）
         if not in_comment and in_inline_code == 0:
             if not raw_line.strip():
                 prev_block_break = True
@@ -401,7 +426,6 @@ def _scan_markdown_lines(lines: list[str], start_lineno: int) -> list[dict[str, 
                 continue
             in_indented_code = False
 
-        # 优先跟踪单/多反引号行内代码跨度，避免行内代码中的 `<!--` 误开启 HTML 注释
         visible_chars: list[str] = []
         pos = 0
         n = len(raw_line)
@@ -462,7 +486,7 @@ def _scan_markdown_lines(lines: list[str], start_lineno: int) -> list[dict[str, 
         in_quote = bool(re.match(r"^ {0,3}>", visible))
         if not visible.strip():
             prev_block_break = True
-        elif re.match(r"^ {0,3}#{1,6}\s+", visible):
+        elif _ATX_HEADING_RE.match(visible):
             list_content_col = None
             prev_block_break = True
         else:
@@ -489,7 +513,6 @@ def _scan_markdown_lines(lines: list[str], start_lineno: int) -> list[dict[str, 
 
 
 def _parse_inline_dest_and_title(text: str, paren_open_idx: int) -> tuple[str, int] | None:
-    """解析 CommonMark 内联链接 `(...)` 内部（支持跨行、平衡括号路径、尖括号目标以及 \"\"/''/() 三种标题）。"""
     n = len(text)
     if paren_open_idx >= n or text[paren_open_idx] != "(":
         return None
@@ -559,7 +582,6 @@ def _parse_inline_dest_and_title(text: str, paren_open_idx: int) -> tuple[str, i
     if p == ws_start or p >= n:
         return None
 
-    # 解析可选链接标题："..."、'...' 或 (...)
     opener = text[p]
     if opener in ('"', "'"):
         p += 1
@@ -606,12 +628,10 @@ def _extract_markdown_links_from_chunk(
     ref_defs: dict[str, str],
     ref_def_linenos: set[int],
 ) -> tuple[list[tuple[int, str, str]], str]:
-    """从连续可见块提取全语法 Markdown 链接（跨行内联、平衡括号、圆括号标题以及完整、折叠与简写引用），并返回剥离目标后的批次匹配正文。"""
     if not chunk_recs:
         return [], ""
     chunk_linenos = [int(r["lineno"]) for r in chunk_recs]
     orig_lines = [str(r["visible"]) for r in chunk_recs]
-    # 引用定义行仅用于解析目标，既不作为简写引用匹配，也不参与批次号正文匹配
     cleaned_lines = [
         (" " * len(ln)) if lineno in ref_def_linenos else ln
         for ln, lineno in zip(orig_lines, chunk_linenos)
@@ -636,7 +656,6 @@ def _extract_markdown_links_from_chunk(
             i += 1
             continue
 
-        # 扫描平衡的标签内容 [label]（允许嵌套方括号但不跨空行）
         j = i + 1
         bdepth = 1
         valid_label = True
@@ -658,10 +677,9 @@ def _extract_markdown_links_from_chunk(
             i += 1
             continue
 
-        label_text = scan_text[i + 1:j]
+        label_text = scan_text[i + 1 : j]
         lineno = _lineno_at(i)
 
-        # 1. 内联链接 [label](dest [title])
         if j + 1 < n and scan_text[j + 1] == "(":
             parsed = _parse_inline_dest_and_title(scan_text, j + 1)
             if parsed is not None:
@@ -672,7 +690,6 @@ def _extract_markdown_links_from_chunk(
                 i = close_after
                 continue
 
-        # 2. 完整/折叠引用式链接 [label][ref] 或 [label][]
         if j + 1 < n and scan_text[j + 1] == "[":
             k = j + 2
             ref_ok = True
@@ -690,14 +707,13 @@ def _extract_markdown_links_from_chunk(
                     break
                 k += 1
             if ref_ok and k < n and scan_text[k] == "]":
-                ref_key = _norm_ref_label(scan_text[j + 2:k]) or _norm_ref_label(label_text)
+                ref_key = _norm_ref_label(scan_text[j + 2 : k]) or _norm_ref_label(label_text)
                 if ref_key and ref_key in ref_defs:
                     dest_spans.append((j + 1, k + 1))
                     found.append((lineno, ref_defs[ref_key], "reference"))
                     i = k + 1
                     continue
 
-        # 3. 简写引用式链接 [label]
         shortcut_key = _norm_ref_label(label_text)
         if shortcut_key and shortcut_key in ref_defs:
             found.append((lineno, ref_defs[shortcut_key], "shortcut_reference"))
@@ -706,7 +722,6 @@ def _extract_markdown_links_from_chunk(
 
         i += 1
 
-    # 生成剥离内联链接目标 `(dest ...)` 与裸 HTTP URL 后的正文（保留行内代码中的批次号）
     prose_chars = list(chunk_text)
     for ds, de in dest_spans:
         for pos in range(ds, de):
@@ -716,12 +731,48 @@ def _extract_markdown_links_from_chunk(
     return found, prose_no_dest
 
 
+def _fallback_parse_project_anchors(text: str) -> dict[str, Any]:
+    """当 L0 core.parse_project_anchors 尚未合入时的兼容结构化解析回退。"""
+    norm = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.split("\n")
+    meta: dict[str, str] = {}
+    body_idx = 0
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                for fm_line in lines[1:idx]:
+                    s = fm_line.strip()
+                    if s and not s.startswith("#") and ":" in s:
+                        k, v = s.split(":", 1)
+                        ok_s, sv = _parse_yaml_scalar(v)
+                        if ok_s:
+                            meta[k.strip()] = sv
+                body_idx = idx + 1
+                break
+    scanned = _scan_markdown_lines(lines[body_idx:], body_idx + 1)
+    headings = [
+        ph[1]
+        for rec in scanned
+        if not rec["in_fence"] and not rec["in_indented_code"] and not rec["in_quote"]
+        for ph in (core.extract_atx_heading(rec["visible"]),)
+        if ph is not None and ph[0] == 2
+    ]
+    return {"metadata": meta, "headings": headings}
+
+
+def parse_project_anchors_compat(text: str) -> Any:
+    """优先调用 core.parse_project_anchors，确保并行开发与合入后单源一致。"""
+    core_fn = getattr(core, "parse_project_anchors", None)
+    if callable(core_fn):
+        return core_fn(text)
+    return _fallback_parse_project_anchors(text)
+
+
 def audit_project_anchors(
     anchors_path: Path,
     repo_root: Path | None = None,
-    lexicon_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """核验课题层活档案 (.cae/project_anchors.md) 的符号链接与仓库边界、元数据、四节结构、上下位隔离与单源指针。"""
+    """核验课题层活档案 (.cae/project_anchors.md) 的路径边界、元数据、四节结构、上下位隔离与单源指针。"""
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
@@ -763,7 +814,6 @@ def audit_project_anchors(
             "warnings": [],
         }
 
-    # 先基于未解析逻辑路径确定预期仓库边界，确认真实路径不越界后才允许读取文件内容
     logical_abs = anchors_path.absolute()
     if repo_root is not None:
         root_bound = repo_root.resolve()
@@ -821,9 +871,9 @@ def audit_project_anchors(
         raw_text = raw_text.lstrip("\ufeff")
 
     norm_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    _ = parse_project_anchors_compat(norm_text)
     all_lines = norm_text.split("\n")
 
-    # 1. 严格要求首行起止 `---` 包裹的两键头部元数据（仅允许 active_batch_id 与 last_reorganized_at，严格标量）
     allowed_meta_keys = frozenset({"active_batch_id", "last_reorganized_at"})
     metadata: dict[str, str] = {}
     meta_key_counts: dict[str, int] = {}
@@ -861,10 +911,8 @@ def audit_project_anchors(
                     metadata[k] = scalar_val
             body_start_idx = close_idx + 1
 
-    # 2. 单趟统一 Markdown 扫描（围栏长度、多反引号行内代码、多行 HTML 注释与引用块完全一致）
     scanned = _scan_markdown_lines(all_lines[body_start_idx:], body_start_idx + 1)
 
-    # 收集全篇可见行中的引用式链接定义 [ref]: dest（支持单行与双行定义以及 ""/''/() 标题）
     ref_defs: dict[str, str] = {}
     ref_def_lines: list[tuple[int, str, str]] = []
     ref_def_linenos: set[int] = set()
@@ -907,7 +955,7 @@ def audit_project_anchors(
         s_i += 1
 
     h1_lines: list[int] = []
-    h2_entries: list[tuple[int, int, str]] = []  # (scanned_idx, abs_lineno, heading)
+    h2_entries: list[tuple[int, int, str]] = []
     meta_redecl_re = re.compile(r"^(?:[-*]\s*)?(?:`?)(active_batch_id|last_reorganized_at)(?:`?)\s*[:：]\s*(.*)$")
     preamble_lines: list[tuple[int, str]] = []
 
@@ -920,10 +968,9 @@ def audit_project_anchors(
         if not stripped:
             continue
 
-        m_h = re.match(r"^ {0,3}(#{1,6})\s+(.+?)\s*$", vis)
-        if m_h:
-            level = len(m_h.group(1))
-            htext = m_h.group(2).strip()
+        parsed_h = core.extract_atx_heading(vis)
+        if parsed_h is not None:
+            level, htext = parsed_h
             if level == 1:
                 h1_lines.append(lineno)
             elif level == 2:
@@ -937,8 +984,7 @@ def audit_project_anchors(
 
         m_meta = meta_redecl_re.match(stripped)
         if m_meta:
-            k = m_meta.group(1)
-            violations.append({"code": "ANCHOR_METADATA_OUTSIDE_FRONTMATTER", "key": k, "line": lineno})
+            violations.append({"code": "ANCHOR_METADATA_OUTSIDE_FRONTMATTER", "key": m_meta.group(1), "line": lineno})
             continue
 
         if not h2_entries and int(lineno) not in ref_def_linenos:
@@ -946,6 +992,11 @@ def audit_project_anchors(
 
     if len(h1_lines) > 1:
         violations.append({"code": "ANCHOR_MULTIPLE_H1_TITLES", "lines": h1_lines})
+    if h1_lines and h2_entries:
+        first_h2_ln = h2_entries[0][1]
+        late_h1 = [ln for ln in h1_lines if ln > first_h2_ln]
+        if late_h1:
+            violations.append({"code": "ANCHOR_H1_AFTER_H2", "lines": late_h1, "first_h2_line": first_h2_ln})
     if preamble_lines:
         violations.append({
             "code": "ANCHOR_PREAMBLE_PROSE",
@@ -968,59 +1019,48 @@ def audit_project_anchors(
             })
 
     found_headings = [h for _, _, h in h2_entries]
-    if tuple(found_headings) != REQUIRED_ANCHOR_HEADINGS:
+    found_tuple = tuple(found_headings)
+    if found_tuple == REQUIRED_ANCHOR_HEADINGS:
+        active_headings = REQUIRED_ANCHOR_HEADINGS
+    elif found_tuple == LEGACY_ANCHOR_HEADINGS:
+        active_headings = LEGACY_ANCHOR_HEADINGS
+    else:
+        active_headings = REQUIRED_ANCHOR_HEADINGS
         violations.append({
             "code": "ANCHOR_SECTION_STRUCTURE_INVALID",
             "expected": list(REQUIRED_ANCHOR_HEADINGS),
+            "legacy_expected": list(LEGACY_ANCHOR_HEADINGS),
             "found": found_headings,
         })
 
-    # 基于单趟扫描结果切分各节记录
     section_recs: dict[str, list[dict[str, Any]]] = {}
     for idx_h, (start_sidx, _, heading) in enumerate(h2_entries):
         end_sidx = h2_entries[idx_h + 1][0] if idx_h + 1 < len(h2_entries) else len(scanned)
         if heading not in section_recs:
-            section_recs[heading] = scanned[start_sidx + 1:end_sidx]
+            section_recs[heading] = scanned[start_sidx + 1 : end_sidx]
 
-    for req_h in REQUIRED_ANCHOR_HEADINGS:
-        if req_h in section_recs:
+    def _resolve_slot_heading(slot_idx: int) -> str:
+        cand = active_headings[slot_idx]
+        if cand in section_recs:
+            return cand
+        alt = (
+            LEGACY_ANCHOR_HEADINGS[slot_idx]
+            if cand == REQUIRED_ANCHOR_HEADINGS[slot_idx]
+            else REQUIRED_ANCHOR_HEADINGS[slot_idx]
+        )
+        return alt if alt in section_recs else cand
+
+    for slot_idx in range(4):
+        slot_h = _resolve_slot_heading(slot_idx)
+        if slot_h in section_recs:
             has_visible_content = any(
                 (not r["in_fence"] and r["visible"].strip()) or (r["in_fence"] and not r["is_fence_delim"] and r["raw"].strip())
-                for r in section_recs[req_h]
+                for r in section_recs[slot_h]
             )
             if not has_visible_content:
-                violations.append({"code": "ANCHOR_EMPTY_SECTION", "section": req_h})
+                violations.append({"code": "ANCHOR_EMPTY_SECTION", "section": slot_h})
 
-    # 载入可选语法核心表中的禁用无定量修饰词（显式提供 lexicon_dir 时失效关闭诊断）
-    grammar_deg: list[str] = [
-        "足够小", "很大", "极小", "极大", "低速", "高速", "极快", "近似地", "显然", "天然", "本质上",
-    ]
-    if lexicon_dir is not None:
-        g_file = lexicon_dir / "grammar_core.json"
-        if (
-            not core.is_safe_local_path(lexicon_dir)
-            or not core.win_fs_path(lexicon_dir).is_dir()
-            or not core.is_safe_local_path(g_file)
-            or not core.win_fs_path(g_file).is_file()
-        ):
-            violations.append({
-                "code": "ANCHOR_INVALID_LEXICON_DIR",
-                "path": str(lexicon_dir),
-                "detail": "指定的词表目录或 grammar_core.json 不存在或路径不安全",
-            })
-        else:
-            try:
-                g = load_grammar_core(lexicon_dir)
-                grammar_deg = [str(x) for x in (g.get("banned_degree_modifiers") or grammar_deg)]
-            except (ValueError, OSError, UnicodeDecodeError) as exc:
-                violations.append({
-                    "code": "ANCHOR_INVALID_GRAMMAR_CORE",
-                    "path": str(g_file),
-                    "detail": str(exc),
-                })
-
-    # 3. 第一节：上位问题与核心建模假设（严禁下位代码行号、源码路径、CLI 命令、不当引入具体算术载体与含混跨尺度推导）
-    sec1_name = REQUIRED_ANCHOR_HEADINGS[0]
+    sec1_name = _resolve_slot_heading(0)
     if sec1_name in section_recs:
         was_in_fence = False
         for rec in section_recs[sec1_name]:
@@ -1051,7 +1091,6 @@ def audit_project_anchors(
             )
             m_impl = _ANCHOR_SEC1_IMPL_PATH_RE.search(clean_for_impl)
             if m_impl:
-                # 若为 Markdown 链接内的 docs/ 说明文件，不误报；源码后缀 (.py/.cpp 等) 在第一节一律禁止
                 violations.append({"code": "ANCHOR_SEC1_CODE_LINE_CITATION", "line": lineno, "match": m_impl.group(0)})
             m_cli = _ANCHOR_SEC1_CLI_RE.search(clean_no_http)
             if m_cli:
@@ -1062,14 +1101,12 @@ def audit_project_anchors(
             m_vd = _ANCHOR_SEC1_VAGUE_DERIV_RE.search(clean_no_http)
             if m_vd:
                 violations.append({"code": "ANCHOR_SEC1_VAGUE_DERIVATION", "line": lineno, "term": m_vd.group(0)})
-            # 保护数学专名“极小值原理/极大值原理/极小化/极大似然”不被误报为无定量修饰词
             clean_deg = _ANCHOR_MATH_EXTREMUM_GUARD_RE.sub("", clean_no_http)
-            for term in grammar_deg:
+            for term in _BANNED_DEGREE_MODIFIERS:
                 if term in clean_deg:
                     violations.append({"code": "ANCHOR_SEC1_VAGUE_DERIVATION", "line": lineno, "term": term})
 
-    # 4. 第二节：现役数据批次与单源指针（完整标识符匹配批次号、全语法相对文件指针核验、拦截易老化统计）
-    sec2_name = REQUIRED_ANCHOR_HEADINGS[1]
+    sec2_name = _resolve_slot_heading(1)
     checked_links: list[str] = []
     valid_file_links: list[str] = []
 
@@ -1136,7 +1173,6 @@ def audit_project_anchors(
     sec2_link_targets: list[str] = []
     if sec2_name in section_recs:
         sec2_recs = section_recs[sec2_name]
-        # 将第二节连续非代码块（非围栏且非 4 空格/Tab 缩进代码块）可见行分块，执行跨行全语法链接解析并同步剥离链接目标与隐藏引用标签
         sec2_prose_parts: list[str] = []
         cur_chunk: list[dict[str, Any]] = []
         for rec in sec2_recs:
@@ -1182,7 +1218,6 @@ def audit_project_anchors(
             vis = rec["visible"]
             st = vis.strip()
 
-            # 校验易老化测试/断言/加速比计数（覆盖正文与 GFM 表格，均剥离 Markdown 强调标记）
             norm_ln = _normalize_scan_text(vis)
             m_vol = _ANCHOR_VOLATILE_PROSE_RE.search(norm_ln) or _ANCHOR_VOLATILE_PROSE_RE.search(_strip_md_emphasis(norm_ln))
             if m_vol:
@@ -1234,11 +1269,11 @@ def audit_project_anchors(
         if not valid_file_links:
             violations.append({"code": "ANCHOR_SEC2_NO_FILE_POINTER"})
 
-        # 核查第四节中已否决/已暂停批次号不得混入第二节现役数据批次正文或链接目标
-        sec4_name = REQUIRED_ANCHOR_HEADINGS[3]
+        sec4_name = _resolve_slot_heading(3)
         if sec4_name in section_recs:
             sec4_visible = "\n".join(
-                rec["visible"] for rec in section_recs[sec4_name]
+                rec["visible"]
+                for rec in section_recs[sec4_name]
                 if not rec["in_fence"] and not rec["in_indented_code"]
             )
             retired_batches = {
@@ -1250,6 +1285,7 @@ def audit_project_anchors(
                 rb_pat = re.compile(
                     rf"(?<![A-Za-z0-9_.#-]){re.escape(rb)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
                 )
+
                 def _target_hits_retired(raw_tgt: str) -> bool:
                     dec_tgt = unquote(raw_tgt)
                     if rb_pat.search(raw_tgt) or rb_pat.search(dec_tgt):
@@ -1261,21 +1297,17 @@ def audit_project_anchors(
                             return True
                     return False
 
-                if rb_pat.search(sec2_visible_prose) or any(
-                    _target_hits_retired(t) for t in sec2_link_targets
-                ):
+                if rb_pat.search(sec2_visible_prose) or any(_target_hits_retired(t) for t in sec2_link_targets):
                     violations.append({
                         "code": "ANCHOR_SEC2_MIXES_RETIRED_BATCH",
                         "retired_batch_id": rb,
                         "active_batch_id": active_batch,
                     })
 
-    # 校验第二节内部定义的引用式目标（不计入有效已渲染指针，仅防越界/绝对路径）
     for def_ln, _rkey, rtarget in ref_def_lines:
         if def_ln in sec2_lineno_set:
             _validate_sec2_link(def_ln, rtarget, count_as_pointer=False)
 
-    # 5. 全文原始行扫描（覆盖头部元数据注释、HTML 注释与围栏代码块内部！）：未替换占位符、本机绝对路径泄露与禁用包装词
     for lineno, raw_line in enumerate(all_lines, start=1):
         clean_ln = _normalize_scan_text(raw_line)
         if not clean_ln.strip():

@@ -422,6 +422,110 @@ def _windows_account(root: ET.Element, directory: Path) -> None:
         raise ValueError("此任务不属于当前用户")
 
 
+def _query_windows_user_sid(directory: Path) -> str:
+    row = _invoke([str(directory / "whoami.exe"), "/USER", "/FO", "CSV", "/NH"])
+    identity = next(csv.reader(row.strip().splitlines()), [])
+    if len(identity) != 2 or not identity[1].strip():
+        raise ValueError("无法识别当前 Windows 用户安全标识")
+    return identity[1].strip()
+
+
+def _format_iso_minutes(total_minutes: int) -> str:
+    if type(total_minutes) is not int or not (1 <= total_minutes <= 1439):
+        raise ValueError("间隔须为 1 至 1439 分钟的整数")
+    hours, minutes = divmod(total_minutes, 60)
+    parts = ["PT"]
+    if hours:
+        parts.append(f"{hours}H")
+    if minutes or not hours:
+        parts.append(f"{minutes}M")
+    return "".join(parts)
+
+
+def build_windows_task_xml(
+    executable: str,
+    arguments: str,
+    timing: dict[str, int | str | None],
+    *,
+    user_id: str = "",
+) -> str:
+    """生成标准 Windows Task Scheduler 1.2 XML 定义文本，将可执行程序与参数彻底分离以消除命令行引号转义错误。"""
+    from xml.sax.saxutils import escape as _xml_escape
+
+    validated = _timing(
+        timing.get("interval_minutes") if isinstance(timing.get("interval_minutes"), int) else None,
+        str(timing["daily"]) if timing.get("daily") is not None else None,
+    )
+    if not executable or any(ord(c) < 32 for c in executable):
+        raise ValueError("计划任务可执行程序路径非法")
+    if any(ord(c) < 32 and c != "\t" for c in arguments):
+        raise ValueError("计划任务参数包含非法控制字符")
+    if user_id and any(ord(c) < 32 for c in user_id):
+        raise ValueError("计划任务用户标识包含非法控制字符")
+
+    if validated["daily"]:
+        trigger_xml = (
+            "    <CalendarTrigger>\n"
+            f"      <StartBoundary>2026-01-01T{_xml_escape(str(validated['daily']))}:00</StartBoundary>\n"
+            "      <Enabled>true</Enabled>\n"
+            "      <ScheduleByDay>\n"
+            "        <DaysInterval>1</DaysInterval>\n"
+            "      </ScheduleByDay>\n"
+            "    </CalendarTrigger>"
+        )
+    else:
+        iso_interval = _format_iso_minutes(int(validated["interval_minutes"]))  # type: ignore[arg-type]
+        trigger_xml = (
+            "    <TimeTrigger>\n"
+            "      <StartBoundary>2026-01-01T00:00:00</StartBoundary>\n"
+            "      <Enabled>true</Enabled>\n"
+            "      <Repetition>\n"
+            f"        <Interval>{iso_interval}</Interval>\n"
+            "        <StopAtDurationEnd>false</StopAtDurationEnd>\n"
+            "      </Repetition>\n"
+            "    </TimeTrigger>"
+        )
+
+    principal_user_line = f"      <UserId>{_xml_escape(user_id)}</UserId>\n" if user_id else ""
+    principals_xml = (
+        "  <Principals>\n"
+        '    <Principal id="Author">\n'
+        f"{principal_user_line}"
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>LeastPrivilege</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <Triggers>\n"
+        f"{trigger_xml}\n"
+        "  </Triggers>\n"
+        f"{principals_xml}"
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "    <Enabled>true</Enabled>\n"
+        "    <Hidden>false</Hidden>\n"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        f"      <Command>{_xml_escape(executable)}</Command>\n"
+        f"      <Arguments>{_xml_escape(arguments)}</Arguments>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+
+
+def build_windows_create_command(schtasks_tool: str, task_name: str, xml_path: Path) -> list[str]:
+    """构造基于 XML 定义文件的 schtasks 注册命令。"""
+    return [schtasks_tool, "/Create", "/XML", str(xml_path), "/TN", task_name, "/F"]
+
+
 def _windows(
     operation: str,
     script: Path,
@@ -506,23 +610,22 @@ def _windows(
         requested = requested or current
 
     desired = requested or _timing(300)
-    timing = (
-        ["/SC", "DAILY", "/MO", "1", "/ST", str(desired["daily"])]
-        if desired["daily"]
-        else ["/SC", "MINUTE", "/MO", str(desired["interval_minutes"])]
-    )
     gen_arg_tokens = [*argv[1:5], *_scheduled_sync_args(desired)]
     gen_args_str = subprocess.list2cmdline(gen_arg_tokens)
     if (_split_windows_cmdline(gen_args_str) != gen_arg_tokens
             or not _is_equivalent_windows_command(executable, gen_args_str, "", cur_bins=(executable, argv[0]), script=script)):
         raise ValueError("生成的计划任务命令校验未通过")
-    command = subprocess.list2cmdline([executable, *gen_arg_tokens])
-    create = [tool, "/Create", *timing, "/IT", "/RL", "LIMITED", "/TN", name, "/TR", command]
+    user_sid = _query_windows_user_sid(directory)
+    task_xml_text = build_windows_task_xml(executable, gen_args_str, desired, user_id=user_sid)
+    ET.fromstring(task_xml_text)
     with tempfile.TemporaryDirectory(prefix="history-task-") as temp:
-        backup = Path(temp) / "previous.xml"
+        temp_dir = Path(temp)
+        backup = temp_dir / "previous.xml"
         if old_xml is not None:
             core.write_new_bytes(backup, old_xml.encode("utf-16"), dir_mode=0o700)
-            create.append("/F")
+        task_xml_path = temp_dir / "task.xml"
+        core.write_new_bytes(task_xml_path, task_xml_text.encode("utf-16"), dir_mode=0o700)
+        create = build_windows_create_command(tool, name, task_xml_path)
         _invoke(create)
         try:
             actual = _windows("status", script, False, require_owner=True)
@@ -534,7 +637,7 @@ def _windows(
             if old_xml is None:
                 raise
             try:
-                _invoke([tool, "/Create", "/TN", name, "/XML", str(backup), "/F"])
+                _invoke(build_windows_create_command(tool, name, backup))
                 if _windows("status", script, False, require_owner=True) != existing:
                     raise ValueError("原计划任务回读不符")
             except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError) as restore_error:
@@ -768,9 +871,9 @@ def get_schedule(
     if not (os.name == "nt" or sys.platform.startswith("linux")):
         raise ValueError("当前平台没有受支持的定时任务提供程序")
     provider = _windows if os.name == "nt" else _systemd
-    if provider is _windows and operation == "install" and dry_run:
+    if provider is _windows and operation == "install" and dry_run and requested is None:
         current = provider("status", script, False, require_owner=True)
-        if requested is None and current["state"] in ("registered", "disabled"):
+        if current["state"] in ("registered", "disabled"):
             requested = _timing(current["interval_minutes"], current["daily"])
     outcome = (
         provider(operation, script, dry_run, requested, resume=resume)

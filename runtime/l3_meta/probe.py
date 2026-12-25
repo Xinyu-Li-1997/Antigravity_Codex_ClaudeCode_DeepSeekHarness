@@ -1,20 +1,200 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""五客户端、CC Switch（纯只读）与 Zotero MCP 可执行程序探测。"""
+"""五客户端、CC Switch（纯只读）与 Zotero MCP 可执行程序安全探测（防 Windows CWD 二进制劫持）。"""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from runtime.l0_core import core
 from runtime.l2_interop import catalog
 
 _ZOTERO_SERVER_KEYS = frozenset({"zotero", "zotero-mcp", "zotero_mcp"})
 _CCSWITCH_DB_MAX_BYTES = 512 * 1024 * 1024
+_DEFAULT_WIN_PATHEXT = (".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msc")
+
+
+def _norm_dir_keys(path_obj: Path, *, is_windows: bool) -> set[str]:
+    """计算目录的词法绝对路径与物理真实路径键集合，用于精确比对并拦截 CWD 及其重解析别名。"""
+    norm = (lambda s: s.replace("\\", "/").rstrip("/").casefold()) if is_windows else (lambda s: s.rstrip("/") or "/")
+    clean = core.strip_win_extended_drive(path_obj)
+    keys = {norm(os.path.abspath(str(clean)))}
+    try:
+        resolved = core.strip_win_extended_drive(core.win_fs_path(clean).resolve())
+        keys.add(norm(str(resolved)))
+    except OSError:
+        pass
+    return keys
+
+
+def _is_relative_curdir_token(raw_entry: str) -> bool:
+    cleaned = raw_entry.strip().strip('"').strip()
+    if not cleaned:
+        return True
+    norm = cleaned.replace("\\", "/").rstrip("/")
+    return norm == "."
+
+
+def sanitize_windows_search_dirs(
+    raw_path: str | None = None,
+    *,
+    cwd: Path | None = None,
+    is_windows: bool | None = None,
+) -> list[str]:
+    """显式剥离 PATH 中的空项、'.'、'.\\'、'./' 以及指向当前工作目录 CWD 的搜索路径项。"""
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    source = os.environ.get("PATH", "") if raw_path is None else raw_path
+    sep = ";" if (win and ";" in source) else os.pathsep
+    cwd_keys = _norm_dir_keys(cwd if cwd is not None else Path.cwd(), is_windows=win)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in source.split(sep):
+        cleaned = item.strip().strip('"').strip()
+        if _is_relative_curdir_token(cleaned):
+            continue
+        cand_dir = core.strip_win_extended_drive(Path(cleaned).expanduser())
+        dir_keys = _norm_dir_keys(cand_dir, is_windows=win)
+        if dir_keys & cwd_keys:
+            continue
+        dedup_key = next(iter(sorted(dir_keys)))
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        out.append(str(cand_dir))
+    return out
+
+
+def is_resolved_in_cwd(
+    candidate: str | Path,
+    *,
+    cwd: Path | None = None,
+    is_windows: bool | None = None,
+) -> bool:
+    """判断候选可执行文件的父目录（含解析后的真实父目录）是否落入当前工作目录 CWD。"""
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    cwd_keys = _norm_dir_keys(cwd if cwd is not None else Path.cwd(), is_windows=win)
+    cand_path = core.strip_win_extended_drive(Path(candidate).expanduser())
+    parent_keys = _norm_dir_keys(cand_path.parent, is_windows=win)
+    try:
+        resolved_file = core.strip_win_extended_drive(core.win_fs_path(cand_path).resolve())
+        parent_keys.update(_norm_dir_keys(resolved_file.parent, is_windows=win))
+    except OSError:
+        pass
+    return bool(parent_keys & cwd_keys)
+
+
+def safe_which(
+    cmd: str,
+    *,
+    path: str | None = None,
+    pathext: str | None = None,
+    cwd: Path | None = None,
+    is_windows: bool | None = None,
+) -> str | None:
+    """安全查找可执行文件：在 Windows 下彻底阻断 CWD 隐式前置与污染 PATH 劫持，在 POSIX/WSL 下拒绝跨侧挂载路径。"""
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    cur_cwd = cwd if cwd is not None else Path.cwd()
+
+    if not win:
+        raw_p = os.environ.get("PATH", "") if path is None else path
+        for d in raw_p.split(os.pathsep):
+            if not d or catalog._is_wsl_mnt_path(d):
+                continue
+            hit = shutil.which(cmd, path=d)
+            if hit and not _is_cross_side_zotero_path(Path(hit), is_windows=False):
+                return hit
+        return None
+
+    # Windows 安全枚举：绝不调用会隐式前置 os.curdir 的默认 shutil.which
+    raw_ext = os.environ.get("PATHEXT", "") if pathext is None else pathext
+    exts = [e.strip().lower() for e in raw_ext.split(";") if e.strip()]
+    if not exts:
+        exts = list(_DEFAULT_WIN_PATHEXT)
+    exts = [e if e.startswith(".") else f".{e}" for e in exts]
+
+    cmd_clean = cmd.strip().strip('"')
+    cmd_path = Path(cmd_clean)
+    if cmd_path.parent != Path("."):
+        cand = core.strip_win_extended_drive(cmd_path.expanduser())
+        names = [cand.name] if cand.suffix.lower() in exts else [cand.name, *(f"{cand.name}{e}" for e in exts)]
+        for nm in names:
+            full = cand.parent / nm
+            if core.win_fs_path(full).is_file() and not is_resolved_in_cwd(full, cwd=cur_cwd, is_windows=True):
+                return str(full)
+        return None
+
+    has_known_ext = cmd_path.suffix.lower() in exts
+    cand_names = [cmd_clean] if has_known_ext else [*(f"{cmd_clean}{e}" for e in exts), cmd_clean]
+    for search_dir in sanitize_windows_search_dirs(path, cwd=cur_cwd, is_windows=True):
+        base_dir = Path(search_dir)
+        for nm in cand_names:
+            cand_file = base_dir / nm
+            if not core.win_fs_path(cand_file).is_file():
+                continue
+            if is_resolved_in_cwd(cand_file, cwd=cur_cwd, is_windows=True):
+                continue
+            return str(core.strip_win_extended_drive(cand_file))
+    return None
+
+
+@contextlib.contextmanager
+def _windows_cwd_safe_env(*, cwd: Path | None = None) -> Iterator[None]:
+    """在 Windows 下调用下层探测期间临时净化 PATH 并启用 NoDefaultCurrentDirectoryInExePath。"""
+    if os.name != "nt":
+        yield
+        return
+    old_path = os.environ.get("PATH")
+    old_nodef = os.environ.get("NoDefaultCurrentDirectoryInExePath")
+    clean_dirs = sanitize_windows_search_dirs(old_path, cwd=cwd, is_windows=True)
+    os.environ["PATH"] = os.pathsep.join(clean_dirs)
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+    try:
+        yield
+    finally:
+        if old_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = old_path
+        if old_nodef is None:
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+        else:
+            os.environ["NoDefaultCurrentDirectoryInExePath"] = old_nodef
+
+
+def _scrub_client_probe_cwd_hits(client_rec: dict[str, Any], *, cwd: Path | None = None) -> dict[str, Any]:
+    """二次校验客户端探测结果，剔除任何父目录等于 Windows CWD 的伪造二进制记录。"""
+    if os.name != "nt" or not isinstance(client_rec, dict):
+        return client_rec
+    out = dict(client_rec)
+    installs = out.get("cli_installations")
+    if isinstance(installs, list):
+        safe_installs = [
+            it for it in installs
+            if isinstance(it, dict)
+            and it.get("path")
+            and not is_resolved_in_cwd(str(it["path"]), cwd=cwd, is_windows=True)
+        ]
+        out["cli_installations"] = safe_installs
+    else:
+        safe_installs = []
+    cli_path = out.get("cli_path")
+    if cli_path and is_resolved_in_cwd(str(cli_path), cwd=cwd, is_windows=True):
+        if safe_installs:
+            out["cli_path"] = safe_installs[0].get("path")
+            out["cli_version"] = safe_installs[0].get("version") or ""
+            out["cli_installed"] = True
+        else:
+            out["cli_path"] = None
+            out["cli_version"] = ""
+            out["cli_installed"] = False
+    return out
 
 
 def _is_cross_side_zotero_path(path_obj: Path, *, is_windows: bool | None = None) -> bool:
@@ -36,31 +216,31 @@ def _is_cross_side_zotero_path(path_obj: Path, *, is_windows: bool | None = None
 
 
 def detect_zotero_mcp(explicit: str = "") -> str | None:
-    """探测本机 zotero-mcp 可执行路径（仅存在且归属本侧操作系统时返回）。"""
+    """探测本机 zotero-mcp 可执行路径（仅存在、归属本侧操作系统且未落入 Windows CWD 时返回）。"""
+    win = os.name == "nt"
     if explicit:
         p = core.strip_win_extended_drive(Path(explicit).expanduser())
-        return str(p) if (core.win_fs_path(p).is_file() and not _is_cross_side_zotero_path(p)) else None
-    if os.name != "nt":
-        for d in os.environ.get("PATH", "").split(os.pathsep):
-            if not d or catalog._is_wsl_mnt_path(d):
-                continue
-            hit = shutil.which("zotero-mcp", path=d)
-            if hit and not _is_cross_side_zotero_path(Path(hit)):
-                return hit
-    else:
-        found = shutil.which("zotero-mcp")
-        if found:
-            return found
+        if not core.win_fs_path(p).is_file() or _is_cross_side_zotero_path(p, is_windows=win):
+            return None
+        if win and is_resolved_in_cwd(p, is_windows=True):
+            return None
+        return str(p)
+    found = safe_which("zotero-mcp", is_windows=win)
+    if found:
+        return found
     home = Path.home()
     candidates = [home / ".local/bin/zotero-mcp"]
-    if os.name == "nt":
+    if win:
         candidates.append(home / ".local/bin/zotero-mcp.exe")
         appdata = os.environ.get("APPDATA", "").strip()
         if appdata:
             candidates.append(Path(appdata) / "Python/Scripts/zotero-mcp.exe")
     for cand in candidates:
-        if core.win_fs_path(cand).is_file() and not _is_cross_side_zotero_path(cand):
-            return str(core.strip_win_extended_drive(cand))
+        if not core.win_fs_path(cand).is_file() or _is_cross_side_zotero_path(cand, is_windows=win):
+            continue
+        if win and is_resolved_in_cwd(cand, is_windows=True):
+            continue
+        return str(core.strip_win_extended_drive(cand))
     return None
 
 
@@ -97,19 +277,21 @@ def ccswitch_owns_zotero_mcp(
 
 
 def probe_apps() -> dict[str, Any]:
-    """探测五客户端安装状态、只读 CC Switch 状态与 Zotero MCP。"""
-    fleet = catalog.discover_fleet()
+    """探测五客户端安装状态、只读 CC Switch 状态与 Zotero MCP（全程防 Windows CWD 劫持）。"""
+    cur_cwd = Path.cwd()
+    with _windows_cwd_safe_env(cwd=cur_cwd):
+        fleet = catalog.discover_fleet()
     clients = fleet["clients"]
     cc_from_fleet = (clients.get("claude") or {}).get("cc_switch")
     cc = cc_from_fleet if isinstance(cc_from_fleet, dict) and "db_present" in cc_from_fleet else catalog.read_ccswitch_readonly()
     return {
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "python_executable": sys.executable,
-        "antigravity": clients.get("agy") or {},
-        "codex": clients.get("codex") or {},
-        "claude": clients.get("claude") or {},
-        "dsh": clients.get("dsh") or {},
-        "opencode": clients.get("opencode") or {},
+        "antigravity": _scrub_client_probe_cwd_hits(clients.get("agy") or {}, cwd=cur_cwd),
+        "codex": _scrub_client_probe_cwd_hits(clients.get("codex") or {}, cwd=cur_cwd),
+        "claude": _scrub_client_probe_cwd_hits(clients.get("claude") or {}, cwd=cur_cwd),
+        "dsh": _scrub_client_probe_cwd_hits(clients.get("dsh") or {}, cwd=cur_cwd),
+        "opencode": _scrub_client_probe_cwd_hits(clients.get("opencode") or {}, cwd=cur_cwd),
         "cc_switch": {
             "db_present": cc["db_present"],
             "active_card": cc["active_card"],

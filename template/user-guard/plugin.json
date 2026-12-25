@@ -1,31 +1,18 @@
 {
-  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
-  "displayName": "User Guard & Scientific Standards",
-  "version": "7.0.0",
-  "description": "Engineering and CAE workflows: continuity hooks, cross-client interop, private history, numerical verification, writing, and Lean 4.36.0 axioms.",
+  "displayName": "User Guard & Verification Standards",
+  "version": "8.0.0",
+  "description": "Multi-client workflows: recovery hooks, cross-client interop, session history, Lean 4.36.0 formal premise auditing, and verification & writing standards.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
     "url": "https://github.com/Xinyu-Li-1997"
   },
   "homepage": "https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
   "repository": "https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
-  "license": "Apache-2.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "运行 peer_agent.py --card 在本机选择协作客户端和模型",
     "检查本机 cae-history 私人历史归档状态与定时补扫任务",
-    "按 cae-numerical 与 cae-writing 规范核对算例判据并运行 cae_axioms.py verify 核验公理"
-  ],
-  "keywords": [
-    "scientific-computing",
-    "cae",
-    "cfd",
-    "fea",
-    "python-3.14",
-    "lean4",
-    "hooks",
-    "interop",
-    "history"
+    "按 cae-numerical 与 cae-writing 规范核对验证判据并运行 cae_axioms.py verify 核验形式前提"
   ]
 }

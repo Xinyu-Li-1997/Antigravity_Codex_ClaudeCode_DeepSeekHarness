@@ -19,6 +19,7 @@ import copy
 import datetime
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -33,7 +34,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
 
@@ -45,13 +46,17 @@ if (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file() and st
 
 try:
     from runtime.l0_core import core
-    from runtime.l2_interop import catalog, select_card
+    from runtime.l2_interop import catalog, select_card, slice_budget
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
     import catalog  # type: ignore[no-redef]
     import core  # type: ignore[no-redef]
     import select_card  # type: ignore[no-redef]
+    try:
+        import slice_budget  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        slice_budget = None  # type: ignore[assignment]
 
 core.ensure_utf8_stdio()
 
@@ -63,29 +68,69 @@ PRESETS: dict[str, tuple[bool, bool, bool]] = {
     "interactive": (False, False, True),
 }
 
+_CURLY_QUOTE_TRANSLATION = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u02bc": "'",
+    "\uff07": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+})
+
+
+def _normalize_quotes(text: str) -> str:
+    """将弯单引号与弯双引号折叠为标准 ASCII 引号，防止错误模式因排版引号漏判。"""
+    return (text or "").translate(_CURLY_QUOTE_TRANSLATION)
+
+
 _STOP_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "quota_exhausted",
+        "insufficient_balance",
         re.compile(
-            r"\b(?:quota_exhausted|provider\.quota|provider\.rate[-_]limit|rate_limit_exceeded|rate_limit_error|insufficient_quota|usage limit reached|quota exceeded|exceeded your current quota)\b"
-            r"|(?:doesn't|does not)\s+have\s+an\s+eligible\s+[^\r\n\"]{1,80}\s+plan\b",
+            r"\b(?:insufficient_balance|insufficient[ _]+(?:credit[ _]+)?balance|balance[ _]+insufficient"
+            r"|credit\s+balance\s+is\s+too\s+low|http[ \t]*402\b|payment\s+required)\b",
             re.I,
         ),
-    ),
-    (
-        "insufficient_balance",
-        re.compile(r"\b(?:insufficient_balance|insufficient\s+balance|balance_insufficient|payment required)\b", re.I),
     ),
     (
         "missing_credential",
         re.compile(
-            r"\b(?:missing_credential|provider\.auth|authentication_error|invalid_api_key|not logged in|account_sign_in_required|authentication fails)\b",
+            r"\b(?:missing_credential|provider\.auth|authentication_error|invalid_api_key"
+            r"|not\s+logged\s+in|account_sign_in_required|authentication\s+fails)\b",
+            re.I,
+        ),
+    ),
+    (
+        "quota_exhausted",
+        re.compile(
+            r"\b(?:quota_exhausted|provider\.quota|provider\.rate[-_]limit|rate_limit_exceeded|rate_limit_error"
+            r"|insufficient_quota|usage\s+limit(?:\s+reached|\s+exceeded)?|hit\s+your\s+usage\s+limit"
+            r"|you've\s+hit\s+your\s+usage\s+limit|spend(?:ing)?\s+cap(?:\s+reached)?"
+            r"|quota\s+exceeded|exceeded\s+your\s+current\s+quota)\b"
+            r"|(?:doesn't|does\s+not)\s+have\s+an\s+eligible\s+[^\r\n\"]{1,80}\s+plan\b",
             re.I,
         ),
     ),
 )
+_NON_RETRYABLE_ERROR_CODES: frozenset[str] = frozenset({
+    "quota_exhausted",
+    "insufficient_balance",
+    "missing_credential",
+    "action_denied",
+    "scope_violation",
+    "readonly_violation",
+    "slice_budget_exceeded",
+    "directory_wildcard_forbidden",
+    "invalid_arguments",
+    "nested_peer_blocked",
+    "binary_not_found",
+    "readonly_config_unverified",
+})
 _DSH_SKILL_PLUGINS: tuple[str, ...] = ("skill", "skill-filesystem", "tool-skill", "upstream-skills")
 _OPENCODE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$")
+_OPENCODE_READONLY_ENV_FLAGS: dict[str, str] = {
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+}
 _OPENCODE_CLEAN_ENV_FLAGS: dict[str, str] = {
     "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
     "OPENCODE_DISABLE_CLAUDE_CODE": "1",
@@ -127,7 +172,10 @@ _DIAG_CLI_SECRET_ARG_RE = re.compile(
 _DIAG_EXPECT_SEND_RE = re.compile(
     r"""(?i)(\bsend(?:[ \t]+--)?[ \t]+)(?:"[^"\r\n]*\\r"|'[^'\r\n]*\\r')"""
 )
-_EXPLICIT_BALANCE_RE = re.compile(r"\b(?:insufficient[_ ]+balance|balance[_ ]+insufficient)\b", re.I)
+_EXPLICIT_BALANCE_RE = re.compile(
+    r"\b(?:insufficient[_ ]+(?:credit[_ ]+)?balance|balance[_ ]+insufficient|credit\s+balance\s+is\s+too\s+low|http[ \t]*402)\b",
+    re.I,
+)
 _FORBIDDEN_YAML_BREAK_CHARS: tuple[str, ...] = ("\x85", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x00")
 _POLLUTED_EVENT_KINDS: frozenset[str] = frozenset({
     "tool_result",
@@ -1019,6 +1067,8 @@ def _build_opencode_env_overlay(
         if not isinstance(parsed_existing, dict):
             raise ValueError("OPENCODE_CONFIG_CONTENT 必须为 JSON 对象")
         existing_obj = parsed_existing
+    if readonly:
+        extra_env.update(_OPENCODE_READONLY_ENV_FLAGS)
     if not skills:
         extra_env.update(_OPENCODE_CLEAN_ENV_FLAGS)
     if headless and readonly:
@@ -1100,7 +1150,11 @@ def build_command(
                 cmd.extend(["--", prompt])
         else:
             codex_sb = "read-only" if eff_readonly else "workspace-write"
-            cmd.extend(["-a", "never", "exec", "--json", "-s", codex_sb, "--skip-git-repo-check", "-C", str(cwd)])
+            cmd.extend([
+                "-a", "never", "exec", "--json", "-s", codex_sb,
+                "--skip-git-repo-check", "-C", str(cwd),
+                "--no-subagents", "--disable", "multi_agent_v2", "--disable", "multi_agent",
+            ])
             if effort_clean:
                 cmd.extend(["--effort", effort_clean])
             if model_clean:
@@ -1181,8 +1235,9 @@ def _prepare_stdin_payload(canon: str, prompt: str) -> str:
 def _match_stop_error_text(text: str) -> str:
     if not text:
         return ""
+    norm = _normalize_quotes(text)
     for code, pat in _STOP_ERROR_PATTERNS:
-        if pat.search(text):
+        if pat.search(norm):
             return code
     return ""
 
@@ -1327,13 +1382,14 @@ def _classify_error_object_stop_code(obj: dict[str, Any], *, treat_retry_as_term
         structured = _classify_structured_error_type(obj, err_val, extra_container=extra_c)
         if structured:
             return structured
-        err_txt = err_val if isinstance(err_val, str) else json.dumps(err_val, ensure_ascii=False)
+        err_txt = _normalize_quotes(err_val if isinstance(err_val, str) else json.dumps(err_val, ensure_ascii=False))
         code = _match_stop_error_text(err_txt)
-        if _EXPLICIT_BALANCE_RE.search(err_txt):
+        http_code = _extract_http_status_code(obj, err_val, extra_container=extra_c)
+        if http_code == 402 or _EXPLICIT_BALANCE_RE.search(err_txt):
             return "insufficient_balance"
         if code == "missing_credential":
             return "missing_credential"
-        if _extract_http_status_code(obj, err_val, extra_container=extra_c) in (402, 429):
+        if http_code == 429:
             return "quota_exhausted"
         if code:
             return code
@@ -1355,13 +1411,14 @@ def _classify_error_object_stop_code(obj: dict[str, Any], *, treat_retry_as_term
                 candidates.append(json.dumps(v, ensure_ascii=False))
         if part_obj is not None:
             candidates.append(json.dumps(part_obj, ensure_ascii=False))
-        joined_cand = "\n".join(candidates)
+        joined_cand = _normalize_quotes("\n".join(candidates))
         matched = _match_stop_error_text(joined_cand)
-        if _EXPLICIT_BALANCE_RE.search(joined_cand):
+        http_code = _extract_http_status_code(obj, err_val, extra_container=extra_c)
+        if http_code == 402 or _EXPLICIT_BALANCE_RE.search(joined_cand):
             return "insufficient_balance"
         if matched == "missing_credential":
             return "missing_credential"
-        if _extract_http_status_code(obj, err_val, extra_container=extra_c) in (402, 429):
+        if http_code == 429:
             return "quota_exhausted"
         if matched:
             return matched
@@ -1551,6 +1608,19 @@ def _observe_stream_telemetry(canon: str, obj: dict[str, Any], telemetry_state: 
     msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else None
     role = str(obj.get("role") or (msg_obj.get("role") if msg_obj is not None else "") or "").strip().lower()
 
+    # 在过滤 role == "user" 之前先行检查 Claude 结构化压缩续接标志，避免 type="user" 短路漏判
+    if canon == "claude":
+        if (
+            (raw_type == "system" and sub in _CLAUDE_COMPACT_SUBTYPES)
+            or obj.get("isCompactSummary") is True
+            or obj.get("is_compact_summary") is True
+            or (
+                msg_obj is not None
+                and (msg_obj.get("isCompactSummary") is True or msg_obj.get("is_compact_summary") is True)
+            )
+        ):
+            telemetry_state["compaction_detected"] = True
+
     content_blocks = msg_obj.get("content") if (msg_obj is not None and isinstance(msg_obj.get("content"), list)) else None
     has_nested_tool_result = bool(
         content_blocks is not None
@@ -1593,8 +1663,6 @@ def _observe_stream_telemetry(canon: str, obj: dict[str, Any], telemetry_state: 
         telemetry_state["step_count"] = max(telemetry_state.get("step_count", 0), 2)
 
     if canon == "claude":
-        if (raw_type == "system" and sub in _CLAUDE_COMPACT_SUBTYPES) or obj.get("isCompactSummary") is True:
-            telemetry_state["compaction_detected"] = True
         if raw_type == "assistant":
             telemetry_state["step_count"] = telemetry_state.get("step_count", 0) + 1
             u = msg_obj.get("usage") if msg_obj is not None else None
@@ -1648,9 +1716,10 @@ def _observe_stream_telemetry(canon: str, obj: dict[str, Any], telemetry_state: 
             if isinstance(u, dict):
                 _record_step_tokens(telemetry_state, _nonneg_int(u.get("input_tokens")))
         elif raw_type == "turn.completed":
+            telemetry_state["step_count"] = telemetry_state.get("step_count", 0) + 1
             u = obj.get("usage")
             if isinstance(u, dict):
-                _record_terminal_fallback_tokens(telemetry_state, _nonneg_int(u.get("input_tokens")))
+                _record_step_tokens(telemetry_state, _nonneg_int(u.get("input_tokens")))
 
     elif canon == "agy":
         step_obj = (
@@ -1884,6 +1953,29 @@ def _extract_error_detail_from_obj(obj: dict[str, Any], *, allow_retry: bool = F
     return ""
 
 
+def _collect_denied_actions(obj: dict[str, Any]) -> list[dict[str, str]]:
+    """提取事件帧中非空的 denied_actions 列表并脱敏拒绝原因。"""
+    found: list[dict[str, str]] = []
+    containers: list[dict[str, Any]] = [obj]
+    for sub_k in ("result", "step_update", "step"):
+        sub_obj = obj.get(sub_k)
+        if isinstance(sub_obj, dict):
+            containers.append(sub_obj)
+    for container in containers:
+        raw_da = container.get("denied_actions")
+        if not isinstance(raw_da, list) or not raw_da:
+            continue
+        for item in raw_da:
+            if isinstance(item, dict):
+                tname = str(item.get("tool") or item.get("action") or item.get("name") or "").strip()
+                reason = _redact_diagnostic_text(str(item.get("reason") or item.get("message") or ""), max_chars=200)
+                if tname or reason:
+                    found.append({"tool": tname or "unknown", "reason": reason})
+            elif isinstance(item, str) and item.strip():
+                found.append({"tool": item.strip(), "reason": ""})
+    return found
+
+
 def _extract_stream_info(
     canon: str,
     raw_lines: list[str] | deque[str],
@@ -1891,11 +1983,12 @@ def _extract_stream_info(
     stderr_lines: list[str] | deque[str] | None = None,
     telemetry_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """解析五端 stream-json 日志，提取最终可见答复、确认型号、峰值水位、压缩标记、终态错误码与脱敏错误详情。"""
+    """解析五端 stream-json 日志，提取最终可见答复、确认型号、峰值水位、压缩标记、被拒动作、终态错误码与脱敏错误详情。"""
     confirmed_model = ""
     answers: list[str] = []
     oc_msg_order: list[str] = []
     oc_msg_chunks: dict[str, list[str]] = {}
+    denied_actions: list[dict[str, str]] = []
     error_code = ""
     error_detail = ""
     terminal_error = False
@@ -1930,6 +2023,10 @@ def _extract_stream_info(
             continue
         if local_telemetry is not None:
             _observe_stream_telemetry(canon, obj, local_telemetry)
+        if canon == "agy":
+            da_hits = _collect_denied_actions(obj)
+            if da_hits:
+                denied_actions.extend(da_hits)
         if first_stop_hit:
             error_detail = _extract_error_detail_from_obj(obj) or _redact_diagnostic_text(s)
         elif hit_code and not error_detail:
@@ -1960,6 +2057,8 @@ def _extract_stream_info(
             agy_res: dict[str, Any] | None = None
             if ev == "result" and isinstance(obj.get("result"), dict):
                 agy_res = obj["result"]
+            elif kind == "session.result":
+                agy_res = obj
             elif _is_agy_flat_terminal_obj(obj):
                 agy_res = obj
             if agy_res is not None:
@@ -1970,9 +2069,12 @@ def _extract_stream_info(
                 if agy_res.get("error") and not status:
                     terminal_error = True
                     continue
+                if type(agy_res.get("exit_code")) is int and agy_res["exit_code"] != 0:
+                    terminal_error = True
+                    continue
                 pending_retry = False
                 pending_retry_obj = None
-                resp = agy_res.get("response")
+                resp = agy_res.get("response") if isinstance(agy_res.get("response"), str) else agy_res.get("output")
                 if isinstance(resp, str) and resp.strip():
                     answers.append(resp.strip())
         elif canon == "codex":
@@ -2058,6 +2160,13 @@ def _extract_stream_info(
         final_text = oc_answers[-1] if oc_answers else ""
     else:
         final_text = answers[-1] if answers else ""
+    denied_tools = list(dict.fromkeys(d["tool"] for d in denied_actions if d.get("tool")))
+    if denied_actions and not error_code:
+        error_code = "action_denied"
+        if not error_detail:
+            first_reason = next((d["reason"] for d in denied_actions if d.get("reason")), "")
+            t_summary = ", ".join(denied_tools) if denied_tools else "unknown"
+            error_detail = f"denied_actions ({t_summary}): {first_reason}" if first_reason else f"denied_actions ({t_summary})"
     if not error_code and terminal_error:
         error_code = "peer_error"
     eff_telemetry = telemetry_state if telemetry_state is not None else local_telemetry
@@ -2068,8 +2177,78 @@ def _extract_stream_info(
         "final_text": final_text,
         "error_code": error_code,
         "error_detail": error_detail,
+        "retryable": False if error_code in _NON_RETRYABLE_ERROR_CODES else (not bool(error_code)),
+        "denied_actions": denied_actions,
+        "denied_tools": denied_tools,
+        "denied_tool": denied_tools[0] if denied_tools else "",
         "peak_input_tokens": peak_input_tokens,
         "compaction_detected": compaction_detected,
+    }
+
+
+def evaluate_stream_telemetry(
+    runner: str,
+    raw_jsonl_or_lines: str | Sequence[str],
+    *,
+    preset: str = "review",
+    process_exit_code: int = 0,
+) -> dict[str, Any]:
+    """按统一五端流解析、有损压缩降级与合约退出码映射规则评估一段 JSONL 事件流。"""
+    canon = catalog.canonical_target(runner)
+    norm_preset = "review" if (preset or "").strip().lower() == "readonly_audit" else (preset or "review").strip().lower()
+    _eff_headless, eff_readonly, _eff_skills = apply_preset(norm_preset)
+    lines = (
+        raw_jsonl_or_lines.splitlines()
+        if isinstance(raw_jsonl_or_lines, str)
+        else [str(x) for x in raw_jsonl_or_lines]
+    )
+    parsed = _extract_stream_info(canon, lines)
+    final_text = parsed["final_text"]
+    error_code = parsed["error_code"]
+    compaction_detected = bool(parsed["compaction_detected"])
+    raw_verdict = core.parse_terminal_verdict(final_text) if (eff_readonly and final_text) else None
+
+    if not error_code:
+        if process_exit_code != 0:
+            error_code = "process_failed"
+        elif not final_text and not parsed["denied_actions"] and parsed["peak_input_tokens"] is None:
+            error_code = "no_output"
+
+    if error_code:
+        mapped_exit_code = 1
+    elif compaction_detected:
+        mapped_exit_code = 5
+        error_code = "compaction_degraded" if (eff_readonly and raw_verdict == "APPROVE") else "compaction_detected"
+    else:
+        mapped_exit_code = 0
+
+    verdict, rev_token = _compute_receipt_verdict(
+        eff_readonly=eff_readonly,
+        exit_code=mapped_exit_code,
+        error_code=error_code,
+        verify_exit_code=None,
+        final_text=final_text,
+        compaction_detected=compaction_detected,
+    )
+    return {
+        "ok": mapped_exit_code == 0,
+        "client": canon,
+        "preset": norm_preset,
+        "process_exit_code": process_exit_code,
+        "mapped_exit_code": mapped_exit_code,
+        "error_code": error_code or None,
+        "error_detail": parsed["error_detail"] or None,
+        "retryable": False if (error_code in _NON_RETRYABLE_ERROR_CODES or process_exit_code != 0 and error_code in _NON_RETRYABLE_ERROR_CODES) else (mapped_exit_code == 0),
+        "compaction_detected": compaction_detected,
+        "peak_input_tokens": parsed["peak_input_tokens"],
+        "raw_verdict": raw_verdict,
+        "review_decision_token": rev_token,
+        "effective_verdict": rev_token or verdict,
+        "verdict": verdict,
+        "denied_actions": parsed["denied_actions"],
+        "denied_tools": parsed["denied_tools"],
+        "denied_tool": parsed["denied_tool"],
+        "final_text": final_text,
     }
 
 
@@ -2205,23 +2384,50 @@ def _capture_dirty_file_backups(
     return backups
 
 
+def _is_gitignore_relpath(rel: str) -> bool:
+    norm = rel.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm == ".gitignore" or norm.endswith("/.gitignore")
+
+
+def _cleanup_empty_ancestors(path: Path, stop_root: Path) -> None:
+    cur = path.parent
+    stop_clean = core.strip_win_extended_drive(stop_root).resolve()
+    while True:
+        try:
+            cur_clean = core.strip_win_extended_drive(cur).resolve()
+        except OSError:
+            break
+        if cur_clean == stop_clean or not cur_clean.is_relative_to(stop_clean):
+            break
+        fs_cur = core.win_fs_path(cur_clean)
+        try:
+            if fs_cur.is_dir() and not any(fs_cur.iterdir()):
+                fs_cur.rmdir()
+                cur = cur.parent
+                continue
+        except OSError:
+            pass
+        break
+
+
 def _rollback_changed_files(
     cwd: Path,
     root: Path,
-    changed_files: list[str],
+    target_files: list[str],
     before: _GitSnapshot,
     after: _GitSnapshot,
     backups: dict[str, tuple[bytes, int] | None],
     index_identity: bytes,
+    *,
+    expect_full_restore: bool = True,
 ) -> str:
-    """仅处理独占候选。发现新的变化或索引变动即保留现场，不尝试回退 Git 索引。"""
+    """回滚越界或违规变更（含彻底清理新建未跟踪文件 ??，同时保护因 .gitignore 被改而显露的既有文件）。"""
     if _index_identity(root) != index_identity or _git_worktree_snapshot(cwd) != after:
         return "unavailable"
     try:
-        for rel in changed_files:
-            # 忽略规则变化会让已有文件首次显示为未跟踪。未记录原始状态时保留整个现场。
-            if rel not in backups and (rel not in after or after[rel][0] == "??"):
-                return "unavailable"
+        for rel in target_files:
             path = root / rel
             if not core.is_safe_local_path(path):
                 return "unavailable"
@@ -2232,15 +2438,26 @@ def _rollback_changed_files(
                     return "unavailable"
                 if rel in after and not after[rel][3]:
                     return "unavailable"
-        for rel in changed_files:
+
+        # 第一阶段：先恢复已有备份文件与受跟踪文件（尤其是被篡改的 .gitignore）
+        untracked_candidates: list[str] = []
+        restored_gitignore = False
+        for rel in target_files:
             path = root / rel
             fs_path = core.win_fs_path(path)
             if rel in backups and backups[rel] is not None:
                 raw, mode = backups[rel]
                 core.atomic_write_bytes(path, raw, reject_hardlink=True)
                 fs_path.chmod(mode)
+                if _is_gitignore_relpath(rel):
+                    restored_gitignore = True
             elif rel in backups:
                 fs_path.unlink(missing_ok=True)
+                _cleanup_empty_ancestors(path, root)
+                if _is_gitignore_relpath(rel):
+                    restored_gitignore = True
+            elif rel in after and after[rel][0] == "??":
+                untracked_candidates.append(rel)
             else:
                 subprocess.run(
                     ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root),
@@ -2248,17 +2465,43 @@ def _rollback_changed_files(
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+                if _is_gitignore_relpath(rel):
+                    restored_gitignore = True
+
+        # 第二阶段：彻底删除本次新建的未跟踪文件 ??（若恢复过 .gitignore，先重拍快照以排除重新被忽略的既有文件）
+        if untracked_candidates:
+            post_ignore_snap = _git_worktree_snapshot(cwd) if restored_gitignore else after
+            if post_ignore_snap is None:
+                return "partial_failed"
+            for rel in untracked_candidates:
+                if rel not in before and rel in post_ignore_snap and post_ignore_snap[rel][0] == "??":
+                    path = root / rel
+                    core.win_fs_path(path).unlink(missing_ok=True)
+                    _cleanup_empty_ancestors(path, root)
     except (OSError, ValueError, subprocess.SubprocessError):
         return "partial_failed"
+
     restored = _git_worktree_snapshot(cwd)
-    if restored is None or restored.keys() != before.keys() or _index_identity(root) != index_identity:
+    if restored is None or _index_identity(root) != index_identity:
         return "partial_failed"
-    # 原子替换会更新修改时间。复查状态、长度、内容以及保留文件的权限。
-    for rel, (xy, size, _, digest) in before.items():
+    if expect_full_restore:
+        if restored.keys() != before.keys():
+            return "partial_failed"
+        check_keys = list(before.keys())
+    else:
+        for rel in target_files:
+            if rel not in before and rel in restored:
+                return "partial_failed"
+            if rel in before and rel not in restored:
+                return "partial_failed"
+        check_keys = [rel for rel in target_files if rel in before]
+
+    for rel in check_keys:
+        xy, size, _, digest = before[rel]
         state = restored[rel]
         if (state[0], state[1], state[3]) != (xy, size, digest):
             return "partial_failed"
-        if backups[rel] is not None:
+        if rel in backups and backups[rel] is not None:
             try:
                 if stat.S_IMODE(core.win_fs_path(root / rel).lstat().st_mode) != backups[rel][1]:
                     return "partial_failed"
@@ -2452,15 +2695,149 @@ def _emit_cloud_status_projection(work_dir: Path, filename: str, payload: dict[s
 def _project_finished(work_dir: Path, filename: str, receipt: dict[str, Any]) -> None:
     """正常和异常出口共享相同的状态字段，不投射主机路径、命令行或原始正文。"""
     fields = (
-        "schema_version", "receipt_id", "status", "target", "preset", "verdict", "review_decision_token",
-        "review_decision_explicit", "actual_model", "effort", "confirmed_model", "confirmed_effort",
-        "duration_sec", "exit_code", "process_exit_code", "error_code", "cleanup_status", "verify_exit_code",
-        "scope_violation", "timed_out", "changed_files_count", "rollback_status", "isolated_candidate",
-        "peak_input_tokens", "compaction_detected",
+        "schema_version", "receipt_id", "status", "client", "target", "model", "preset", "verdict",
+        "review_decision_token", "review_decision_explicit", "actual_model", "effort", "confirmed_model",
+        "confirmed_effort", "duration_sec", "exit_code", "process_exit_code", "error_code", "cleanup_status",
+        "verify_exit_code", "scope_violation", "timed_out", "changed_files_count", "rollback_status",
+        "isolated_candidate", "peak_input_tokens", "compaction_detected",
     )
     payload = {key: receipt.get(key) for key in fields}
     payload["finished_at_utc"] = receipt["timestamp"]
     _emit_cloud_status_projection(work_dir, filename, payload)
+
+
+def _normalize_contract_exit_code(
+    *,
+    timed_out: bool,
+    interrupted: bool,
+    error_code: str,
+    compaction_detected: bool,
+) -> int:
+    """将顶层退出码严格收敛至 core.PEER_EXIT_CODES = {0, 1, 2, 3, 4, 5, 124, 130}。"""
+    if error_code == "scope_violation":
+        rc = 3
+    elif error_code in ("slice_budget_exceeded", "directory_wildcard_forbidden"):
+        rc = 4
+    elif interrupted or error_code == "interrupted":
+        rc = 130
+    elif timed_out or error_code == "timeout":
+        rc = 124
+    elif compaction_detected and error_code in ("", "compaction_detected", "compaction_degraded"):
+        rc = 5
+    elif error_code:
+        rc = 1
+    else:
+        rc = 0
+    assert rc in core.PEER_EXIT_CODES, f"非法合约退出码: {rc}"
+    return rc
+
+
+def _ensure_receipt_contract(
+    payload: dict[str, Any],
+    *,
+    client: str,
+    model: str,
+    preset: str,
+    status: str,
+    verdict: str,
+    exit_code: int | None,
+    process_exit_code: int | None,
+    error_code: str | None,
+    review_decision_token: str | None = None,
+    compaction_detected: bool = False,
+    peak_input_tokens: int | None = None,
+) -> dict[str, Any]:
+    """确保回执完整包含 core.SUBAGENT_RECEIPT_KEYS 全部字段且退出码合法。"""
+    if exit_code is not None and exit_code not in core.PEER_EXIT_CODES:
+        raise ValueError(f"顶层退出码不在 PEER_EXIT_CODES 枚举内: {exit_code}")
+    out: dict[str, Any] = {
+        "schema_version": 3,
+        "client": client,
+        "target": client,
+        "model": model,
+        "preset": preset,
+        "status": status,
+        "verdict": verdict,
+        "review_decision_token": review_decision_token,
+        "compaction_detected": bool(compaction_detected),
+        "peak_input_tokens": peak_input_tokens,
+        "exit_code": exit_code,
+        "process_exit_code": process_exit_code,
+        "error_code": error_code,
+        **payload,
+    }
+    out["client"] = client
+    out["model"] = model
+    out["preset"] = preset
+    out["status"] = status
+    out["verdict"] = verdict
+    out["review_decision_token"] = review_decision_token
+    out["compaction_detected"] = bool(compaction_detected)
+    out["peak_input_tokens"] = peak_input_tokens
+    out["exit_code"] = exit_code
+    out["process_exit_code"] = process_exit_code
+    out["error_code"] = error_code
+    out["retryable"] = False if (error_code in _NON_RETRYABLE_ERROR_CODES) else (exit_code == 0)
+    return out
+
+
+def _eval_slice_budget_check(
+    prompt: str,
+    *,
+    effective_net_window_tokens: int,
+    audit_mode: bool,
+    fanout: int,
+    slice_files: Sequence[str | Path] | None,
+    cwd: Path,
+) -> dict[str, Any]:
+    """调用 slice_budget 执行派单前双约束预算与目录通配符预检（带平铺部署回退保护）。"""
+    if slice_budget is not None:
+        return slice_budget.evaluate_slice_budget(
+            prompt,
+            effective_net_window_tokens=effective_net_window_tokens,
+            audit_mode=audit_mode,
+            fanout=fanout,
+            slice_files=slice_files,
+            cwd=cwd,
+        )
+    max_b = 122_880 if audit_mode else 245_760
+    max_tok = int(0.40 * effective_net_window_tokens)
+    wildcard_bad = False
+    chunks = [prompt] if prompt else []
+    for item in (slice_files or ()):
+        s = str(item or "").strip()
+        if not s or "*" in s or "?" in s or s.endswith(("/", "\\")):
+            wildcard_bad = True
+            break
+        p = Path(s)
+        rp = core.strip_win_extended_drive((p if p.is_absolute() else (cwd / p)).resolve())
+        if core.win_fs_path(rp).is_dir():
+            wildcard_bad = True
+            break
+        chunks.append(core.read_bounded_bytes(rp, max_b * 2).decode("utf-8", errors="replace"))
+    combined = core.sanitize_surrogates("\n".join(chunks))
+    raw_b = len(combined.encode("utf-8"))
+    asc_b = sum(1 for ch in combined if ord(ch) < 128)
+    est_tok = math.ceil((asc_b / 3.2 + (len(combined) - asc_b) * 1.15) * 1.35)
+    viol: str | None = None
+    if wildcard_bad:
+        viol = "directory_wildcard_forbidden"
+    elif raw_b > max_b:
+        viol = "audit_raw_utf8_bytes_cap" if audit_mode else "raw_utf8_bytes_cap"
+    elif est_tok > max_tok:
+        viol = "token_window_ratio_cap"
+    elif not (1 <= fanout <= 6):
+        viol = "parent_fanout_cap"
+    return {
+        "within_budget": viol is None,
+        "est_tokens": est_tok,
+        "raw_utf8_bytes": raw_b,
+        "max_tokens_allowed": max_tok,
+        "max_raw_utf8_bytes": max_b,
+        "fanout_ok": 1 <= fanout <= 6,
+        "receipt_bytes_ok": True,
+        "violated_constraint": viol,
+    }
 
 
 def _compute_receipt_verdict(
@@ -2470,16 +2847,29 @@ def _compute_receipt_verdict(
     error_code: str,
     verify_exit_code: int | None,
     final_text: str,
+    compaction_detected: bool = False,
 ) -> tuple[str, str | None]:
     rev_token: str | None = core.parse_terminal_verdict(final_text) if (eff_readonly and final_text) else None
+    if eff_readonly and compaction_detected and rev_token == "APPROVE":
+        rev_token = "NEEDS_EVIDENCE"
     if error_code in ("readonly_violation", "scope_violation"):
         return "rejected_scope_violation", rev_token
+    if error_code in ("slice_budget_exceeded", "directory_wildcard_forbidden"):
+        return "rejected_budget_exceeded", rev_token
     if error_code == "timeout":
         return "rejected_timeout", rev_token
     if error_code == "verify_failed" or (type(verify_exit_code) is int and verify_exit_code != 0):
         return "rejected_verify_failed", rev_token
     if error_code in _QUOTA_AUTH_ERROR_CODES:
         return "stopped_quota_or_auth", rev_token
+    if compaction_detected and exit_code == 5 and error_code in ("compaction_detected", "compaction_degraded", ""):
+        if eff_readonly:
+            if rev_token == "REJECT":
+                return "review_rejected", rev_token
+            return "needs_evidence", (rev_token or "NEEDS_EVIDENCE")
+        if verify_exit_code == 0:
+            return "verified_pending_review", None
+        return "pending_review", None
     if type(exit_code) is not int or exit_code != 0 or error_code:
         return "failed_process", rev_token
     if eff_readonly:
@@ -2511,6 +2901,9 @@ def _receipt_dir(cwd: Path) -> Path:
     return fallback
 
 
+_PROMPT_AT_WILDCARD_RE = re.compile(r"(?:^|[\s\"'`(])@[A-Za-z0-9_./\\-]*[*?][A-Za-z0-9_./\\*?\[\]-]*")
+
+
 def run_peer(
     *,
     target: str,
@@ -2529,8 +2922,12 @@ def run_peer(
     verify_cmd: str = "",
     allow_write: list[str] | tuple[str, ...] | None = None,
     isolated_candidate: bool = False,
+    slice_files: Sequence[str | Path] | None = None,
+    audit_mode: bool = False,
+    fanout: int = 1,
+    context_window_override: int = 0,
 ) -> tuple[int, dict[str, Any]]:
-    """执行跨端调用，将原始流与完整答复写入回执目录，返回 (exit_code, receipt_dict)。"""
+    """执行跨端调用，将原始流与完整答复写入回执目录，返回严格枚举化的 (exit_code, receipt_dict)。"""
     if "\x00" in (verify_cmd or ""):
         raise ValueError("无效的 --verify-cmd 参数")
     allow_write_globs = _normalize_allow_write_globs(allow_write)
@@ -2538,22 +2935,34 @@ def run_peer(
     display_verify_cmd = _redact_diagnostic_text(clean_verify_cmd, max_chars=512) if clean_verify_cmd else None
     canon = catalog.canonical_target(target)
     eff_headless, eff_readonly, eff_skills = apply_preset(preset, headless=headless, readonly=readonly, skills=skills)
+
+    def _reject_early(code: int, err_code: str, reason: str, extra: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {
+            "ok": False,
+            "error": err_code,
+            "reason": reason,
+            **(extra or {}),
+        }
+        verdict = "rejected_budget_exceeded" if code == 4 else "rejected_preflight"
+        return code, _ensure_receipt_contract(
+            body,
+            client=canon,
+            model=str((extra or {}).get("actual_model") or model or ""),
+            preset=preset,
+            status="rejected",
+            verdict=verdict,
+            exit_code=code,
+            process_exit_code=None,
+            error_code=err_code,
+        )
+
     if (isolated_candidate or allow_write_globs) and not eff_headless:
         raise ValueError("候选回滚与写入范围核验仅支持后台任务")
     if allow_write_globs and eff_readonly:
-        return 2, {
-            "ok": False,
-            "error": "invalid_arguments",
-            "error_code": "invalid_arguments",
-            "reason": "只读模式不允许指定 --allow-write 写入白名单",
-        }
+        return _reject_early(2, "invalid_arguments", "只读模式不允许指定 --allow-write 写入白名单")
     if clean_verify_cmd and (eff_readonly or not eff_headless):
-        return 2, {
-            "ok": False,
-            "error": "invalid_arguments",
-            "error_code": "invalid_arguments",
-            "reason": "前台交互模式不允许附加 --verify-cmd 自检命令" if not eff_headless else "只读模式不允许附加 --verify-cmd 自检命令",
-        }
+        msg = "前台交互模式不允许附加 --verify-cmd 自检命令" if not eff_headless else "只读模式不允许附加 --verify-cmd 自检命令"
+        return _reject_early(2, "invalid_arguments", msg)
     work_dir = core.strip_win_extended_drive(core.win_fs_path(cwd.expanduser()).resolve())
     if not core.is_safe_local_path(work_dir) or not core.win_fs_path(work_dir).is_dir():
         raise ValueError(f"工作目录不可用或不安全: {cwd}")
@@ -2563,7 +2972,7 @@ def run_peer(
         _parse_peer_depth(os.environ.get("CAE_HARNESS_DEPTH")),
     )
     if depth >= 1 and not dry_run:
-        return 2, {"ok": False, "error": "nested_peer_blocked", "reason": "跨端调用限单层，禁止嵌套递归"}
+        return _reject_early(2, "nested_peer_blocked", "跨端调用限单层，禁止嵌套递归")
 
     cli_installed = True
     if binary_override:
@@ -2573,7 +2982,7 @@ def run_peer(
         binfo = catalog.resolve_client_binary(canon)
         if not binfo["installed"] or not binfo["path"]:
             if not dry_run:
-                return 2, {"ok": False, "error": "binary_not_found", "reason": f"未发现本机 {canon} 可执行文件"}
+                return _reject_early(2, "binary_not_found", f"未发现本机 {canon} 可执行文件")
             cli_installed = False
             exe = canon
             cli_ver = ""
@@ -2584,12 +2993,7 @@ def run_peer(
     if canon == "opencode" and eff_headless and eff_readonly and (
         not catalog.resolve_opencode_config_dir().is_absolute() or os.environ.get("OPENCODE_CONFIG")
     ):
-        return 2, {
-            "ok": False,
-            "error": "readonly_config_unverified",
-            "error_code": "readonly_config_unverified",
-            "reason": "只读模式无法核对相对配置目录或额外配置来源",
-        }
+        return _reject_early(2, "readonly_config_unverified", "只读模式无法核对相对配置目录或额外配置来源")
 
     cc_snap = catalog.read_ccswitch_readonly() if canon in ("claude", "agy") else None
     auth_info = catalog.probe_auth_readiness(canon, cc_snapshot=cc_snap)
@@ -2660,11 +3064,19 @@ def run_peer(
         dsh_auth=effective_dsh_auth,
     )
 
+    eff_net_window = (
+        int(context_window_override)
+        if (type(context_window_override) is int and context_window_override > 0)
+        else catalog.resolve_effective_net_window(canon, resolved_model)
+    )
+
     if dry_run:
         dry_res: dict[str, Any] = {
             "ok": True,
             "dry_run": True,
+            "client": canon,
             "target": canon,
+            "model": resolved_model,
             "cli_installed": cli_installed,
             "cli_version": cli_ver,
             "preset": preset,
@@ -2673,6 +3085,7 @@ def run_peer(
             "skills": eff_skills,
             **model_info,
             "effort": resolved_effort,
+            "effective_net_window_tokens": eff_net_window,
             "auth_ready": auth_info["ready"] if canon != "opencode" else opencode_provider_ready,
             "auth_hint": auth_info["hint"],
             "verify_cmd": display_verify_cmd,
@@ -2706,38 +3119,71 @@ def run_peer(
 
     if canon == "opencode" and not opencode_provider_ready:
         prov_label = opencode_provider or "default"
-        return 2, {
-            "ok": False,
-            "error": "missing_credential",
-            "error_code": "missing_credential",
-            "target": canon,
-            "provider": opencode_provider or None,
-            **model_info,
-            "reason": f"OpenCode 供应商 {prov_label} 凭据未就绪（{auth_info['hint']}）",
-        }
+        return _reject_early(
+            2,
+            "missing_credential",
+            f"OpenCode 供应商 {prov_label} 凭据未就绪（{auth_info['hint']}）",
+            {"provider": opencode_provider or None, **model_info},
+        )
     if canon == "opencode" and eff_headless and eff_readonly and guard_issues:
-        return 2, {
-            "ok": False,
-            "error": "readonly_config_unverified",
-            "error_code": "readonly_config_unverified",
-            **model_info,
-            "readonly_config_issues": guard_issues,
-            "reason": "无法确认只读代理权限或外部工具停用配置，任务未启动",
-        }
+        return _reject_early(
+            2,
+            "readonly_config_unverified",
+            "无法确认只读代理权限或外部工具停用配置，任务未启动",
+            {"readonly_config_issues": guard_issues, **model_info},
+        )
 
     if not eff_headless:
         _validate_batch_argv(cmd, allow_dry_placeholder=False)
         env = dict(os.environ)
         env.update({"UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1", **oc_extra_env})
         subprocess.Popen(cmd, cwd=work_dir, env=env, start_new_session=(os.name != "nt"))
-        inter_res: dict[str, Any] = {"ok": True, "target": canon, "preset": preset, "launched_interactive": True, "cmd": cmd, **model_info}
+        inter_res: dict[str, Any] = {
+            "ok": True,
+            "client": canon,
+            "target": canon,
+            "model": resolved_model,
+            "preset": preset,
+            "launched_interactive": True,
+            "cmd": cmd,
+            **model_info,
+        }
         if canon == "opencode":
             inter_res["model_selector"] = oc_selector
             inter_res["opencode_env_overlay_keys"] = sorted(oc_extra_env.keys())
         return 0, inter_res
 
     if not prompt.strip():
-        return 2, {"ok": False, "error": "empty_prompt", "reason": "后台跨端调用必须提供非空指令"}
+        return _reject_early(2, "empty_prompt", "后台跨端调用必须提供非空指令", model_info)
+
+    if _PROMPT_AT_WILDCARD_RE.search(prompt):
+        return _reject_early(
+            4,
+            "directory_wildcard_forbidden",
+            "禁止在派单指令中使用目录或文件通配符注入，请显式列举目标文件白名单",
+            model_info,
+        )
+    try:
+        budget_check = _eval_slice_budget_check(
+            prompt,
+            effective_net_window_tokens=eff_net_window,
+            audit_mode=bool(audit_mode),
+            fanout=int(fanout),
+            slice_files=slice_files,
+            cwd=work_dir,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return _reject_early(2, "invalid_arguments", str(exc), model_info)
+    if not budget_check["within_budget"]:
+        viol_kind = str(budget_check.get("violated_constraint") or "slice_budget_exceeded")
+        b_err = "directory_wildcard_forbidden" if viol_kind == "directory_wildcard_forbidden" else "slice_budget_exceeded"
+        return _reject_early(
+            4,
+            b_err,
+            f"分片预检未通过 ({viol_kind}): est_tokens={budget_check['est_tokens']}/{budget_check['max_tokens_allowed']}, "
+            f"raw_utf8_bytes={budget_check['raw_utf8_bytes']}/{budget_check['max_raw_utf8_bytes']}",
+            {**model_info, "slice_budget": budget_check},
+        )
 
     tmp_dsh_dir: Path | None = None
     rid = uuid.uuid4().hex[:8]
@@ -2753,24 +3199,29 @@ def run_peer(
     snap_before = _git_worktree_snapshot(work_dir)
     git_root = _resolve_git_root(work_dir)
     if snap_before is None and (allow_write_globs or isolated_candidate or (eff_readonly and git_root is not None)):
-        return 2, {"ok": False, "error_code": "snapshot_unavailable", "reason": "无法核对初始 Git 工作区，任务未启动"}
+        return _reject_early(2, "snapshot_unavailable", "无法核对初始 Git 工作区，任务未启动", model_info)
     index_identity = None
     pre_dirty_backups = None
-    if isolated_candidate:
-        if git_root is not None and snap_before is not None:
-            index_identity = _index_identity(git_root)
-            pre_dirty_backups = _capture_dirty_file_backups(git_root, snap_before)
-        if index_identity is None or pre_dirty_backups is None:
-            return 2, {"ok": False, "error_code": "backup_unavailable", "reason": "无法确认候选版本、索引或完整备份，任务未启动"}
+    if git_root is not None and snap_before is not None and (isolated_candidate or allow_write_globs):
+        index_identity = _index_identity(git_root)
+        pre_dirty_backups = _capture_dirty_file_backups(git_root, snap_before)
+        if isolated_candidate and (index_identity is None or pre_dirty_backups is None):
+            return _reject_early(2, "backup_unavailable", "无法确认候选版本、索引或完整备份，任务未启动", model_info)
 
-    def rollback_if_exclusive(changes: list[str], current: _GitSnapshot) -> str:
-        if not isolated_candidate:
-            return "not_attempted_shared"
-        assert git_root is not None and snap_before is not None and pre_dirty_backups is not None
-        assert index_identity is not None
-        return _rollback_changed_files(
-            work_dir, git_root, changes, snap_before, current, pre_dirty_backups, index_identity,
-        )
+    def rollback_changes(all_changes: list[str], oos_changes: list[str], current: _GitSnapshot) -> str:
+        if isolated_candidate:
+            assert git_root is not None and snap_before is not None and pre_dirty_backups is not None
+            assert index_identity is not None
+            return _rollback_changed_files(
+                work_dir, git_root, all_changes, snap_before, current, pre_dirty_backups, index_identity,
+                expect_full_restore=True,
+            )
+        if allow_write_globs and oos_changes and git_root is not None and snap_before is not None and pre_dirty_backups is not None and index_identity is not None:
+            return _rollback_changed_files(
+                work_dir, git_root, oos_changes, snap_before, current, pre_dirty_backups, index_identity,
+                expect_full_restore=False,
+            )
+        return "not_attempted_shared"
     start_t = time.monotonic()
     supervisor_pid = os.getpid()
     raw_buf = _BoundedLineBuffer(_MAX_BUFFERED_STDOUT_BYTES)
@@ -2825,13 +3276,16 @@ def run_peer(
             started_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
             running_receipt = {
                 "schema_version": 3,
+                "client": canon,
+                "target": canon,
+                "model": resolved_model,
+                "preset": preset,
                 "status": "running",
                 "verdict": "running",
+                "review_decision_token": None,
                 "pid": supervisor_pid,
                 "receipt_id": rid,
                 "timestamp": started_iso,
-                "target": canon,
-                "preset": preset,
                 **model_info,
                 "isolated_candidate": isolated_candidate,
                 "duration_sec": None,
@@ -3018,15 +3472,11 @@ def run_peer(
                 _kill_and_reap(proc)
             failure = "launch_failed" if proc is None else "stream_failed"
             proc_code = 1
-        except (KeyboardInterrupt, _SignalInterrupt) as sig_exc:
+        except (KeyboardInterrupt, _SignalInterrupt):
             if proc is not None:
                 _kill_and_reap(proc)
-            if isinstance(sig_exc, _SignalInterrupt):
-                failure = "interrupted"
-                proc_code = (128 + sig_exc.signum) if sig_exc.signum > 0 else 143
-            else:
-                failure = "interrupted"
-                proc_code = 130
+            failure = "interrupted"
+            proc_code = 130
         finally:
             try:
                 _close_process_io(proc, in_thread, out_thread, err_thread)
@@ -3114,12 +3564,12 @@ def run_peer(
             error_detail = f"{error_detail} 工作区差异核对失败".strip()
         elif eff_readonly and changed_files:
             error_code = "readonly_violation"
-            rollback_status = rollback_if_exclusive(changed_files, snap_mid)
+            rollback_status = rollback_changes(changed_files, changed_files, snap_mid)
             ro_note = f"只读预设下检测到工作区文件变更 ({len(changed_files)}): {', '.join(changed_files[:6])}"
             error_detail = f"{error_detail} | {ro_note}" if error_detail else ro_note
         elif out_of_scope_files:
             error_code = "scope_violation"
-            rollback_status = rollback_if_exclusive(changed_files, snap_mid)
+            rollback_status = rollback_changes(changed_files or out_of_scope_files, out_of_scope_files, snap_mid)
             sc_note = f"检测到超出 --allow-write 白名单的文件变更 ({len(out_of_scope_files)}): {', '.join(out_of_scope_files[:6])}"
             error_detail = f"{error_detail} | {sc_note}" if error_detail else sc_note
         elif isolated_candidate and _index_identity(git_root) != index_identity:
@@ -3127,7 +3577,7 @@ def run_peer(
             rollback_status = "unavailable"
             error_detail = f"{error_detail} 候选版本或 Git 索引发生变化".strip()
         elif (timed_out or failure == "interrupted") and not eff_readonly and changed_files and (allow_write_globs or isolated_candidate):
-            rollback_status = rollback_if_exclusive(changed_files, snap_mid)
+            rollback_status = rollback_changes(changed_files, out_of_scope_files, snap_mid)
 
         if not error_code:
             if proc_code:
@@ -3138,14 +3588,19 @@ def run_peer(
                 error_code = "no_output"
             elif cleanup_status in ("failed", "missing_conversation_id", "missing_session_id"):
                 error_code = "cleanup_incomplete"
-        if error_code in _QUOTA_AUTH_ERROR_CODES or base_quota_err:
-            exit_code = 2
-        elif error_code == "scope_violation":
-            exit_code = 3
-        elif error_code == "readonly_violation":
-            exit_code = proc_code if proc_code not in (0, None) else 1
-        else:
-            exit_code = proc_code or int(bool(error_code))
+        if base_quota_err and not error_code:
+            error_code = base_quota_err
+
+        raw_rev_token = core.parse_terminal_verdict(final_text) if (eff_readonly and final_text) else None
+        if not error_code and compaction_detected:
+            error_code = "compaction_degraded" if (eff_readonly and raw_rev_token == "APPROVE") else "compaction_detected"
+
+        exit_code = _normalize_contract_exit_code(
+            timed_out=timed_out,
+            interrupted=(failure == "interrupted"),
+            error_code=error_code,
+            compaction_detected=compaction_detected,
+        )
 
         verify_fail_note = ""
         if (
@@ -3155,7 +3610,7 @@ def run_peer(
             and proc_code != 130
             and error_code not in ("readonly_violation", "scope_violation")
             and rollback_status == "not_required"
-            and ((not error_code and exit_code == 0) or (bool(changed_files) and not allow_write_globs))
+            and ((exit_code in (0, 5) and error_code in ("", "compaction_detected")) or (bool(changed_files) and not allow_write_globs))
         ):
             verify_env = dict(os.environ)
             verify_env.update({"UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1"})
@@ -3178,29 +3633,39 @@ def run_peer(
                         post_oos = _find_out_of_scope_files(changed_files, allow_write_globs)
                         if post_oos:
                             out_of_scope_files = post_oos
-                            rollback_status = rollback_if_exclusive(changed_files, snap_post_verify)
+                            rollback_status = rollback_changes(changed_files, post_oos, snap_post_verify)
                             error_code = "scope_violation"
                             exit_code = 3
                             pv_note = f"自检命令产生了超出 --allow-write 白名单的变更 ({len(post_oos)}): {', '.join(post_oos[:6])}"
                             error_detail = f"{error_detail} | {pv_note}" if error_detail else pv_note
                         elif isolated_candidate and _index_identity(git_root) != index_identity:
                             error_code = error_code or "candidate_changed"
-                            exit_code = exit_code or 1
+                            exit_code = _normalize_contract_exit_code(
+                                timed_out=timed_out,
+                                interrupted=(failure == "interrupted"),
+                                error_code=error_code,
+                                compaction_detected=compaction_detected,
+                            )
                             rollback_status = "unavailable"
                             error_detail = f"{error_detail} 自检后候选版本或 Git 索引发生变化".strip()
                         elif verify_exit_code is None and changed_files and (allow_write_globs or isolated_candidate):
-                            rollback_status = rollback_if_exclusive(changed_files, snap_post_verify)
+                            rollback_status = rollback_changes(changed_files, post_oos, snap_post_verify)
                     else:
                         changed_files = changed_files_count = None
                         error_code = error_code or "snapshot_unavailable"
-                        exit_code = exit_code or 1
+                        exit_code = _normalize_contract_exit_code(
+                            timed_out=timed_out,
+                            interrupted=(failure == "interrupted"),
+                            error_code=error_code,
+                            compaction_detected=compaction_detected,
+                        )
                         rollback_status = "unavailable"
                         error_detail = f"{error_detail} 自检后工作区差异核对失败".strip()
             if verify_exit_code != 0:
                 v_tag = f"[verify_failed rc={verify_exit_code}]"
                 v_note = f"{v_tag} {verify_out}".strip() if verify_out else v_tag
                 verify_fail_note = _redact_diagnostic_text(v_note, max_chars=260)
-                if not error_code and exit_code == 0:
+                if exit_code in (0, 5) and error_code in ("", "compaction_detected"):
                     exit_code = 1
                     error_code = "verify_failed"
                     error_detail = verify_fail_note
@@ -3218,7 +3683,7 @@ def run_peer(
             body_summary = redacted_head[:300] + ("..." if (len(redacted_head) > 300 or len(final_text) > 1024) else "")
             if verify_fail_note:
                 summary_text = f"[{error_code} | cleanup={cleanup_status}] {verify_fail_note[:220]} | {body_summary[:160]}"
-            elif error_code:
+            elif error_code and error_code not in ("compaction_detected", "compaction_degraded"):
                 summary_text = f"[{error_code} | cleanup={cleanup_status}] {body_summary}"
             else:
                 summary_text = body_summary
@@ -3239,32 +3704,30 @@ def run_peer(
             error_code=error_code,
             verify_exit_code=verify_exit_code,
             final_text=final_text,
+            compaction_detected=compaction_detected,
         )
         if eff_readonly and compaction_detected:
             if verdict == "review_approved":
                 verdict = "needs_evidence"
             peak_tag = str(peak_input_tokens) if type(peak_input_tokens) is int else "unknown"
-            compact_head = f"[COMPACTED peak_in={peak_tag} | 有损压缩风险:须主控按R6强复核或拆片重审]"
+            compact_head = f"[COMPACTED peak_in={peak_tag} | 发生上下文压缩:须主会话核对源码原文件行号或缩小分片重新审查]"
             summary_text = f"{compact_head} {summary_text}".strip()
         finished_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-        receipt: dict[str, Any] = {
+        raw_proc_rc = proc.returncode if proc is not None else None
+        receipt_body: dict[str, Any] = {
             **running_receipt,
             **model_info,
-            "status": "completed",
-            "verdict": verdict,
-            "review_decision_token": rev_token,
-            "review_decision_explicit": rev_token is not None,
+            "ok": exit_code == 0,
+            "raw_review_decision_token": raw_rev_token,
+            "review_decision_explicit": raw_rev_token is not None,
             "timestamp": finished_iso,
             "duration_sec": duration,
-            "exit_code": exit_code,
-            "process_exit_code": proc.returncode if proc is not None else None,
             "cleanup_status": cleanup_status,
             "stderr_line_count": stderr_buf.total_count,
-            "error_code": error_code or None,
             "timed_out": timed_out,
             "error_detail": error_detail or None,
-            "peak_input_tokens": peak_input_tokens,
-            "compaction_detected": compaction_detected,
+            "denied_actions": parsed["denied_actions"] or None,
+            "denied_tools": parsed["denied_tools"] or None,
             "changed_files": changed_files,
             "changed_files_count": changed_files_count,
             "out_of_scope_files": out_of_scope_files or None,
@@ -3274,6 +3737,20 @@ def run_peer(
             "verify_exit_code": verify_exit_code,
             "summary": summary_text,
         }
+        receipt = _ensure_receipt_contract(
+            receipt_body,
+            client=canon,
+            model=resolved_model,
+            preset=preset,
+            status="completed",
+            verdict=verdict,
+            exit_code=exit_code,
+            process_exit_code=raw_proc_rc,
+            error_code=error_code or None,
+            review_decision_token=rev_token,
+            compaction_detected=compaction_detected,
+            peak_input_tokens=peak_input_tokens,
+        )
         written_rcpt_path = _safe_write_terminal_receipt(json_path, receipt, work_dir=work_dir)
         receipt["receipt_file"] = str(written_rcpt_path)
         terminal_receipt_written = True
@@ -3281,39 +3758,27 @@ def run_peer(
             core.win_fs_path(running_json_path).unlink(missing_ok=True)
         _project_finished(work_dir, projection_name, receipt)
         return exit_code, {**receipt, "final_text": final_text}
-    except (KeyboardInterrupt, _SignalInterrupt) as outer_sig:
+    except (KeyboardInterrupt, _SignalInterrupt):
         aborted_by_interrupt = True
-        if isinstance(outer_sig, _SignalInterrupt):
-            aborted_sig_code = (128 + outer_sig.signum) if outer_sig.signum > 0 else 143
-        else:
-            aborted_sig_code = 130
+        aborted_sig_code = 130
         raise
     finally:
         if running_receipt_written and not terminal_receipt_written:
             fb_err = "interrupted" if (aborted_by_interrupt or failure == "interrupted") else "internal_error"
-            if fb_err == "interrupted":
-                fb_rc = (
-                    aborted_sig_code
-                    if aborted_sig_code is not None
-                    else (proc_code if proc_code not in (0, 1, None) else 130)
-                )
-            else:
-                fb_rc = 1
-            # 只保留已完成解析的审查意见。异常可能正是由解析器抛出，不能在收尾时重入。
+            fb_rc = 130 if fb_err == "interrupted" else 1
+            if error_code == "scope_violation":
+                fb_rc = 3
+            fb_peak, fb_compacted = _finalize_stream_telemetry(telemetry_state)
             _, token = _compute_receipt_verdict(
                 eff_readonly=eff_readonly, exit_code=fb_rc, error_code=fb_err,
                 verify_exit_code=verify_exit_code, final_text=final_text,
+                compaction_detected=fb_compacted,
             )
-            fb_peak, fb_compacted = _finalize_stream_telemetry(telemetry_state)
-            fallback_receipt: dict[str, Any] = {
+            fallback_body: dict[str, Any] = {
                 **running_receipt,
                 **model_info,
-                "status": "completed",
-                "verdict": "failed_process",
-                "review_decision_token": token,
+                "ok": False,
                 "review_decision_explicit": token is not None,
-                "peak_input_tokens": fb_peak,
-                "compaction_detected": fb_compacted,
                 "changed_files": changed_files,
                 "changed_files_count": changed_files_count,
                 "out_of_scope_files": out_of_scope_files or None,
@@ -3322,15 +3787,26 @@ def run_peer(
                 "verify_exit_code": verify_exit_code,
                 "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                 "duration_sec": round(time.monotonic() - start_t, 2),
-                "exit_code": fb_rc,
-                "process_exit_code": proc.returncode if proc is not None else None,
                 "cleanup_status": cleanup_status,
                 "stderr_line_count": stderr_buf.total_count,
-                "error_code": fb_err,
                 "timed_out": timed_out,
                 "error_detail": fb_err,
                 "summary": f"[{fb_err} | cleanup={cleanup_status}]",
             }
+            fallback_receipt = _ensure_receipt_contract(
+                fallback_body,
+                client=canon,
+                model=resolved_model,
+                preset=preset,
+                status="completed",
+                verdict="rejected_scope_violation" if error_code == "scope_violation" else "failed_process",
+                exit_code=fb_rc,
+                process_exit_code=proc.returncode if proc is not None else None,
+                error_code=error_code if error_code == "scope_violation" else fb_err,
+                review_decision_token=token,
+                compaction_detected=fb_compacted,
+                peak_input_tokens=fb_peak,
+            )
             with contextlib.suppress(OSError, ValueError):
                 _safe_write_terminal_receipt(json_path, fallback_receipt, work_dir=work_dir)
                 _project_finished(work_dir, projection_name, fallback_receipt)
@@ -3339,10 +3815,10 @@ def run_peer(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="五端轻量互调与零上下文临时选型卡")
+    p = argparse.ArgumentParser(description="五客户端跨端调用与离线临时选型卡")
     p.add_argument("--discover", action="store_true", help="探测五端 CLI、模型目录与只读凭据状态")
     p.add_argument("--json", action="store_true", help="以 JSON 输出 --discover 结果")
-    p.add_argument("--card", action="store_true", help="生成零上下文离线临时 HTML 选型卡（stdout <200 字节）")
+    p.add_argument("--card", action="store_true", help="生成离线临时 HTML 选型卡（标准输出小于 200 字节）")
     p.add_argument("--target", default="", help="目标端: agy | codex | claude | dsh | opencode")
     p.add_argument("--cwd", default=".", help="任务工作目录")
     p.add_argument("--preset", default="review", choices=tuple(PRESETS.keys()))
@@ -3352,8 +3828,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=0)
     p.add_argument("--dsh-auth", default="auto", choices=("auto", "native", "saved", "account"))
     p.add_argument("--verify-cmd", default="", help="可写跨端任务结束后在工作目录执行的确定性自检命令")
-    p.add_argument("--allow-write", action="append", default=[], help="可写模式下允许修改的相对路径通配模式（可重复指定），越界拒绝")
-    p.add_argument("--isolated-candidate", action="store_true", help="调用方确认独占隔离候选目录，允许在检测到违规时尝试回滚")
+    p.add_argument("--allow-write", action="append", default=[], help="可写模式下允许修改的相对路径通配模式（可重复指定），越界拒绝并回滚")
+    p.add_argument("--isolated-candidate", action="store_true", help="调用方确认独占隔离候选目录，允许在检测到违规时回滚全部工作树改动")
+    p.add_argument("--slice-file", dest="slice_files", action="append", default=[], help="待纳入窗口比例与字节上限预检的分片文件路径（禁目录与通配符）")
+    p.add_argument("--audit", action="store_true", help="启用独立审查体积上限模式（UTF-8 原始字节上限收紧至 120 KiB）")
+    p.add_argument("--fanout", type=int, default=1, help="主会话单轮并发子任务数（上限 6）")
+    p.add_argument("--context-window", type=int, default=0, help="可选显式指定目标模型净上下文窗口 Token 数")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--headless", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--readonly", action=argparse.BooleanOptionalAction, default=None)
@@ -3424,12 +3904,16 @@ def main(argv: list[str] | None = None) -> int:
             verify_cmd=args.verify_cmd,
             allow_write=args.allow_write,
             isolated_candidate=args.isolated_candidate,
+            slice_files=args.slice_files or None,
+            audit_mode=args.audit,
+            fanout=args.fanout,
+            context_window_override=args.context_window,
         )
     except (ValueError, OSError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2
-    except _SignalInterrupt as sig_exc:
-        return (128 + sig_exc.signum) if sig_exc.signum > 0 else 143
+    except (KeyboardInterrupt, _SignalInterrupt):
+        return 130
     finally:
         for sig_obj, prev_h in prev_signals.items():
             if callable(prev_h) or prev_h in (signal.SIG_DFL, signal.SIG_IGN):

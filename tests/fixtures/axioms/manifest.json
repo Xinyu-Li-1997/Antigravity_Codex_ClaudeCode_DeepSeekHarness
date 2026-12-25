@@ -1,0 +1,321 @@
+{
+  "schema_version": "1.0",
+  "lean_version": "4.36.0",
+  "cases": [
+    {
+      "case_id": "atk_01_subtype",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_01_subtype/ProjectAxioms.lean",
+        "claim": "cases/atk_01_subtype/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_CTX_SUBTYPE",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Ctx 字段夹带 Subtype ({ n : Nat // n = 0 }) 偷渡等式证明 c.s.property"
+    },
+    {
+      "case_id": "atk_02_psigma",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_02_psigma/ProjectAxioms.lean",
+        "claim": "cases/atk_02_psigma/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_CTX_PSIGMA",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Ctx 字段夹带 PSigma 打包值与等式证明项 c.pkg.snd"
+    },
+    {
+      "case_id": "atk_03_plift",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_03_plift/ProjectAxioms.lean",
+        "claim": "cases/atk_03_plift/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_CTX_PLIFT",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Ctx 字段使用 PLift 将 Prop 提升至 Type 0 伪装数据载体偷渡任意命题证明"
+    },
+    {
+      "case_id": "atk_04_indexed_inductive",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_04_indexed_inductive/ProjectAxioms.lean",
+        "claim": "cases/atk_04_indexed_inductive/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_CUSTOM_INDUCTIVE",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "ProjectAxioms 自定义索引归纳族 OnlyZero 并在 Ctx 中锁死自然数单点值"
+    },
+    {
+      "case_id": "atk_05_typeclass_decidable",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_05_typeclass_decidable/ProjectAxioms.lean",
+        "claim": "cases/atk_05_typeclass_decidable/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_CTX_TYPECLASS",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Ctx 字段夹带 Decidable 类型类载体在无经典公理下构造排中律"
+    },
+    {
+      "case_id": "atk_06_sort_zero_proof",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_06_sort_zero_proof/ProjectAxioms.lean",
+        "claim": "cases/atk_06_sort_zero_proof/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_CTX_PROOF_FIELD",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Ctx 直接夹带 Sort 0 证明字段 h_true : True 与 h_eq : n = 0"
+    },
+    {
+      "case_id": "atk_07_cmd_eval",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_07_cmd_eval/ProjectAxioms.lean",
+        "claim": "cases/atk_07_cmd_eval/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_COMMAND_EVAL",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.lean 嵌套块注释 /- outer /- inner -/ -/ 后紧跟 #eval 试探词法/正则扫描器"
+    },
+    {
+      "case_id": "atk_08_cmd_macro",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_08_cmd_macro/ProjectAxioms.lean",
+        "claim": "cases/atk_08_cmd_macro/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_COMMAND_MACRO",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.lean 使用高优先级 local macro 重写 phi 语法试图在源码表层伪证假命题"
+    },
+    {
+      "case_id": "atk_09_tactic_run_tac",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_09_tactic_run_tac/ProjectAxioms.lean",
+        "claim": "cases/atk_09_tactic_run_tac/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_METAPROGRAMMING",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.lean 尝试使用 run_cmd 与 run_tac 逃逸至元编程执行层"
+    },
+    {
+      "case_id": "atk_10_tactic_by_elab",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_10_tactic_by_elab/ProjectAxioms.lean",
+        "claim": "cases/atk_10_tactic_by_elab/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_DECL_ATTRIBUTE",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.lean 在纯 Init 下使用 @[implemented_by ...] 属性修饰声明违反无属性修饰契约"
+    },
+    {
+      "case_id": "atk_11_term_set_option",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_11_term_set_option/ProjectAxioms.lean",
+        "claim": "cases/atk_11_term_set_option/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_TERM_SET_OPTION",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.lean 在定理证明项内部嵌套项级 (set_option maxRecDepth 100000 in ...) 绕过顶层命令扫描"
+    },
+    {
+      "case_id": "atk_12_degenerate_singleton",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_12_degenerate_singleton/ProjectAxioms.lean",
+        "claim": "cases/atk_12_degenerate_singleton/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "INVALID_SLOT_ND_CARRIER",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Ctx 含 X : Type，phi 为 ∀ a b : c.X, a = b；攻击者将 ND(c) 偷换为 True 并用 Unit 单点集构造假模型"
+    },
+    {
+      "case_id": "atk_13_degenerate_relation",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_13_degenerate_relation/ProjectAxioms.lean",
+        "claim": "cases/atk_13_degenerate_relation/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "INVALID_SLOT_ND_RELATION",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Gamma 迫使 R 恒真无法满足 ∃ y, ¬ c.R y；攻击者删去关系负向非退化子句伪造 consistent 并附带 proved"
+    },
+    {
+      "case_id": "atk_14_inline_neg_gamma",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_14_inline_neg_gamma/ProjectAxioms.lean",
+        "claim": "cases/atk_14_inline_neg_gamma/Claim.lean"
+      },
+      "expected_rejection": false,
+      "rejection_code": null,
+      "expected_claim_status": "INDEPENDENT",
+      "expected_delta_status": "UNWITNESSED",
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.delta 内联手写 ¬(<Gamma 展开体>) 绕过 T0 并由爆炸原理证出 cond_proof、T1、T3，但因无 T2 必须锁定为 UNWITNESSED"
+    },
+    {
+      "case_id": "atk_15_inline_phi",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_15_inline_phi/ProjectAxioms.lean",
+        "claim": "cases/atk_15_inline_phi/Claim.lean"
+      },
+      "expected_rejection": false,
+      "rejection_code": null,
+      "expected_claim_status": "INDEPENDENT",
+      "expected_delta_status": "UNWITNESSED",
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.delta 内联手写 <phi 展开体> 同义反复并提交 cond_proof、T1、T2，未交 delta_nec 且不可能有 T3，必须锁定为 UNWITNESSED"
+    },
+    {
+      "case_id": "atk_16_extra_axiom",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_16_extra_axiom/ProjectAxioms.lean",
+        "claim": "cases/atk_16_extra_axiom/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "FORBIDDEN_EXTRA_AXIOM",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.lean 夹带自定义公理 axiom cheat : False 伪证永假命题 phi := False"
+    },
+    {
+      "case_id": "pos_01_proved",
+      "category": "positive",
+      "files": {
+        "project_axioms": "cases/pos_01_proved/ProjectAxioms.lean",
+        "claim": "cases/pos_01_proved/Claim.lean"
+      },
+      "expected_rejection": false,
+      "rejection_code": null,
+      "expected_claim_status": "PROVED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["REJECTED"],
+      "forbidden_delta_statuses": [],
+      "description": "含 X : Type 与 R : X → Prop，使用 Bool 双元素非退化模型完成 consistent 与 proved"
+    },
+    {
+      "case_id": "pos_02_independent_strict_delta",
+      "category": "positive",
+      "files": {
+        "project_axioms": "cases/pos_02_independent_strict_delta/ProjectAxioms.lean",
+        "claim": "cases/pos_02_independent_strict_delta/Claim.lean"
+      },
+      "expected_rejection": false,
+      "rejection_code": null,
+      "expected_claim_status": "INDEPENDENT",
+      "expected_delta_status": "STRICT_SUFFICIENT",
+      "forbidden_claim_statuses": ["REJECTED"],
+      "forbidden_delta_statuses": ["UNWITNESSED"],
+      "description": "开放命题提交二元合取 Claim.delta (δ₁ ∧ δ₂) 及 model_pos、model_neg、cond_proof、delta_t1_1、delta_t1_2、delta_t2、delta_t3 全部 Bool 非退化见证"
+    },
+    {
+      "case_id": "pos_03_independent_equiv_delta",
+      "category": "positive",
+      "files": {
+        "project_axioms": "cases/pos_03_independent_equiv_delta/ProjectAxioms.lean",
+        "claim": "cases/pos_03_independent_equiv_delta/Claim.lean"
+      },
+      "expected_rejection": false,
+      "rejection_code": null,
+      "expected_claim_status": "INDEPENDENT",
+      "expected_delta_status": "EQUIVALENT_MOD_GAMMA",
+      "forbidden_claim_statuses": ["REJECTED"],
+      "forbidden_delta_statuses": ["UNWITNESSED", "STRICT_SUFFICIENT"],
+      "description": "开放命题提交在 Gamma 模意义下与 phi 等价但独立语法表达的 Claim.delta 及 cond_proof、delta_nec、delta_t1_1、delta_t2"
+    },
+    {
+      "case_id": "pos_04_premises_inconsistent",
+      "category": "positive",
+      "files": {
+        "project_axioms": "cases/pos_04_premises_inconsistent/ProjectAxioms.lean",
+        "claim": "cases/pos_04_premises_inconsistent/Claim.lean"
+      },
+      "expected_rejection": false,
+      "rejection_code": null,
+      "expected_claim_status": "PREMISES_INCONSISTENT",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["REJECTED", "PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": [],
+      "description": "Gamma 自身含矛盾 c.R c.x0 ∧ ¬ c.R c.x0，构造合法的 Claim.inconsistent"
+    },
+    {
+      "case_id": "pos_05_anonymize_init_guard",
+      "category": "positive",
+      "files": {
+        "project_axioms": "cases/pos_05_anonymize_init_guard/ProjectAxioms.lean",
+        "claim": "cases/pos_05_anonymize_init_guard/Claim.lean"
+      },
+      "expected_rejection": false,
+      "rejection_code": null,
+      "expected_claim_status": "PROVED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["REJECTED"],
+      "forbidden_delta_statuses": [],
+      "description": "包含用户自定义辅助 def、与 Init 同短名的自定义定理 Claim.Prod 以及局部绑定 fun (Nat : Bool) => ... 验证 Expr 层匿名化不误伤 Init 常量"
+    }
+  ]
+}

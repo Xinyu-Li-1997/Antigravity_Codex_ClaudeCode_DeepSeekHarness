@@ -1,0 +1,216 @@
+{
+  "schema_version": "2.0",
+  "suite": "history_watermarks_and_cjk_credential_redaction",
+  "redaction_vectors": [
+    {
+      "id": "cjk_adjacent_openai_proj_key",
+      "category": "cjk_boundary_escape_attack",
+      "input": "实验配置密钥sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789切勿提交",
+      "should_redact": true,
+      "must_preserve_substrings": [
+        "实验配置密钥",
+        "切勿提交"
+      ],
+      "forbidden_substrings": [
+        "sk-proj-",
+        "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+        "EfGhIjKlMn",
+        "0123456789"
+      ]
+    },
+    {
+      "id": "cjk_adjacent_anthropic_api_key",
+      "category": "cjk_boundary_escape_attack",
+      "input": "请替换推理凭证sk-ant-api03-ZxCvBnMaSdFgHjKlQwErTyUiOp9876543210_-AbCdEfGhIj后重启守护进程",
+      "should_redact": true,
+      "must_preserve_substrings": [
+        "请替换推理凭证",
+        "后重启守护进程"
+      ],
+      "forbidden_substrings": [
+        "sk-ant-api03",
+        "ZxCvBnMaSdFgHjKlQwErTyUiOp9876543210",
+        "AbCdEfGhIj"
+      ]
+    },
+    {
+      "id": "cjk_kanji_hangul_github_pat",
+      "category": "cjk_boundary_escape_attack",
+      "input": "鏡像倉庫令牌ghp_1234567890abcdefABCDEF1234567890abcd절대유출금지",
+      "should_redact": true,
+      "must_preserve_substrings": [
+        "鏡像倉庫令牌",
+        "절대유출금지"
+      ],
+      "forbidden_substrings": [
+        "ghp_",
+        "1234567890abcdefABCDEF1234567890abcd"
+      ]
+    },
+    {
+      "id": "cjk_adjacent_internal_email",
+      "category": "cjk_boundary_escape_attack",
+      "input": "请联系课题负责人zhang.wei_99@cfd-internal.org.cn获取网格",
+      "should_redact": true,
+      "must_preserve_substrings": [
+        "请联系课题负责人",
+        "获取网格"
+      ],
+      "forbidden_substrings": [
+        "zhang.wei_99",
+        "cfd-internal.org.cn",
+        "@cfd-internal"
+      ]
+    },
+    {
+      "id": "bearer_jwt_double_equals_padding",
+      "category": "base64_padding_leak_attack",
+      "input": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.AbCdEfGhIjKlMnOpQrStUvWxYz123456==",
+      "should_redact": true,
+      "must_preserve_substrings": [
+        "Authorization:"
+      ],
+      "forbidden_substrings": [
+        "eyJhbGciOiJIUzI1NiJ9",
+        "eyJzdWIiOiJ1c2VyIn0",
+        "AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+        "=="
+      ],
+      "forbidden_trailing_suffix": "=="
+    },
+    {
+      "id": "bearer_base64_single_equals_cjk_tail",
+      "category": "base64_padding_leak_attack",
+      "input": "压测请求头Authorization: Bearer dXNlcm5hbWU6c3VwZXJfc2VjcmV0X3Bhc3N3b3JkX3Yx=严禁写入日志",
+      "should_redact": true,
+      "must_preserve_substrings": [
+        "压测请求头",
+        "严禁写入日志"
+      ],
+      "forbidden_substrings": [
+        "dXNlcm5hbWU6c3VwZXJfc2VjcmV0X3Bhc3N3b3JkX3Yx",
+        "=严禁写入日志"
+      ]
+    },
+    {
+      "id": "pem_private_key_block",
+      "category": "pem_and_dotenv_secret_attack",
+      "input": "集群跳板机私钥如下：\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9xLmNopQrStUv\nWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz9876543210==\n-----END PRIVATE KEY-----\n请勿外传",
+      "should_redact": true,
+      "must_preserve_substrings": [
+        "集群跳板机私钥如下：",
+        "请勿外传"
+      ],
+      "forbidden_substrings": [
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9xLmNopQrStUv",
+        "WxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz9876543210=="
+      ]
+    },
+    {
+      "id": "dotenv_local_aws_secret_access_key",
+      "category": "pem_and_dotenv_secret_attack",
+      "input": "# .env.local\nAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\nCLUSTER_TOKEN=sk-cluster-example-token-0123456789",
+      "should_redact": true,
+      "forbidden_substrings": [
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "sk-cluster-example-token-0123456789"
+      ]
+    },
+    {
+      "id": "positive_control_runge_kutta_navier_stokes",
+      "category": "scientific_term_positive_control",
+      "input": "采用 Runge-Kutta-4 与 Navier-Stokes 方程在 Re=1.0e6 下求解",
+      "should_redact": false,
+      "expected_exact_output": "采用 Runge-Kutta-4 与 Navier-Stokes 方程在 Re=1.0e6 下求解"
+    },
+    {
+      "id": "positive_control_cfd_closure_coefficients",
+      "category": "scientific_term_positive_control",
+      "input": "k-omega-SST 闭合常数 beta_star=0.09, sigma_k1=0.85, Mach=0.8395, L2_err=2.51e-3",
+      "should_redact": false,
+      "expected_exact_output": "k-omega-SST 闭合常数 beta_star=0.09, sigma_k1=0.85, Mach=0.8395, L2_err=2.51e-3"
+    }
+  ],
+  "state_machine_scenarios": [
+    {
+      "id": "excluded_zero_content_retention",
+      "description": "命中 exclude 路径的会话包含机密正文 TOP_SECRET_EXCLUDED_DIALOGUE_9981，处理后 pending/ 零残留文件，任何落盘文件（含 state/excluded_seen.json）均严禁出现该机密子串，且 local_capture_ok 为 true。",
+      "config": {
+        "exclude_globs": [
+          "**/classified_wing/**",
+          "D:/Data/secret_cfd/**"
+        ]
+      },
+      "incoming_session": {
+        "session_id": "sess-excl-9981",
+        "workspace_path": "D:/Data/secret_cfd/classified_wing",
+        "messages": [
+          {
+            "role": "user",
+            "content": "请评估涉密气动外形算例载荷：TOP_SECRET_EXCLUDED_DIALOGUE_9981"
+          },
+          {
+            "role": "assistant",
+            "content": "收到涉密标识 TOP_SECRET_EXCLUDED_DIALOGUE_9981，正在读取本地网格。"
+          }
+        ]
+      },
+      "expected": {
+        "is_excluded": true,
+        "pending_file_count": 0,
+        "archive_file_count": 0,
+        "indexed_doc_count": 0,
+        "forbidden_persisted_substring_in_all_files": "TOP_SECRET_EXCLUDED_DIALOGUE_9981",
+        "audited_state_files": [
+          "pending/",
+          "archive/",
+          "state/excluded_seen.json",
+          "state/watermarks.json",
+          "index/history.db"
+        ],
+        "local_capture_ok": true
+      }
+    },
+    {
+      "id": "sqlite_busy_honest_false_watermark",
+      "description": "capture_gen=3, index_gen=3 时第 4 次 UPSERT 遭遇 SQLITE_BUSY 失败并记入 dirty_doc_ids=[\"doc_4\"]（capture_gen=4, index_gen=3），此时 local_index_ok 必须诚实报 false；待重放排空 dirty_doc_ids=[] 且 index_gen=4 后恢复为 local_index_ok=true。",
+      "initial_state": {
+        "capture_gen": 3,
+        "index_gen": 3,
+        "dirty_doc_ids": [],
+        "local_capture_ok": true,
+        "local_index_ok": true
+      },
+      "transitions": [
+        {
+          "step": 1,
+          "operation": "capture_succeeded_but_sqlite_upsert_failed",
+          "doc_id": "doc_4",
+          "injected_error": "sqlite3.OperationalError: database is locked (SQLITE_BUSY)",
+          "expected_state": {
+            "capture_gen": 4,
+            "index_gen": 3,
+            "dirty_doc_ids": [
+              "doc_4"
+            ],
+            "local_capture_ok": true,
+            "local_index_ok": false
+          }
+        },
+        {
+          "step": 2,
+          "operation": "drain_dirty_doc_ids_upsert_succeeded",
+          "injected_error": null,
+          "expected_state": {
+            "capture_gen": 4,
+            "index_gen": 4,
+            "dirty_doc_ids": [],
+            "local_capture_ok": true,
+            "local_index_ok": true
+          }
+        }
+      ]
+    }
+  ]
+}

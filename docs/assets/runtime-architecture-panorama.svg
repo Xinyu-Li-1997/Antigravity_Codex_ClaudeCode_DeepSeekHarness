@@ -1,136 +1,167 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 638" role="img" aria-label="单仓双域架构与五端分发拓扑">
-<style>
-  :root {
-    --bg: #f8fafc;
-    --card: #ffffff;
-    --sub: #f1f5f9;
-    --border: #cbd5e1;
-    --fg: #0f172a;
-    --muted: #475569;
-    --blue: #1d4ed8;
-    --blue-bg: #dbeafe;
-    --green: #15803d;
-    --green-bg: #dcfce7;
-    --amber: #b45309;
-    --amber-bg: #fef3c7;
-    --purple: #6d28d9;
-    --purple-bg: #ede9fe;
-    --line: #64748b;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0e141b;
-      --card: #151d27;
-      --sub: #1b2532;
-      --border: #2a3748;
-      --fg: #e7edf4;
-      --muted: #9aa9bc;
-      --blue: #60a5fa;
-      --blue-bg: #172554;
-      --green: #4ade80;
-      --green-bg: #052e16;
-      --amber: #fbbf24;
-      --amber-bg: #451a03;
-      --purple: #c084fc;
-      --purple-bg: #3b0764;
-      --line: #94a3b8;
-    }
-  }
-  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; fill: var(--fg); }
-  .title { font-size: 18px; font-weight: 700; }
-  .h2 { font-size: 14px; font-weight: 700; }
-  .body { font-size: 11.5px; fill: var(--muted); }
-  .body12 { font-size: 12px; fill: var(--muted); }
-  .mono { font-size: 11.5px; fill: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .kpi { font-size: 12.5px; font-weight: 600; fill: var(--blue); }
-  .badge { font-size: 11px; font-weight: 600; fill: var(--muted); }
-</style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" role="img" aria-label="多客户端研发配置、形式化前提核验与构造性计算验证流程（V8.0.0）">
 <defs>
-  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--line)"/>
-  </marker>
+<style type="text/css">
+text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
+.bg { fill: #0b1120; }
+.card { fill: #111827; stroke: #263249; stroke-width: 1.5; rx: 8; }
+.card-dist { fill: #111827; stroke: #10b981; stroke-width: 1.5; rx: 8; }
+.card-flow { fill: #111827; stroke: #38bdf8; stroke-width: 1.5; rx: 8; }
+.card-l0 { fill: #111827; stroke: #64748b; stroke-width: 1.5; rx: 8; }
+.card-src { fill: #172033; stroke: #3b82f6; stroke-width: 1.4; rx: 6; }
+.card-cl { fill: #172033; stroke: #10b981; stroke-width: 1.2; rx: 6; }
+.card-stage { fill: #172033; stroke: #38bdf8; stroke-width: 1.2; rx: 6; }
+.card-sci { fill: #172033; stroke: #a855f7; stroke-width: 1.5; stroke-dasharray: 5 3; rx: 6; }
+.pill { fill: #172033; stroke: #334155; stroke-width: 1; rx: 6; }
+.hdr { fill: #f1f5f9; font-size: 18px; font-weight: 700; }
+.sec-green { fill: #34d399; font-size: 13px; font-weight: 700; }
+.sec-cyan { fill: #38bdf8; font-size: 13px; font-weight: 700; }
+.sec-slate { fill: #e2e8f0; font-size: 13px; font-weight: 700; }
+.subhdr-blue { fill: #60a5fa; font-size: 12px; font-weight: 700; }
+.subhdr-green { fill: #34d399; font-size: 11px; font-weight: 700; }
+.subhdr-cyan { fill: #38bdf8; font-size: 11px; font-weight: 700; }
+.subhdr-purple { fill: #c084fc; font-size: 11px; font-weight: 700; }
+.body { fill: #cbd5e1; font-size: 11px; }
+.body-src { fill: #cbd5e1; font-size: 10.5px; }
+.body-sm { fill: #cbd5e1; font-size: 10px; }
+.muted { fill: #94a3b8; font-size: 11px; }
+.muted-sm { fill: #94a3b8; font-size: 10.5px; }
+.ok { fill: #6ee7b7; font-size: 10.5px; font-weight: 600; }
+.ok-sm { fill: #6ee7b7; font-size: 8.6px; font-weight: 600; }
+.badge-sm { fill: #d8b4fe; font-size: 8.6px; font-weight: 600; }
+.arr-lbl { fill: #7dd3fc; font-size: 10px; font-weight: 600; }
+.mono { fill: #94a3b8; font-size: 10.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+<marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+</marker>
+<marker id="arr-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+</marker>
+<marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+</marker>
+<marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M 0 1 L 10 5 L 0 9 z" fill="#a855f7"/>
+</marker>
 </defs>
-<rect width="1200" height="638" rx="12" fill="var(--bg)"/>
-
-<rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="52" class="title">单仓双域架构与五端分发拓扑（Python 3.14+ 标准库 · V7.0.0）</text>
-<rect x="744" y="30" width="416" height="32" rx="8" fill="var(--blue-bg)"/>
-<text x="952" y="51" text-anchor="middle" class="kpi">31 Python 模块 · 5 受管技能 · 8 项总控规范</text>
-
-<rect x="24" y="92" width="536" height="156" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
-<rect x="24" y="92" width="536" height="34" rx="10" fill="var(--blue-bg)"/>
-<text x="40" y="114" class="h2">L3 顶层装配与单向总控（install.py + 6 模块）</text>
-<text x="40" y="150" class="body12">核心模块: charter_check · deploy · evolve</text>
-<text x="40" y="176" class="body12">总控全貌: probe · render · runtime_panorama</text>
-<text x="40" y="202" class="body12">渲染矩阵: 5 端 × 2 平台 × 2 模式 = 20 组合</text>
-<text x="40" y="228" class="body12">总控核验: 8 项基本规范 ｜ 4 大命令行入口</text>
-
-<rect x="584" y="92" width="592" height="156" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
-<rect x="584" y="92" width="592" height="34" rx="10" fill="var(--green-bg)"/>
-<text x="600" y="114" class="h2">五客户端对称分发（完整 5 技能 ｜ 仅运行域 2 技能）</text>
-<rect x="600" y="138" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="737" y="156" text-anchor="middle" class="body">antigravity: 3钩子 · 4卡片 · 75项</text>
-<rect x="886" y="138" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="1023" y="156" text-anchor="middle" class="body">codex: 4钩子 · 4卡片 · 69项</text>
-<rect x="600" y="174" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="737" y="192" text-anchor="middle" class="body">claude: 4钩子 · 4卡片 · 73项</text>
-<rect x="886" y="174" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="1023" y="192" text-anchor="middle" class="body">dsh: 0钩子 · 原生沙箱 · 57项</text>
-<rect x="600" y="210" width="560" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="880" y="228" text-anchor="middle" class="body">opencode: 0钩子 · 声明式权限 opencode.json · 4卡片 · 5命令 · 68项</text>
-
-<line x1="160" y1="248" x2="160" y2="292" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 300 248 L 300 270 L 453 270 L 453 292" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 440 248 L 440 264 L 746 264 L 746 292" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 520 248 L 520 258 L 1039 258 L 1039 292" fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr)"/>
-<rect x="772" y="250" width="214" height="18" rx="5" fill="var(--bg)"/>
-<text x="879" y="263" text-anchor="middle" class="badge">文件打包与子进程核验（零导入）</text>
-
-<rect x="24" y="294" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
-<rect x="24" y="294" width="273" height="34" rx="10" fill="var(--blue-bg)"/>
-<text x="40" y="316" class="h2">L1 runtime/l1_continuity</text>
-<text x="40" y="350" class="body">模块数: 4 ｜ 域: 运行域</text>
-<text x="40" y="375" class="body">uguard_hook · transcript</text>
-<text x="40" y="400" class="body">recovery · handoff</text>
-<text x="40" y="425" class="body">原话记录 · 压缩静默恢复</text>
-<text x="40" y="450" class="body">无工具拦截 · 单次续接</text>
-
-<rect x="317" y="294" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
-<rect x="317" y="294" width="273" height="34" rx="10" fill="var(--green-bg)"/>
-<text x="333" y="316" class="h2">独立 runtime/history</text>
-<text x="333" y="350" class="body">模块数: 5 ｜ 技能: cae-history</text>
-<text x="333" y="375" class="body">cae_history · history_core</text>
-<text x="333" y="400" class="body">transcript_events (+2)</text>
-<text x="333" y="425" class="body">子命令: 11 项（含只读 since）</text>
-<text x="333" y="450" class="body">五端会话归档 · 本机 SQLite FTS5</text>
-
-<rect x="610" y="294" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--amber)" stroke-width="1.5"/>
-<rect x="610" y="294" width="273" height="34" rx="10" fill="var(--amber-bg)"/>
-<text x="626" y="316" class="h2">L2 runtime/l2_interop</text>
-<text x="626" y="350" class="body">模块数: 3 ｜ 技能: cae-interop</text>
-<text x="626" y="375" class="body">peer_agent · catalog</text>
-<text x="626" y="400" class="body">select_card</text>
-<text x="626" y="425" class="body">预设: 4 档 ｜ --card &lt;200B</text>
-<text x="626" y="450" class="body">五端只读探测 · 进程树回收</text>
-
-<rect x="903" y="294" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--purple)" stroke-width="1.5" stroke-dasharray="5 3"/>
-<rect x="903" y="294" width="273" height="34" rx="10" fill="var(--purple-bg)"/>
-<text x="919" y="316" class="h2">科研 runtime/axioms</text>
-<text x="919" y="350" class="body">模块数: 11 ｜ 技能: cae-axioms</text>
-<text x="919" y="375" class="body">cae_axioms · lexicon_engine</text>
-<text x="919" y="400" class="body">sequent_engine · panorama (+7)</text>
-<text x="919" y="425" class="body">子命令: 13 项 ｜ Lean 4.36.0</text>
-<text x="919" y="450" class="body">仅依赖 L0 和标准库</text>
-
-<line x1="160" y1="472" x2="160" y2="512" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<line x1="453" y1="472" x2="453" y2="512" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<line x1="746" y1="472" x2="746" y2="512" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<line x1="1039" y1="472" x2="1039" y2="512" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-
-<rect x="24" y="514" width="1152" height="72" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.5"/>
-<text x="42" y="542" class="h2">L0 runtime/l0_core（1 模块 · 仅依赖 Python 3.14+ 标准库，全仓统一基础原语）</text>
-<text x="42" y="568" class="body12">公开原语 (23 项): strip_win_extended_drive · win_fs_path · ensure_utf8_stdio · sanitize_surrogates · is_reparse_or_link · is_safe_local_path</text>
-
-<rect x="24" y="598" width="1152" height="26" rx="6" fill="var(--sub)"/>
-<text x="600" y="615" text-anchor="middle" class="mono">导出核对 · install.py --export-panorama --check 离线查询 · docs/assets/runtime-architecture-panorama.html</text>
+<rect class="bg" x="0" y="0" width="1200" height="740"/>
+<rect class="card" x="24" y="14" width="1152" height="56"/>
+<text class="hdr" x="40" y="38">多客户端研发配置、形式化前提核验与构造性计算验证流程（V8.0.0）</text>
+<text class="muted" x="40" y="58">Python 3.14+ 纯标准库运行 · 形式化核验配套 Lean 4.36.0 Init · 常驻规则不超过 2560 字节 · 升级卸载完整保留用户配置</text>
+<rect class="card-dist" x="24" y="82" width="1152" height="194"/>
+<text class="sec-green" x="40" y="100">一、五客户端对称配置分发（统一配置安装器适配 Windows、Linux 与 Linux 子系统（WSL），零自定义命令冲突）</text>
+<rect class="card-src" x="40" y="126" width="224" height="138"/>
+<text class="subhdr-blue" x="50" y="145">统一配置源与安装器</text>
+<line x1="50" y1="152" x2="254" y2="152" stroke="#263249" stroke-width="1"/>
+<text class="body-src" x="50" y="170">按端裁剪规则（20 组合）</text>
+<text class="body-src" x="50" y="190">完整模式分发 5 项技能</text>
+<text class="body-src" x="50" y="210">精简模式仅装运行期 2 项</text>
+<text class="body-src" x="50" y="230">按路径与哈希清理旧版文件</text>
+<text class="body-src" x="50" y="250">不改写用户私密配置与笔记</text>
+<path d="M 264 195 L 338 195 L 338 111 L 1083 111" fill="none" stroke="#10b981" stroke-width="1.6"/>
+<text class="ok" x="301" y="186" text-anchor="middle">对称分发</text>
+<line x1="427" y1="111" x2="427" y2="124" stroke="#10b981" stroke-width="1.6" marker-end="url(#arr-green)"/>
+<rect class="card-cl" x="350" y="126" width="154" height="138"/>
+<text class="subhdr-green" x="358" y="145">Antigravity</text>
+<line x1="358" y1="152" x2="496" y2="152" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="358" y="170">独立插件目录部署</text>
+<text class="body-sm" x="358" y="190">受管规则与 5 项技能</text>
+<text class="body-sm" x="358" y="210">4 张隔离只读子代理</text>
+<text class="body-sm" x="358" y="230">3 事件非阻塞恢复钩子</text>
+<text class="body-sm" x="358" y="250">宿主全局配置零改动</text>
+<line x1="591" y1="111" x2="591" y2="124" stroke="#10b981" stroke-width="1.6" marker-end="url(#arr-green)"/>
+<rect class="card-cl" x="514" y="126" width="154" height="138"/>
+<text class="subhdr-green" x="522" y="145">Codex</text>
+<line x1="522" y1="152" x2="660" y2="152" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="522" y="170">受管区段非破坏合并</text>
+<text class="body-sm" x="522" y="190">受管规则与 5 项技能</text>
+<text class="body-sm" x="522" y="210">4 张只读沙箱子代理</text>
+<text class="body-sm" x="522" y="230">3 事件非阻塞恢复钩子</text>
+<text class="body-sm" x="522" y="250">继承父模型不固定型号</text>
+<line x1="755" y1="111" x2="755" y2="124" stroke="#10b981" stroke-width="1.6" marker-end="url(#arr-green)"/>
+<rect class="card-cl" x="678" y="126" width="154" height="138"/>
+<text class="subhdr-green" x="686" y="145">Claude Code</text>
+<line x1="686" y1="152" x2="824" y2="152" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="686" y="170">跨平台命令转义兼容</text>
+<text class="body-sm" x="686" y="190">受管规则与 5 项技能</text>
+<text class="body-sm" x="686" y="210">4 张禁写禁网只读角色</text>
+<text class="body-sm" x="686" y="230">3 事件非阻塞恢复钩子</text>
+<text class="body-sm" x="686" y="250">保留供应商与个人钩子</text>
+<line x1="919" y1="111" x2="919" y2="124" stroke="#10b981" stroke-width="1.6" marker-end="url(#arr-green)"/>
+<rect class="card-cl" x="842" y="126" width="154" height="138"/>
+<text class="subhdr-green" x="850" y="145">DeepSeek Harness</text>
+<line x1="850" y1="152" x2="988" y2="152" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="850" y="170">依托原生压缩与代理</text>
+<text class="body-sm" x="850" y="190">受管规则与 5 项技能</text>
+<text class="body-sm" x="850" y="210">使用内置只读子代理</text>
+<text class="body-sm" x="850" y="230">无需外部钩子或卡片</text>
+<text class="body-sm" x="850" y="250">原生文件沙箱隔离执行</text>
+<line x1="1083" y1="111" x2="1083" y2="124" stroke="#10b981" stroke-width="1.6" marker-end="url(#arr-green)"/>
+<rect class="card-cl" x="1006" y="126" width="154" height="138"/>
+<text class="subhdr-green" x="1014" y="145">OpenCode</text>
+<line x1="1014" y1="152" x2="1152" y2="152" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="1014" y="170">声明式权限与归属表</text>
+<text class="body-sm" x="1014" y="190">受管规则与 5 项技能</text>
+<text class="body-sm" x="1014" y="210">4 张权限隔离只读角色</text>
+<text class="body-sm" x="1014" y="230">自动压缩与单层子代理</text>
+<text class="body-sm" x="1014" y="250">卸载仅回退受管新增项</text>
+<line x1="600" y1="276" x2="600" y2="311" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+<rect class="pill" x="616" y="284" width="396" height="22"/>
+<text class="ok" x="814" y="299" text-anchor="middle">任一客户端独立主持课题 · 原生 /plan 配合 5 项技能</text>
+<rect class="card-flow" x="24" y="314" width="1152" height="266"/>
+<text class="sec-cyan" x="40" y="336">二、通用课题四阶段研发与核验流程（非阻塞恢复、输入体积限域、逐行核对原文件）</text>
+<rect class="card-stage" x="40" y="350" width="240" height="184"/>
+<text class="subhdr-cyan" x="48" y="370">1. 问题定义与课题基准</text>
+<text class="ok-sm" x="48" y="389">原生 /plan 与课题基准文件</text>
+<line x1="48" y1="397" x2="272" y2="397" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="48" y="416">一、研究命题与前提假设</text>
+<text class="body-sm" x="48" y="440">二、当前数据批次与基准文件索引</text>
+<text class="body-sm" x="48" y="464">三、工作表示、实现约定与适用边界</text>
+<text class="body-sm" x="48" y="488">四、已否决方案与待抽提反例</text>
+<text class="body-sm" x="48" y="512">未定参数保持开放，分离实现与原命题</text>
+<rect class="card-stage" x="332" y="350" width="240" height="184"/>
+<text class="subhdr-cyan" x="340" y="370">2. 分片开发与无先验审查</text>
+<text class="ok-sm" x="340" y="389">cae-interop 与 readonly-clean</text>
+<line x1="340" y1="397" x2="564" y2="397" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="340" y="416">先构造最小失败反例再改源码</text>
+<text class="body-sm" x="340" y="440">窗口&lt;=40%，限 240 或 120 KiB</text>
+<text class="body-sm" x="340" y="464">跨端调用实时核对本机可用模型</text>
+<text class="body-sm" x="340" y="488">越界写入自动回滚并清未跟踪项</text>
+<text class="body-sm" x="340" y="512">逐处核对源码原文件行号后采纳</text>
+<rect class="card-sci" x="624" y="350" width="240" height="184"/>
+<text class="subhdr-purple" x="632" y="370">3. 形式溯源、计算验证与写作</text>
+<text class="badge-sm" x="632" y="389">cae-axioms · numerical · writing</text>
+<line x1="632" y1="397" x2="856" y2="397" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="632" y="416">Lean 4.36.0 沙盒重编与内核重放</text>
+<text class="body-sm" x="632" y="440">原坐标独立终验与证据独立性定界</text>
+<text class="body-sm" x="632" y="464">全周期资源计量与按需附加结构检验</text>
+<text class="body-sm" x="632" y="488">写作：唯一批次核定与按证据签发</text>
+<text class="body-sm" x="632" y="512">形式核验仅依赖安全底座、零互导</text>
+<rect class="card-stage" x="916" y="350" width="244" height="184"/>
+<text class="subhdr-cyan" x="924" y="370">4. 会话归档检索与压缩恢复</text>
+<text class="ok-sm" x="924" y="389">非阻塞钩子与 cae-history</text>
+<line x1="924" y1="397" x2="1152" y2="397" stroke="#263249" stroke-width="1"/>
+<text class="body-sm" x="924" y="416">三端钩子或手动触发异步脱敏归档</text>
+<text class="body-sm" x="924" y="440">采集、索引与可选云盘独立状态</text>
+<text class="body-sm" x="924" y="464">按时间窗与课题目录倒序游标查询</text>
+<text class="body-sm" x="924" y="488">上下文压缩自动恢复原话与回执</text>
+<text class="body-sm" x="924" y="512">排除目录零正文留存、无外部写锁</text>
+<line x1="280" y1="442" x2="330" y2="442" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+<text class="arr-lbl" x="306" y="433" text-anchor="middle">限域切分</text>
+<line x1="572" y1="442" x2="622" y2="442" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+<text class="arr-lbl" x="598" y="433" text-anchor="middle">独立核验</text>
+<line x1="864" y1="442" x2="914" y2="442" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+<text class="arr-lbl" x="890" y="433" text-anchor="middle">脱敏归档</text>
+<path d="M 1038 534 L 1038 562 L 160 562 L 160 537" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arr-slate)"/>
+<rect class="pill" x="360" y="551" width="480" height="22"/>
+<text class="muted-sm" x="600" y="566" text-anchor="middle">阶段节点按需检索历史记录与审查回执，更新课题基准文件进入下一批次</text>
+<line x1="320" y1="580" x2="320" y2="599" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+<line x1="880" y1="580" x2="880" y2="599" stroke="#a855f7" stroke-width="1.8" stroke-dasharray="4 2" marker-end="url(#arr-purple)"/>
+<text class="muted-sm" x="600" y="595" text-anchor="middle">运行期模块与形式核验模块单向向下依赖共用安全底座（零反向导入）</text>
+<rect class="card-l0" x="24" y="602" width="1152" height="84"/>
+<text class="sec-slate" x="40" y="624">三、共用安全底座与单向依赖边界（Python 3.14+ 纯标准库，运行期模块与形式核验模块单向向下依赖共用安全底座）</text>
+<text class="body" x="40" y="648">路径与并发安全：拦截重解析点与尾点越界路径 · 同目录临时文件原子替换 · 文件锁二次身份复核 · 只读临时快照读取外部 SQLite</text>
+<text class="muted" x="40" y="670">结构与自动校验：六包平铺无环单向导入、运行期与形式核验模块零交叉导入 · 总纲核验自动执行沙盒部署、抽象语法树（AST）检查与回归测试</text>
+<rect class="pill" x="24" y="698" width="1152" height="28"/>
+<text class="mono" x="600" y="716" text-anchor="middle">图件核对: python3.14 -B -X utf8 install.py --export-panorama --check   |   总纲核验: python3.14 -B -X utf8 install.py --verify-charter</text>
 </svg>

@@ -46,17 +46,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="只读预演，不写入宿主机配置")
     p.add_argument("--yes", action="store_true", help="跳过交互确认直接执行")
     p.add_argument("--skip-test", action="store_true", help="跳过安装前离线自测")
-    p.add_argument("--runtime-only", action="store_true", help="仅安装运行域（规则、钩子、cae-interop 与 cae-history），跳过 cae-writing、cae-numerical 与 cae-axioms")
+    p.add_argument("--runtime-only", action="store_true", help="仅安装运行期配置（规则、钩子、cae-interop 与 cae-history），跳过 cae-axioms、cae-numerical 与 cae-writing")
     p.add_argument("--no-zotero", action="store_true", help="跳过 Zotero MCP 自动探测补齐")
     p.add_argument("--probe-apps", action="store_true", help="只读探测五端 CLI、CC Switch 与 Zotero MCP 状态并输出 JSON")
-    p.add_argument("--audit-upgrade", action="store_true", help="只读核对五端受管文件差异与旧资产残留并输出 JSON")
-    p.add_argument("--full-scan", action="store_true", help="只读全量核查五端载体、公开最新版本、CC Switch 诊断、更新适配与全 LLM 模型建议")
+    p.add_argument("--audit-upgrade", action="store_true", help="只读核对五端受管文件差异与历史遗留文件并输出 JSON")
+    p.add_argument("--full-scan", action="store_true", help="只读全面检查五端安装状态、公开最新版本、CC Switch 配置、更新适配与模型建议")
     p.add_argument("--offline", action="store_true", help="配合 --full-scan 使用：跳过联网查询，仅核对本机与仓库基线")
     p.add_argument("--local-only", action="store_true", help="仅在当前宿主侧执行（适用于安装、卸载、--audit-upgrade 与 --full-scan），不跨侧联动 WSL")
-    p.add_argument("--verify-charter", action="store_true", help="运行单向总控核验器，校验 CHARTER.md 规定的八项基本规范")
-    p.add_argument("--export-panorama", action="store_true", help="单源导出或校验运行域与全仓架构离线 HTML 及极简结构 SVG 视图")
-    p.add_argument("--check", action="store_true", help="配合 --export-panorama 使用：仅核对现有全貌 HTML 与 SVG 是否与单源内省一致")
-    p.add_argument("--panorama-output", default="", help="配合 --export-panorama 使用：可选指定单个 .html 或 .svg 输出路径")
+    p.add_argument("--verify-charter", action="store_true", help="运行仓库规范核验脚本，检查 CHARTER.md 规定的八项基本规范")
+    p.add_argument("--export-panorama", action="store_true", help="导出或核对架构流程图与形式核验流程图两张静态 SVG")
+    p.add_argument("--check", action="store_true", help="配合 --export-panorama 使用：仅核对现有静态 SVG 是否与生成脚本一致")
+    p.add_argument("--panorama-output", default="", help="配合 --export-panorama 使用：可选指定架构流程图 .svg 的输出路径")
     p.add_argument("--uninstall", action="store_true", help="精确卸载受管文件与受管规则区段（保留区段外自定义规则与 fleet_profile.local.json）")
     p.add_argument("--target-dir", default="", help="Antigravity 插件安装目录（默认 ~/.gemini/config/plugins/user-guard）")
     p.add_argument("--codex-home", default="", help="Codex 配置目录（默认 ~/.codex）")
@@ -132,9 +132,9 @@ def _wsl_options(args: argparse.Namespace) -> list[str]:
     expanded = deploy.expand_apps(args.app)
     norm_app = "all" if tuple(expanded) == deploy.ALL_CLIENTS else ",".join(expanded)
     flags = ["--app", norm_app, "--local-only"]
-    if args.runtime_only:
+    if args.runtime_only and not args.uninstall:
         flags.append("--runtime-only")
-    if args.no_zotero:
+    if args.no_zotero and not args.uninstall:
         flags.append("--no-zotero")
     return flags
 
@@ -183,67 +183,58 @@ def _main(argv: list[str] | None = None) -> int:
     if args.export_panorama:
         raw_out = str(args.panorama_output or "").strip()
         if raw_out:
-            out_path = Path(raw_out)
-            is_svg = raw_out.lower().endswith(".svg")
-            rendered = (
-                runtime_panorama.render_runtime_panorama_svg(REPO_ROOT)
-                if is_svg
-                else runtime_panorama.render_runtime_panorama_html(REPO_ROOT)
+            res = runtime_panorama.export_or_check_panorama_svg(
+                Path(raw_out),
+                repo=REPO_ROOT,
+                check=bool(args.check),
             )
-            if args.check:
-                ok = (
-                    out_path.is_file()
-                    and out_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered.replace("\r\n", "\n")
-                )
-                print(json.dumps({"ok": ok, "output": str(out_path), "mode": "check"}, ensure_ascii=False))
-                return 0 if ok else 1
-            core.atomic_write_text(out_path, rendered)
-            print(json.dumps({"ok": True, "output": str(out_path), "bytes": len(rendered.encode("utf-8"))}, ensure_ascii=False))
-            return 0
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
 
-        html_path = REPO_ROOT / "docs" / "assets" / "runtime-architecture-panorama.html"
-        svg_path = REPO_ROOT / "docs" / "assets" / "runtime-architecture-panorama.svg"
-        rendered_html = runtime_panorama.render_runtime_panorama_html(REPO_ROOT)
-        rendered_svg = runtime_panorama.render_runtime_panorama_svg(REPO_ROOT)
+        rt_svg = REPO_ROOT / "docs" / "assets" / "runtime-architecture-panorama.svg"
+        ax_svg = REPO_ROOT / "docs" / "assets" / "axiom-machine-panorama.svg"
+        rt_res = runtime_panorama.export_or_check_panorama_svg(
+            rt_svg,
+            repo=REPO_ROOT,
+            check=bool(args.check),
+        )
+        ax_cmd = [
+            sys.executable,
+            "-B",
+            "-X",
+            "utf8",
+            str(REPO_ROOT / "runtime" / "axioms" / "cae_axioms.py"),
+            "export-panorama",
+            "--output",
+            str(ax_svg),
+        ]
         if args.check:
-            html_ok = (
-                html_path.is_file()
-                and html_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered_html.replace("\r\n", "\n")
-            )
-            svg_ok = (
-                svg_path.is_file()
-                and svg_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered_svg.replace("\r\n", "\n")
-            )
-            ok = html_ok and svg_ok
-            print(
-                json.dumps(
-                    {
-                        "ok": ok,
-                        "html_output": str(html_path),
-                        "svg_output": str(svg_path),
-                        "html_ok": html_ok,
-                        "svg_ok": svg_ok,
-                        "mode": "check",
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            return 0 if ok else 1
-        core.atomic_write_text(html_path, rendered_html)
-        core.atomic_write_text(svg_path, rendered_svg)
+            ax_cmd.append("--check")
+        ax_proc = subprocess.run(
+            ax_cmd,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        ax_ok = ax_proc.returncode == 0
+        ok = bool(rt_res.get("ok")) and ax_ok
         print(
             json.dumps(
                 {
-                    "ok": True,
-                    "html_output": str(html_path),
-                    "svg_output": str(svg_path),
-                    "html_bytes": len(rendered_html.encode("utf-8")),
-                    "svg_bytes": len(rendered_svg.encode("utf-8")),
+                    "ok": ok,
+                    "mode": "check" if args.check else "export",
+                    "runtime_svg_output": str(rt_svg),
+                    "runtime_svg_ok": bool(rt_res.get("ok")),
+                    "axiom_svg_output": str(ax_svg),
+                    "axiom_svg_ok": ax_ok,
                 },
                 ensure_ascii=False,
             )
         )
-        return 0
+        return 0 if ok else 1
 
     if args.full_scan:
         report = evolve.full_scan(
@@ -295,7 +286,7 @@ def _main(argv: list[str] | None = None) -> int:
     undo = deploy.ChangeSet()
     if plan is None:
         res = deploy.uninstall_clients(REPO_ROOT, targets, clients=clients, dry_run=args.dry_run,
-                                       runtime_only=args.runtime_only, sandbox=sandbox, undo=undo)
+                                       sandbox=sandbox, undo=undo)
     else:
         res = deploy.apply_plan(plan, dry_run=args.dry_run, sandbox=sandbox, undo=undo)
     if cascade:

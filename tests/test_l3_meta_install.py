@@ -1,25 +1,47 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""L3 分层边界 AST 导入边界测试、动态代理卡片渲染与五端沙箱安装、迁移、清理及卸载全周期测试。"""
-
+"""L3 分层边界、跨 Shell 安全转义、历史哈希账本零误删升级、全局载体契约与五端隔离部署全周期测试。"""
 from __future__ import annotations
-
 import ast
+import contextlib
+import hashlib
+import inspect
+import io
 import json
 import os
+import re
+import shlex
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+from contextlib import closing
 from pathlib import Path
-
+from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-
-from runtime.l3_meta import charter_check, deploy, probe, render
-
+import install as install_mod
+from runtime.l3_meta import charter_check, deploy, evolve, probe, render
+L3_ATTACKS_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "l3" / "deploy_and_render_attacks.json"
+PLATFORM_SKIP_ALLOWLIST: frozenset[str] = frozenset({"test_windows_powershell51_ast_helpers_and_long_paths"})
+_CODEX_HOOKS_ALLOWED_TOP_KEYS = frozenset({"hooks"})
+_CODEX_HOOKS_ALLOWED_EVENTS = frozenset({"PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "Stop"})
+_CODEX_HOOKS_ALLOWED_GROUP_KEYS = frozenset({"matcher", "hooks"})
+_CODEX_HOOKS_ALLOWED_ENTRY_KEYS = frozenset({
+    "type",
+    "command",
+    "commandWindows",
+    "timeout",
+    "async",
+    "statusMessage",
+    "onFailure",
+    "includeWorkspaceRoots",
+    "additionalContextLimit",
+})
 
 def _imported_top_packages(py_file: Path) -> set[str]:
     tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
@@ -32,12 +54,18 @@ def _imported_top_packages(py_file: Path) -> set[str]:
             found.add(node.module)
     return found
 
-
 class TestL3MetaInstall(unittest.TestCase):
-    def test_strict_one_way_layer_dependencies_ast(self) -> None:
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.attacks = json.loads(L3_ATTACKS_FIXTURE.read_text(encoding="utf-8"))
+
+    def _platform_skip(self, reason: str) -> None:
+        self.assertIn(self._testMethodName, PLATFORM_SKIP_ALLOWLIST, f"禁止未登记于 PLATFORM_SKIP_ALLOWLIST 的 skipTest: {self._testMethodName}")
+        self.skipTest(reason)
+
+    def test_strict_one_way_layer_dependencies_and_skip_allowlist_ast(self) -> None:
         ast_audit = charter_check._check_one_way_ast_layers(REPO_ROOT)
         self.assertTrue(ast_audit["ok"], f"AST 单向分层或平铺规范校验未通过: {ast_audit['issues']}")
-
         rules: dict[str, set[str]] = {
             "l0_core": {"runtime.l0_core"},
             "l1_continuity": {"runtime.l0_core", "runtime.l1_continuity"},
@@ -46,2252 +74,834 @@ class TestL3MetaInstall(unittest.TestCase):
             "axioms": {"runtime.l0_core", "runtime.axioms"},
             "l3_meta": {"runtime.l0_core", "runtime.l1_continuity", "runtime.history", "runtime.l2_interop", "runtime.l3_meta"},
         }
+        actual_runtime_pkgs = {
+            p.name for p in (REPO_ROOT / "runtime").iterdir() if p.is_dir() and p.name != "__pycache__"
+        }
+        self.assertEqual(actual_runtime_pkgs, set(rules.keys()))
         for layer, allowed in rules.items():
             layer_dir = REPO_ROOT / "runtime" / layer
             self.assertTrue(layer_dir.is_dir(), f"缺少层目录: {layer_dir}")
             for py_file in sorted(layer_dir.rglob("*.py")):
                 if "__pycache__" in py_file.parts:
                     continue
-                imports = _imported_top_packages(py_file)
-                for imp in imports:
-                    self.assertFalse(imp == "isolated" or imp.startswith("isolated."), f"{py_file} 禁止导入 isolated: {imp}")
+                for imp in _imported_top_packages(py_file):
+                    self.assertFalse(imp == "isolated" or imp.startswith("isolated."), f"{py_file} 禁止导入 isolated")
                     if imp == "runtime" or imp.startswith("runtime."):
                         parts = imp.split(".")
                         pkg = ".".join(parts[:2]) if len(parts) >= 2 else imp
-                        self.assertIn(pkg, allowed, f"违反单向分层约束: {py_file.relative_to(REPO_ROOT)} 导入了 {imp}")
-
-        # 入口 install.py 同样绝不导入 isolated
+                        self.assertIn(pkg, allowed, f"违反单向分层约束: {py_file.relative_to(REPO_ROOT)} -> {imp}")
         for imp in _imported_top_packages(REPO_ROOT / "install.py"):
-            self.assertFalse(imp == "isolated" or imp.startswith("isolated."), f"install.py 禁止导入 isolated: {imp}")
-
-    def test_dynamic_agent_cards_and_no_pretooluse_hooks(self) -> None:
-        spec = REPO_ROOT / "template" / "_shared" / "agents_spec.json"
-        expected_ro_stems = {"readonly-auditor", "readonly-collaborator", "readonly-reader", "readonly-clean"}
-
-        agy_cards = render.render_agent_cards(spec, "antigravity")
-        self.assertEqual(set(agy_cards), {f"{s}.md" for s in expected_ro_stems})
-        self.assertFalse(any(k.startswith("peer-") for k in agy_cards), agy_cards.keys())
-        for cname, ctxt in agy_cards.items():
-            self.assertNotIn('"finish"', ctxt, cname)
-            self.assertIn("subagent: true\n", ctxt, cname)
-            self.assertIn("mainAgent: false\n", ctxt, cname)
-        self.assertIn("inheritCustomizations: false\n", agy_cards["readonly-clean.md"])
-        self.assertIn("inheritMcp: false\n", agy_cards["readonly-clean.md"])
-        self.assertIn('tools: ["read_file", "send_message", "update_focus"]\n', agy_cards["readonly-clean.md"])
-
-        codex_cards = render.render_agent_cards(spec, "codex")
-        self.assertEqual(set(codex_cards), {f"{s}.toml" for s in expected_ro_stems})
-        for fname, text in codex_cards.items():
-            parsed = tomllib.loads(text)
-            self.assertEqual(parsed["name"], Path(fname).stem)
-            self.assertEqual(parsed["sandbox_mode"], "read-only")
-
-        claude_cards = render.render_agent_cards(spec, "claude")
-        self.assertEqual(set(claude_cards), {f"{s}.md" for s in expected_ro_stems})
-        self.assertIn("permissionMode: dontAsk\n", claude_cards["readonly-clean.md"])
-        self.assertIn("disallowedTools: Write, Edit, MultiEdit, NotebookEdit, Bash\n", claude_cards["readonly-clean.md"])
-
-        oc_cards = render.render_agent_cards(spec, "opencode")
-        self.assertEqual(set(oc_cards), {f"{s}.md" for s in expected_ro_stems})
-        self.assertIn("mode: all\n", oc_cards["readonly-auditor.md"])
-        self.assertIn('  - action: "*"\n    resource: "*"\n    effect: deny\n', oc_cards["readonly-auditor.md"])
-        self.assertIn('  - action: read\n    resource: "*.env"\n    effect: deny\n', oc_cards["readonly-auditor.md"])
-        self.assertIn("- action: edit\n", oc_cards["readonly-auditor.md"])
-        self.assertIn("mode: subagent\n", oc_cards["readonly-collaborator.md"])
-        self.assertIn('  - action: "*"\n    resource: "*"\n    effect: deny\n', oc_cards["readonly-collaborator.md"])
-        self.assertIn("mode: all\n", oc_cards["readonly-clean.md"])
-        self.assertIn("hidden: true\n", oc_cards["readonly-clean.md"])
-        self.assertIn('  - action: "*"\n    resource: "*"\n    effect: deny\n', oc_cards["readonly-clean.md"])
-        self.assertIn('  - action: read\n    resource: "*.env"\n    effect: deny\n', oc_cards["readonly-clean.md"])
-        self.assertIn('  - action: skill\n    resource: "*"\n    effect: deny\n', oc_cards["readonly-clean.md"])
-
-        spec_raw = json.loads(spec.read_text(encoding="utf-8-sig"))
-        self.assertEqual(set(spec_raw["agents"]), expected_ro_stems)
-        for aname, acfg in spec_raw["agents"].items():
-            self.assertNotIn("finish", acfg["antigravity"]["tools"], aname)
-
-        cmd_dir = REPO_ROOT / "template" / "commands"
-        oc_cmds = render.render_command_templates(cmd_dir, "opencode")
-        claude_cmds = render.render_command_templates(cmd_dir, "claude")
-        self.assertEqual(set(oc_cmds), set(render.MANAGED_COMMAND_FILES))
-        self.assertEqual(set(claude_cmds), set(render.MANAGED_COMMAND_FILES))
-        self.assertIn("self-check.md", oc_cmds)
-        self.assertIn("agent: plan\n", oc_cmds["self-check.md"])
-        self.assertIn("subagent: false\n", oc_cmds["self-check.md"])
-        self.assertIn("agent: readonly-clean\n", oc_cmds["clean-review.md"])
-        self.assertIn("subagent: true\n", oc_cmds["clean-review.md"])
-        self.assertNotIn("agent: readonly-clean", claude_cmds["clean-review.md"])
-        self.assertIn("--card", oc_cmds["peer-card.md"])
-        self.assertEqual(render.render_command_templates(cmd_dir, "codex"), {})
-
-        # 验证三端 hooks.json 无 PreToolUse；AGY 采用相对路径 ./hooks/uguard_hook.py，DSH 与 OpenCode 显式返回空对象
-        self.assertEqual(render.render_hooks_json("dsh", r"C:\Python314\python.exe", Path("/tmp/demo")), {})
-        self.assertEqual(render.render_hooks_json("opencode", r"C:\Python314\python.exe", Path("/tmp/demo")), {})
-        for client in ("antigravity", "codex", "claude"):
-            h = render.render_hooks_json(client, r"C:\Python314\python.exe", Path("/tmp/demo space"))
-            blob = json.dumps(h, ensure_ascii=False)
-            self.assertNotIn("PreToolUse", blob)
-            if client == "antigravity":
-                cmd = h["user-guard-lifecycle"]["SessionStart"][0]["command"]
-                self.assertTrue(cmd.startswith('"C:/Python314/python.exe" '), cmd)
-                self.assertIn(" ./hooks/uguard_hook.py ", cmd)
-                self.assertNotIn("/tmp/demo space", cmd)
-            else:
-                cmd = h["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-                self.assertTrue(cmd.startswith('"C:/Python314/python.exe" '), cmd)
-                self.assertIn('"/tmp/demo space/hooks/uguard_hook.py"', cmd)
-
-    def test_per_client_and_platform_render_matrix_isolation(self) -> None:
-        for plat in ("windows", "posix"):
-            py_sim = "C:/Users/demo user/Python 3.14/python.exe" if plat == "windows" else "/home/demo user/.local/bin/python3.14"
-            base = Path("C:/Users/demo user/sim_root") if plat == "windows" else Path("/home/demo user/sim_root")
-            targets = deploy.ClientTargets(
-                antigravity=base / "agy" / "plugins" / "user-guard",
-                codex=base / "codex",
-                claude=base / "claude",
-                dsh=base / "dsh",
-                opencode=base / "opencode",
+            self.assertFalse(
+                imp == "isolated"
+                or imp.startswith(("isolated.", "runtime.axioms", "runtime.numerical")),
+                f"install.py 违反域隔离导入: {imp}",
             )
+        # 确保本测试文件不存在绕过 _platform_skip 的裸 self.skipTest 调用
+        self_tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+        for fn in ast.walk(self_tree):
+            if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_"):
+                for sub in ast.walk(fn):
+                    if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "skipTest"):
+                        self.fail(f"{fn.name} 必须通过 _platform_skip 并在 PLATFORM_SKIP_ALLOWLIST 登记")
+
+    def test_fixture_group1_shell_quoting_cwd_probe_and_hook_wire_schema(self) -> None:
+        sq = self.attacks["shell_quoting_attacks"]
+        # 1. POSIX 单引号安全转义（反引号、$(...)、$VAR、嵌套单引号与管道分号元字符）
+        posix_case = sq["posix_backtick_and_dollar_injection"]
+        expected_posix = posix_case["expected"]
+        self.assertEqual(
+            render.format_posix_command(posix_case["python_path"], posix_case["script_path"]),
+            expected_posix["expected_rendered_posix_command"],
+        )
+        forbidden_res = [re.compile(pat) for pat in expected_posix["forbidden_regex_patterns"]]
+        all_posix_variants = [
+            {"case_id": "primary", "python_path": posix_case["python_path"], "script_path": posix_case["script_path"]},
+            *posix_case["adversarial_variants"],
+        ]
+        cmd_tpl = "{{PEER_CMD}}\n{{SLICE_BUDGET_CMD}}\n{{R6_VERIFY_CMD}}\n{{HISTORY_CMD}}\n{{AXIOMS_CMD}}\n"
+        with self.assertRaises(ValueError):
+            render.render_text("{{NUMERICAL_CMD}}", render.make_render_context("codex", python_exe="python3.14", client_home=Path("/opt/c"), platform_name="posix"))
+        for variant in all_posix_variants:
+            py_p = variant["python_path"]
+            sc_p = variant["script_path"]
+            client_home = Path(sc_p).parent
+            direct_cmd = render.format_posix_command(py_p, sc_p)
+            self.assertEqual(shlex.split(direct_cmd, posix=True), [py_p, sc_p], variant["case_id"])
+            for rx in forbidden_res:
+                self.assertIsNone(rx.search(direct_cmd), f"{variant['case_id']}: {direct_cmd}")
+            for cli in ("antigravity", "codex", "claude"):
+                hooks_obj = render.render_hooks_json(cli, py_p, client_home, platform_name="posix")
+                blob = json.dumps(hooks_obj, ensure_ascii=False)
+                self.assertNotIn("PostCompact", blob)
+                self.assertNotIn("PreToolUse", blob)
+                self.assertNotIn("--log-dir", blob)
+                cmd_str = (
+                    hooks_obj["user-guard-lifecycle"]["SessionStart"][0]["command"]
+                    if cli == "antigravity"
+                    else hooks_obj["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+                )
+                for rx in forbidden_res:
+                    self.assertIsNone(rx.search(cmd_str), f"{cli}/{variant['case_id']}: {cmd_str}")
+                parsed_tokens = shlex.split(cmd_str, posix=True)
+                self.assertEqual(parsed_tokens[0], py_p)
+                expected_hook = "./hooks/uguard_hook.py" if cli == "antigravity" else f"{client_home.as_posix()}/hooks/uguard_hook.py"
+                self.assertIn(expected_hook, parsed_tokens)
+            for cli in deploy.ALL_CLIENTS:
+                ctx = render.make_render_context(cli, python_exe=py_p, client_home=client_home, platform_name="posix")
+                rendered_cmds = render.render_text(cmd_tpl, ctx)
+                for line in rendered_cmds.strip().splitlines():
+                    for rx in forbidden_res:
+                        self.assertIsNone(rx.search(line), f"{cli}/{variant['case_id']}: {line}")
+                    toks = shlex.split(line, posix=True)
+                    self.assertEqual(toks[0], py_p)
+        # 校验控制字符在各平台均被严格拦截，且 DSH/OpenCode 钩子为空字典
+        self.assertEqual(render.render_hooks_json("dsh", "/usr/bin/python3.14", Path("/tmp/d")), {})
+        self.assertEqual(render.render_hooks_json("opencode", "/usr/bin/python3.14", Path("/tmp/o")), {})
+        for bad_py in ("python\n-c x", "python\x00", "python\r"):
+            with self.assertRaises(ValueError):
+                render.render_hooks_json("codex", bad_py, Path("/tmp/c"), platform_name="posix")
+        # 校验 Codex hooks.json Draft-07 additionalProperties: false 官方键集与全源 SessionStart
+        codex_h = render.render_hooks_json("codex", "/opt/py/bin/python3.14", Path("/opt/codex_home"), platform_name="posix")
+        self.assertTrue(set(codex_h.keys()) <= _CODEX_HOOKS_ALLOWED_TOP_KEYS)
+        self.assertEqual(set(codex_h["hooks"].keys()), {"SessionStart", "UserPromptSubmit", "Stop"})
+        self.assertTrue(set(codex_h["hooks"].keys()) <= _CODEX_HOOKS_ALLOWED_EVENTS)
+        self.assertNotIn("matcher", codex_h["hooks"]["SessionStart"][0])
+        for groups in codex_h["hooks"].values():
+            for grp in groups:
+                self.assertTrue(set(grp.keys()) <= _CODEX_HOOKS_ALLOWED_GROUP_KEYS)
+                for ent in grp["hooks"]:
+                    self.assertTrue(set(ent.keys()) <= _CODEX_HOOKS_ALLOWED_ENTRY_KEYS)
+        # 2. Windows 按客户端实际执行器 Shell 区分（Claude Git Bash 严禁 PowerShell '& ' 前缀）
+        win_case = sq["windows_claude_git_bash_no_powershell_call_op"]
+        claude_exp = win_case["client_expectations"]["claude"]
+        win_client_home = Path(win_case["script_path"]).parent.parent
+        for py_variant in (win_case["python_path"], win_case["python_path_backslash_variant"]):
+            cl_hooks = render.render_hooks_json("claude", py_variant, win_client_home, platform_name=win_case["platform"])
+            cl_cmd = cl_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            for bad_prefix in claude_exp["forbidden_prefixes"]:
+                self.assertFalse(cl_cmd.lstrip().startswith(bad_prefix), cl_cmd)
+            self.assertIn(f'"{win_case["python_path"]}"', cl_cmd)
+            self.assertIn(f'"{win_case["script_path"]}"', cl_cmd)
+            cl_toks = shlex.split(cl_cmd, posix=True)
+            self.assertEqual(cl_toks[0], win_case["python_path"])
+            self.assertIn(win_case["script_path"], cl_toks)
+            cl_ctx = render.make_render_context("claude", python_exe=py_variant, client_home=win_client_home, platform_name=win_case["platform"])
+            cl_skill_txt = render.render_text("```{{SHELL}}\n{{PEER_CMD}} --card\n```\n", cl_ctx)
+            self.assertNotIn("```powershell", cl_skill_txt)
+            self.assertNotIn("```bash", cl_skill_txt)
+            skill_cmd_line = cl_skill_txt.splitlines()[1]
+            for bad_prefix in claude_exp["forbidden_prefixes"]:
+                self.assertFalse(skill_cmd_line.lstrip().startswith(bad_prefix), skill_cmd_line)
+            self.assertEqual(shlex.split(skill_cmd_line, posix=True)[0], win_case["python_path"])
+            for ps_cli in ("antigravity", "codex"):
+                ps_ctx = render.make_render_context(ps_cli, python_exe=py_variant, client_home=win_client_home, platform_name=win_case["platform"])
+                ps_skill_txt = render.render_text("```{{SHELL}}\n{{PEER_CMD}} --card\n```\n", ps_ctx)
+                self.assertIn("```powershell\n", ps_skill_txt)
+                self.assertTrue(ps_skill_txt.splitlines()[1].startswith(f'& "{win_case["python_path"]}" '))
+                ps_hooks = render.render_hooks_json(ps_cli, py_variant, win_client_home, platform_name=win_case["platform"])
+                ps_hcmd = (
+                    ps_hooks["user-guard-lifecycle"]["SessionStart"][0]["command"]
+                    if ps_cli == "antigravity"
+                    else ps_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+                )
+                self.assertIn(f'"{win_case["python_path"]}"', ps_hcmd)
+        # 3. Windows 防 CWD 二进制劫持探测（剥离 ""、"."、".\"、"./" 与 CWD 真实路径）
+        cwd_case = sq["windows_cwd_hijack_probe"]
+        with tempfile.TemporaryDirectory(prefix="t-l3-cwd-hijack-") as tmp:
+            base = Path(tmp).resolve()
+            decoy_cwd = base / "untrusted_cwd"
+            trusted_bin = base / "trusted_bin"
+            decoy_cwd.mkdir()
+            trusted_bin.mkdir()
+            for decoy_name in (*cwd_case["decoy_cwd_binaries"], *cwd_case["decoy_cwd_pathext_scripts"], "zotero-mcp.exe", "zotero-mcp.cmd"):
+                (decoy_cwd / decoy_name).write_bytes(b"MZ-DECOY")
+            polluted_entries = [*cwd_case["polluted_path_prefixes"], str(decoy_cwd), str(trusted_bin)]
+            polluted_path = ";".join(polluted_entries)
+            clean_dirs = probe.sanitize_windows_search_dirs(polluted_path, cwd=decoy_cwd, is_windows=True)
+            self.assertEqual(clean_dirs, [str(trusted_bin)])
+            for stem in ("agy", "codex", "python", "zotero-mcp"):
+                self.assertIsNone(probe.safe_which(stem, path=polluted_path, cwd=decoy_cwd, is_windows=True), f"CWD 诱饵不得被命中: {stem}")
+            real_agy = trusted_bin / "agy.exe"
+            real_zotero = trusted_bin / "zotero-mcp.exe"
+            real_agy.write_bytes(b"MZ-TRUSTED")
+            real_zotero.write_bytes(b"MZ-TRUSTED")
+            hit_agy = probe.safe_which("agy", path=polluted_path, cwd=decoy_cwd, is_windows=True)
+            self.assertEqual(hit_agy, str(real_agy))
+            self.assertFalse(probe.is_resolved_in_cwd(real_agy, cwd=decoy_cwd, is_windows=True))
+            self.assertTrue(probe.is_resolved_in_cwd(decoy_cwd / "agy.exe", cwd=decoy_cwd, is_windows=True))
+            fake_rec = {
+                "cli_installed": True,
+                "cli_path": str(decoy_cwd / "codex.exe"),
+                "cli_version": "9.9.9",
+                "cli_installations": [{"path": str(decoy_cwd / "codex.exe"), "version": "9.9.9"}],
+            }
+            with mock.patch.object(probe.os, "name", "nt"):
+                scrubbed = probe._scrub_client_probe_cwd_hits(fake_rec, cwd=decoy_cwd)
+            self.assertFalse(scrubbed["cli_installed"])
+            self.assertIsNone(scrubbed["cli_path"])
+
+    def test_fixture_group2_hash_ledger_upgrade_and_agy_h10_boundary(self) -> None:
+        scenarios = self.attacks["safe_upgrade_ledger_scenarios"]
+        v7_case = scenarios["v7_legacy_hash_exact_match_vs_user_files"]
+        f_unmod = v7_case["files"]["unmodified_v7_managed"]
+        f_note = v7_case["files"]["user_custom_note"]
+        f_mod = v7_case["files"]["user_modified_legacy_file"]
+        self.assertEqual(hashlib.sha256(f_unmod["content"].encode("utf-8")).hexdigest(), f_unmod["sha256"])
+        self.assertEqual(hashlib.sha256(f_mod["base_v7_content"].encode("utf-8")).hexdigest(), f_mod["base_v7_sha256"])
+        self.assertNotEqual(hashlib.sha256(f_mod["content"].encode("utf-8")).hexdigest(), f_mod["base_v7_sha256"])
+        # A. 原样加载 fixture mock_v7_historical_ledger 在无 manifest 目录实测升级核销与保护
+        with tempfile.TemporaryDirectory(prefix="t-l3-v7-mock-ledger-") as tmp:
+            base = Path(tmp).resolve()
+            targets = deploy.ClientTargets(*(base / c for c in deploy.ALL_CLIENTS))
+            croot = targets.codex
+            p_unmod = croot / f_unmod["relpath"]
+            p_note = croot / f_note["relpath"]
+            p_mod = croot / f_mod["relpath"]
+            for p, content in ((p_unmod, f_unmod["content"]), (p_note, f_note["content"]), (p_mod, f_mod["content"])):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            self.assertFalse((croot / v7_case["missing_manifest_filename"]).exists())
+            audit_pre = deploy.audit_upgrade(
+                REPO_ROOT,
+                targets,
+                clients=["codex"],
+                no_zotero=True,
+                historical_ledger=v7_case["mock_v7_historical_ledger"],
+            )
+            self.assertIn(str(p_unmod), audit_pre["codex"]["planned_deletions"])
+            self.assertNotIn(str(p_note), audit_pre["codex"]["planned_deletions"])
+            self.assertNotIn(str(p_mod), audit_pre["codex"]["planned_deletions"])
+            self.assertIn(str(p_note), audit_pre["codex"]["preserved_user_files"])
+            self.assertIn(str(p_mod), audit_pre["codex"]["preserved_user_files"])
             plan = deploy.build_install_plan(
                 REPO_ROOT,
                 targets,
-                clients=list(deploy.ALL_CLIENTS),
-                python_exe=py_sim,
+                clients=["codex"],
                 no_zotero=True,
-                target_platform=plat,
+                historical_ledger=v7_case["mock_v7_historical_ledger"],
             )
-
-            # 五端全局规则均严禁出现客户端斜杠命令列举；各端专属能力提示互不混入
-            agy_rules = plan.writes[targets.antigravity / "rules/AGENTS.md"].decode("utf-8")
-            codex_rules = plan.writes[targets.codex / "AGENTS.md"].decode("utf-8")
-            claude_rules = plan.writes[targets.claude / "CLAUDE.md"].decode("utf-8")
-            dsh_rules = plan.writes[targets.dsh / "AGENTS.md"].decode("utf-8")
-            oc_rules = plan.writes[targets.opencode / "AGENTS.md"].decode("utf-8")
-            self.assertIn("ask_question", agy_rules)
-            self.assertIn("request_user_input", codex_rules)
-            self.assertIn("AskUserQuestion", claude_rules)
-            self.assertIn("native_file_sandbox", dsh_rules)
-            self.assertIn("subagent_depth=1", oc_rules)
-            for all_r in (agy_rules, codex_rules, claude_rules, dsh_rules, oc_rules):
-                self.assertLessEqual(len(all_r.encode("utf-8")), 2560)
-                self.assertIn("cae-numerical", all_r)
-                for bad_slash in ("/swarm", "/boost", "/browser", "/teamwork", "/grill-me", "/plan", "/goal", "GOAL_CANCELLED"):
-                    self.assertNotIn(bad_slash, all_r)
-            for other in (codex_rules, claude_rules, dsh_rules, oc_rules):
-                self.assertNotIn("ask_question", other)
-                self.assertNotIn("run_workflow", other)
-            for non_dsh in (agy_rules, codex_rules, claude_rules, oc_rules):
-                self.assertNotIn("native_file_sandbox", non_dsh)
-            for non_oc in (agy_rules, codex_rules, claude_rules, dsh_rules):
-                self.assertNotIn("subagent_depth=1", non_oc)
-            for hookless_r in (dsh_rules, oc_rules):
-                self.assertNotIn("自动注入的历轮原话", hookless_r)
-                self.assertIn("无外部生命周期钩子", hookless_r)
-
-            # --runtime-only 模式下全局规则自动裁剪 cae-writing、cae-numerical 与 cae-axioms 引用且同样 <= 2560 字节
-            rt_plan = deploy.build_install_plan(
-                REPO_ROOT,
-                targets,
-                clients=list(deploy.ALL_CLIENTS),
-                python_exe=py_sim,
-                runtime_only=True,
-                no_zotero=True,
-                target_platform=plat,
-            )
-            for c, rel_r in (
-                ("antigravity", "rules/AGENTS.md"),
-                ("codex", "AGENTS.md"),
-                ("claude", "CLAUDE.md"),
-                ("dsh", "AGENTS.md"),
-                ("opencode", "AGENTS.md"),
-            ):
-                rtxt = rt_plan.writes[getattr(targets, c) / rel_r].decode("utf-8")
-                self.assertLessEqual(len(rtxt.encode("utf-8")), 2560)
-                self.assertNotIn("cae-writing", rtxt)
-                self.assertNotIn("cae-numerical", rtxt)
-                self.assertNotIn("cae-axioms", rtxt)
-
-            # DSH 不分发 hooks 或 agents；OpenCode 不分发 hooks，但分发 opencode.json、V2 agents 与 commands
-            dsh_rels = {p.relative_to(targets.dsh).as_posix() for p in plan.writes if p.is_relative_to(targets.dsh)}
-            self.assertIn("skills/cae-axioms/cases/cases.jsonl", dsh_rels)
-            self.assertFalse(any(r == "hooks.json" or r.startswith(("hooks/", "agents/", "commands/")) for r in dsh_rels))
-
-            oc_rels = {p.relative_to(targets.opencode).as_posix() for p in plan.writes if p.is_relative_to(targets.opencode)}
-            self.assertIn("opencode.json", oc_rels)
-            self.assertIn("agents/readonly-clean.md", oc_rels)
-            self.assertNotIn("agents/peer-opencode.md", oc_rels)
-            self.assertFalse(any(r == "hooks.json" or r.startswith("hooks/") for r in oc_rels))
-            for cname in render.MANAGED_COMMAND_FILES:
-                self.assertIn(f"commands/{cname}", oc_rels)
-                self.assertIn(targets.claude / "commands" / cname, plan.writes)
-
-            # 跨端技能示例不指向自身，且平台代码块与绑定命令一致
-            codex_interop = plan.writes[targets.codex / "skills/cae-interop/SKILL.md"].decode("utf-8")
-            dsh_interop = plan.writes[targets.dsh / "skills/cae-interop/SKILL.md"].decode("utf-8")
-            oc_interop = plan.writes[targets.opencode / "skills/cae-interop/SKILL.md"].decode("utf-8")
-            self.assertIn("--target claude", codex_interop)
-            self.assertNotIn("--target codex", codex_interop)
-            self.assertIn("--target codex", dsh_interop)
-            self.assertNotIn("--target dsh", dsh_interop)
-            self.assertIn("--target codex", oc_interop)
-            self.assertNotIn("--target opencode", oc_interop)
-            if plat == "windows":
-                self.assertIn("```powershell", codex_interop)
-                self.assertNotIn("```bash", codex_interop)
-            else:
-                self.assertIn("```bash", codex_interop)
-                self.assertNotIn("```powershell", codex_interop)
-
-    def test_sandbox_full_lifecycle_migration_and_preservation(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="test-l3-sandbox-") as tmp:
+            with contextlib.redirect_stdout(io.StringIO()):
+                dry_res = deploy.apply_plan(plan, dry_run=True, sandbox=True)
+            self.assertEqual(dry_res["planned_deletions"], [str(p_unmod)])
+            self.assertIn(str(p_note), dry_res["preserved_user_files"])
+            self.assertIn(str(p_mod), dry_res["preserved_user_files"])
+            self.assertTrue(p_unmod.is_file())
+            live_res = deploy.apply_plan(plan, dry_run=False, sandbox=True)
+            self.assertTrue(live_res["ok"])
+            self.assertFalse(p_unmod.exists())
+            self.assertFalse(p_unmod.parent.exists(), "腾出的空旧技能目录须自动安全清理")
+            self.assertTrue(p_note.is_file())
+            self.assertEqual(p_note.read_text(encoding="utf-8"), f_note["content"])
+            self.assertTrue(p_mod.is_file())
+            self.assertEqual(p_mod.read_text(encoding="utf-8"), f_mod["content"])
+            self.assertTrue((croot / render.USER_GUARD_MANIFEST_FILE).is_file())
+            audit_post = deploy.audit_upgrade(REPO_ROOT, targets, clients=["codex"], no_zotero=True)
+            self.assertTrue(audit_post["summary"]["all_aligned"], audit_post)
+            self.assertEqual(audit_post["codex"]["planned_deletions"], [])
+            self.assertIn(str(p_note), audit_post["codex"]["preserved_user_files"])
+            self.assertIn(str(p_mod), audit_post["codex"]["preserved_user_files"])
+        # B. 绑定内置真实 runtime/l3_meta/legacy_v7_hashes.json（零 mock）从无 manifest 的 V7 目录升级至 V8
+        real_v7_ledger = deploy.load_legacy_v7_ledger(REPO_ROOT)
+        lic_bytes = (REPO_ROOT / "LICENSE").read_bytes()
+        lic_sha = hashlib.sha256(lic_bytes).hexdigest()
+        self.assertIn(lic_sha, real_v7_ledger["codex"]["skills/cae-axioms/LICENSE"])
+        self.assertIn(lic_sha, real_v7_ledger["codex"]["skills/cae-writing/LICENSE"])
+        with tempfile.TemporaryDirectory(prefix="t-l3-v7-real-ledger-") as tmp:
             base = Path(tmp).resolve()
-            targets = deploy.ClientTargets(
-                antigravity=base / "agy" / "plugins" / "user-guard",
-                codex=base / "codex",
-                claude=base / "claude",
-                dsh=base / "dsh",
-                opencode=base / "opencode",
-            )
-
-            # 预置：区段外自定义规则、旧版 cae-harness/fleet_profile.local.json、旧版 cae-axioms 遗留文件、Claude 供应商配置与旧 PreToolUse、OpenCode 既有 MCP 与自定义命令
-            targets.codex.mkdir(parents=True)
-            (targets.codex / "AGENTS.md").write_text("# My Custom Codex Rule\nKeep this.\n", encoding="utf-8")
-            old_local = targets.codex / "skills" / "cae-harness" / "fleet_profile.local.json"
-            old_local.parent.mkdir(parents=True)
-            old_local.write_text('{"runtime_tunables":{"machine_tag":"mybox"}}\n', encoding="utf-8")
-            legacy_catalog = targets.codex / "skills" / "cae-harness" / "scripts" / "_harness" / "catalog.py"
-            legacy_catalog.parent.mkdir(parents=True)
-            legacy_catalog.write_text("# V6.0.x legacy catalog\n", encoding="utf-8")
-            legacy_axiom_gate = targets.codex / "skills" / "cae-axioms" / "scripts" / "axiom_gate.py"
-            legacy_axiom_gate.parent.mkdir(parents=True)
-            legacy_axiom_gate.write_text("# legacy gate\n", encoding="utf-8")
-            legacy_axiom_lib = targets.codex / "skills" / "cae-axioms" / "scripts" / "_axiom_lib" / "case.py"
-            legacy_axiom_lib.parent.mkdir(parents=True)
-            legacy_axiom_lib.write_text("# legacy lib\n", encoding="utf-8")
-            user_local_cases = targets.codex / "skills" / "cae-axioms" / "cases" / "cases.local.jsonl"
-            user_local_cases.parent.mkdir(parents=True)
-            user_local_cases.write_text('{"schema":1,"case_id":"CAE-L3-9001"}\n', encoding="utf-8")
-
-            targets.claude.mkdir(parents=True)
-            (targets.claude / "settings.json").write_text(
-                json.dumps({
-                    "env": {"ANTHROPIC_MODEL": "k3.1-pro[1m]"},
-                    "hooks": {
-                        "PreToolUse": [{"hooks": [{"type": "command", "command": "python status_guard.py"}]}],
-                        "Notification": [{"hooks": [{"type": "command", "command": "echo user-custom referencing uguard_hook.py docs"}]}],
-                    },
-                }),
-                encoding="utf-8",
-            )
-            claude_custom_cmd = targets.claude / "commands" / "my-claude-cmd.md"
-            claude_custom_cmd.parent.mkdir(parents=True)
-            claude_custom_cmd.write_text("# User Custom Claude Command\n", encoding="utf-8")
-
-            user_oc_obj = {
-                "model": "openai/gpt-6.3-astra#max",
-                "mcp": {"browse": {"type": "local", "command": ["npx", "browse-mcp"]}},
-                "experimental": {"batch_tool": True},
-                "plugins": ["my-custom-oc-plugin"],
-                "providers": {"custom-gw": {"baseURL": "https://gw.example/v1"}},
-            }
-            targets.opencode.mkdir(parents=True)
-            (targets.opencode / "opencode.json").write_text(
-                json.dumps(user_oc_obj, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            oc_custom_cmd = targets.opencode / "commands" / "my-oc-cmd.md"
-            oc_custom_cmd.parent.mkdir(parents=True)
-            oc_custom_cmd.write_text("# User Custom OpenCode Command\n", encoding="utf-8")
-
-            # 1. 安装五端
-            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), no_zotero=True)
-            res = deploy.apply_plan(plan, dry_run=False, sandbox=True)
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["migrated"], 1)
-
-            # 验证迁移、旧版 cae-axioms 遗留清理、新版就位、无 PreToolUse 及 OpenCode 非破坏性合并
-            new_local = targets.codex / "skills" / "cae-interop" / "fleet_profile.local.json"
-            self.assertTrue(new_local.is_file())
-            self.assertIn("mybox", new_local.read_text(encoding="utf-8"))
-            self.assertFalse(legacy_catalog.exists())
-            self.assertFalse((targets.codex / "skills" / "cae-harness").exists())
-            self.assertFalse(legacy_axiom_gate.exists())
-            self.assertFalse(legacy_axiom_lib.parent.exists())
-            self.assertTrue(user_local_cases.is_file(), "升级时严禁误删用户自建的 cases.local.jsonl")
-            self.assertTrue((targets.codex / "skills" / "cae-axioms" / "scripts" / "cae_axioms.py").is_file())
-            self.assertTrue((targets.codex / "skills" / "cae-axioms" / "lean" / "GeneratedLexicon.lean").is_file())
-            self.assertIn("My Custom Codex Rule", (targets.codex / "AGENTS.md").read_text(encoding="utf-8"))
-
-            claude_cfg = json.loads((targets.claude / "settings.json").read_text(encoding="utf-8"))
-            self.assertEqual(claude_cfg["env"]["ANTHROPIC_MODEL"], "k3.1-pro[1m]")
-            self.assertNotIn("PreToolUse", claude_cfg["hooks"])
-            self.assertIn("Notification", claude_cfg["hooks"])
-            self.assertTrue((targets.claude / "commands" / "grill-me.md").is_file())
-            self.assertTrue(claude_custom_cmd.is_file())
-
-            oc_cfg = json.loads((targets.opencode / "opencode.json").read_text(encoding="utf-8"))
-            self.assertEqual(oc_cfg["mcp"], user_oc_obj["mcp"])
-            self.assertEqual(oc_cfg["experimental"], {**user_oc_obj["experimental"], "subagent_depth": 1})
-            self.assertEqual(oc_cfg["model"], user_oc_obj["model"])
-            self.assertIn("my-custom-oc-plugin", oc_cfg["plugins"])
-            self.assertIn("-opencode.provider.openai-context-caps", oc_cfg["plugins"])
-            self.assertEqual(oc_cfg["providers"]["custom-gw"], user_oc_obj["providers"]["custom-gw"])
-            self.assertEqual(
-                oc_cfg["providers"]["openai"]["models"]["gpt-6.3-astra"]["limit"],
-                {"context": 1050000, "input": 922000, "output": 128000},
-            )
-            self.assertTrue((targets.opencode / "commands" / "grill-me.md").is_file())
-            self.assertTrue((targets.opencode / "agents" / "readonly-clean.md").is_file())
-            self.assertTrue(oc_custom_cmd.is_file())
-
-            # 2. 零写入、零 __pycache__ 一致性核对
-            clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
-            audit_proc = subprocess.run(
-                [
-                    sys.executable, "-X", "utf8", str(REPO_ROOT / "install.py"), "--audit-upgrade", "--no-zotero",
-                    "--target-dir", str(targets.antigravity),
-                    "--codex-home", str(targets.codex),
-                    "--claude-home", str(targets.claude),
-                    "--dsh-home", str(targets.dsh),
-                    "--opencode-home", str(targets.opencode),
-                ],
-                cwd=REPO_ROOT,
-                env=clean_env,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-            )
-            audit = json.loads(audit_proc.stdout)
-            self.assertTrue(audit["summary"]["all_aligned"], audit)
-            self.assertEqual(list(REPO_ROOT.rglob("__pycache__")), [])
-
-            # 3. 精确卸载：移除全部受管技能与受管命令，无损还原用户 opencode.json、自定义命令、自定义规则与 *.local.*
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), dry_run=False)
-            self.assertFalse(targets.antigravity.exists())
-            self.assertFalse((targets.codex / "skills" / "cae-axioms" / "SKILL.md").exists())
-            self.assertTrue(user_local_cases.is_file(), "卸载时亦须保留用户自建的 cases.local.jsonl")
-            self.assertTrue(new_local.is_file())
-            self.assertIn("My Custom Codex Rule", (targets.codex / "AGENTS.md").read_text(encoding="utf-8"))
-            self.assertNotIn("user-guard:managed:start", (targets.codex / "AGENTS.md").read_text(encoding="utf-8"))
-            claude_after = json.loads((targets.claude / "settings.json").read_text(encoding="utf-8"))
-            self.assertEqual(claude_after["env"]["ANTHROPIC_MODEL"], "k3.1-pro[1m]")
-            self.assertIn("Notification", claude_after["hooks"])
-            self.assertFalse((targets.claude / "commands" / "grill-me.md").exists())
-            self.assertTrue(claude_custom_cmd.is_file())
-            oc_after = json.loads((targets.opencode / "opencode.json").read_text(encoding="utf-8"))
-            self.assertEqual(oc_after, user_oc_obj)
-            self.assertFalse((targets.opencode / "commands" / "grill-me.md").exists())
-            self.assertFalse((targets.opencode / "agents" / "readonly-clean.md").exists())
-            self.assertTrue(oc_custom_cmd.is_file())
-
-            # 4. --runtime-only 仅安装运行域技能，跳过 cae-writing 与 cae-axioms
-            rt_targets = deploy.ClientTargets(
-                antigravity=base / "rt_agy",
-                codex=base / "rt_codex",
-                claude=base / "rt_claude",
-                dsh=base / "rt_dsh",
-                opencode=base / "rt_opencode",
-            )
-            rt_plan = deploy.build_install_plan(REPO_ROOT, rt_targets, clients=["dsh", "opencode"], runtime_only=True, no_zotero=True)
+            targets = deploy.ClientTargets(*(base / c for c in deploy.ALL_CLIENTS))
+            croot = targets.codex
+            # 在无 .user-guard-manifest.json 的目录放置真实 V7 哈希匹配的退役路径文件、手改过的旧文件及用户自建笔记
+            real_retired_v7 = croot / "skills/cae-axioms/LICENSE"
+            real_modified_v7 = croot / "skills/cae-writing/LICENSE"
+            real_user_note = croot / f_note["relpath"]
+            real_retired_v7.parent.mkdir(parents=True, exist_ok=True)
+            real_retired_v7.write_bytes(lic_bytes)
+            modified_bytes = lic_bytes + f_mod["user_modification_suffix"].encode("utf-8")
+            real_modified_v7.parent.mkdir(parents=True, exist_ok=True)
+            real_modified_v7.write_bytes(modified_bytes)
+            real_user_note.parent.mkdir(parents=True, exist_ok=True)
+            real_user_note.write_text(f_note["content"], encoding="utf-8")
+            # 执行 --runtime-only 升级（cae-axioms 与 cae-writing 均退出写入集，完全走内置 legacy_v7_hashes.json 比对）
+            rt_plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["codex"], runtime_only=True, no_zotero=True)
+            self.assertIn(real_retired_v7, rt_plan.planned_deletions)
+            self.assertIn(real_modified_v7, rt_plan.preserved_user_files)
+            self.assertIn(real_user_note, rt_plan.preserved_user_files)
             deploy.apply_plan(rt_plan, dry_run=False, sandbox=True)
-            self.assertTrue((rt_targets.dsh / "skills" / "cae-interop" / "SKILL.md").is_file())
-            self.assertTrue((rt_targets.dsh / "skills" / "cae-history" / "SKILL.md").is_file())
-            self.assertFalse((rt_targets.dsh / "skills" / "cae-writing").exists())
-            self.assertFalse((rt_targets.dsh / "skills" / "cae-axioms").exists())
-            self.assertTrue((rt_targets.opencode / "skills" / "cae-interop" / "SKILL.md").is_file())
-            self.assertFalse((rt_targets.opencode / "skills" / "cae-axioms").exists())
-
-    def test_agy_plugin_enabled_merge_and_wsl_cascade_boundaries(self) -> None:
-        # 1. merge_agy_plugin_enabled: 首次补齐、幂等、尊重显式 false、remove_only 清理
-        fresh = render.merge_agy_plugin_enabled(None)
-        self.assertIsNotNone(fresh)
-        self.assertEqual(json.loads(fresh)["plugins"]["user-guard"]["enabled"], True)
-
-        self.assertIsNone(render.merge_agy_plugin_enabled(fresh))
-        explicit_off = json.dumps({"plugins": {"user-guard": {"enabled": False}, "swarm": {"enabled": True}}})
-        self.assertIsNone(render.merge_agy_plugin_enabled(explicit_off))
-
-        removed = render.merge_agy_plugin_enabled(explicit_off, remove_only=True)
-        self.assertIsNotNone(removed)
-        parsed_rm = json.loads(removed)
-        self.assertNotIn("user-guard", parsed_rm["plugins"])
-        self.assertTrue(parsed_rm["plugins"]["swarm"]["enabled"])
-
-        # 2. deploy 沙箱安装自动补齐 config.json 中的 user-guard.enabled，卸载时精确移除
-        with tempfile.TemporaryDirectory(prefix="test-l3-agycfg-") as tmp:
+            self.assertFalse(real_retired_v7.exists())
+            self.assertFalse(real_retired_v7.parent.exists())
+            self.assertEqual(real_modified_v7.read_bytes(), modified_bytes)
+            self.assertEqual(real_user_note.read_text(encoding="utf-8"), f_note["content"])
+            rt_audit = deploy.audit_upgrade(REPO_ROOT, targets, clients=["codex"], runtime_only=True, no_zotero=True)
+            self.assertEqual(rt_audit["summary"]["all_aligned"], True, rt_audit)
+        # B2. 异源 Antigravity 插件目录归属保护与无清单环境新路径同名冲突拒绝及安全卸载保留
+        with tempfile.TemporaryDirectory(prefix="t-l3-foreign-and-collision-") as tmp:
             base = Path(tmp).resolve()
-            cfg_dir = base / "gemini_cfg"
-            targets = deploy.ClientTargets(
-                antigravity=cfg_dir / "plugins" / "user-guard",
+            foreign_agy = base / "foreign_plugin"
+            foreign_agy.mkdir(parents=True)
+            foreign_pj_bytes = b'{"name": "other-plugin", "version": "1.0.0"}\n'
+            (foreign_agy / "plugin.json").write_bytes(foreign_pj_bytes)
+            t_foreign = deploy.ClientTargets(
+                antigravity=foreign_agy,
                 codex=base / "codex",
                 claude=base / "claude",
                 dsh=base / "dsh",
                 opencode=base / "opencode",
             )
-            cfg_dir.mkdir(parents=True)
-            (cfg_dir / "config.json").write_text(json.dumps({"userSettings": {"themeMode": "DARK"}}), encoding="utf-8")
-
-            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["antigravity"], no_zotero=True)
-            deploy.apply_plan(plan, dry_run=False, sandbox=True)
-            after_install = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
-            self.assertTrue(after_install["plugins"]["user-guard"]["enabled"])
-            self.assertEqual(after_install["userSettings"]["themeMode"], "DARK")
-
-            # 二次计划中 config.json 不再产生重复写入
-            plan2 = deploy.build_install_plan(REPO_ROOT, targets, clients=["antigravity"], no_zotero=True)
-            self.assertNotIn(cfg_dir / "config.json", plan2.writes)
-
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=["antigravity"], dry_run=False)
-            after_uninst = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
-            self.assertNotIn("plugins", after_uninst)
-            self.assertEqual(after_uninst["userSettings"]["themeMode"], "DARK")
-
-        # 3. install.py Windows -> WSL 联动条件与参数转发（沙箱与 --local-only 均隔离不跨侧）
-        import contextlib
-        import io
-        import install as inst_mod
-        from unittest import mock
-
-        ns_default = inst_mod._build_parser().parse_args(["--audit-upgrade", "--app", "codex"])
-        ns_local = inst_mod._build_parser().parse_args(["--audit-upgrade", "--app", "codex", "--local-only"])
-        with (
-            mock.patch.object(inst_mod.os, "name", "nt"),
-            mock.patch.object(inst_mod.shutil, "which", return_value="C:/Windows/System32/wsl.exe"),
-        ):
-            self.assertTrue(inst_mod._should_cascade_wsl(ns_default, sandbox=False))
-            self.assertFalse(inst_mod._should_cascade_wsl(ns_default, sandbox=True))
-            self.assertFalse(inst_mod._should_cascade_wsl(ns_local, sandbox=False))
-
-        captured_cmds: list[list[str]] = []
-
-        def _fake_run(cmd, *a, **kw):
-            captured_cmds.append(list(cmd))
-            if "--audit-upgrade" in cmd:
-                out = json.dumps({"summary": {"all_aligned": True}})
-            else:
-                out = "[*] note\n" + json.dumps({"ok": True, "written": 0})
-            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
-
-        with (
-            mock.patch.object(inst_mod, "_should_cascade_wsl", side_effect=lambda a, *, sandbox: (not sandbox and not a.local_only)),
-            mock.patch.object(inst_mod.subprocess, "run", side_effect=_fake_run),
-            mock.patch.object(deploy, "audit_upgrade", side_effect=lambda *a, **kw: {"summary": {"evaluated_clients": ["codex"], "all_aligned": True}}),
-            mock.patch.object(deploy, "build_install_plan", return_value=deploy.DeployPlan()),
-            mock.patch.object(deploy, "apply_plan", return_value={"ok": True, "dry_run": True, "written": 0}),
-            mock.patch.object(deploy, "uninstall_clients", return_value={"ok": True, "dry_run": True, "removed": 0}),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            rc_audit = inst_mod.main(["--audit-upgrade", "--app", "codex"])
-            self.assertEqual(rc_audit, 0)
-            rc_inst = inst_mod.main(["--app", "codex", "--dry-run", "--yes", "--runtime-only"])
-            self.assertEqual(rc_inst, 0)
-            rc_uninst = inst_mod.main(["--uninstall", "--app", "codex", "--dry-run", "--yes"])
-            self.assertEqual(rc_uninst, 0)
-            self.assertEqual(len(captured_cmds), 3)
-            self.assertIn("--audit-upgrade", captured_cmds[0])
-            self.assertIn("--local-only", captured_cmds[0])
-            self.assertIn("--runtime-only", captured_cmds[1])
-            self.assertIn("--skip-test", captured_cmds[1])
-            self.assertIn("--uninstall", captured_cmds[2])
-
-            captured_cmds.clear()
-            self.assertEqual(inst_mod.main(["--audit-upgrade", "--app", "codex", "--local-only"]), 0)
-            self.assertEqual(inst_mod.main(["--audit-upgrade", "--app", "codex", "--codex-home", str(REPO_ROOT / "tmp_sb")]), 0)
-            self.assertEqual(captured_cmds, [])
-
-            # 预演同样要求每个选定客户端指定独立自定义目录
-            partial_out = io.StringIO()
-            with contextlib.redirect_stdout(partial_out):
-                rc_partial = inst_mod.main(
-                    ["--app", "all", "--target-dir", str(REPO_ROOT / "tmp_sb"), "--dry-run"]
-                )
-            self.assertEqual(rc_partial, 1)
-            self.assertIn("自定义安装目录时，须为每个选定客户端指定目录", partial_out.getvalue())
-
-            # WSL 联动失败且本地回滚未能全部恢复时，仍输出备份位置与回滚错误
-            class _PartialUndo:
-                def rollback(self) -> None:
-                    raise RuntimeError("部分文件无法自动恢复，请按备份清单核对: ['demo']")
-
-            wsl_results = [
-                subprocess.CompletedProcess(["wsl"], 0, stdout=json.dumps({"ok": True}), stderr=""),
-                subprocess.CompletedProcess(["wsl"], 1, stdout="", stderr="sync failed"),
-            ]
-            rollback_out = io.StringIO()
-            with (
-                mock.patch.object(inst_mod, "_should_cascade_wsl", return_value=True),
-                mock.patch.object(inst_mod.subprocess, "run", side_effect=wsl_results),
-                mock.patch.object(deploy, "build_install_plan", return_value=deploy.DeployPlan()),
-                mock.patch.object(
-                    deploy,
-                    "apply_plan",
-                    return_value={"ok": True, "dry_run": False, "written": 1, "backup_dir": "C:/bk/demo"},
-                ),
-                mock.patch.object(deploy, "ChangeSet", return_value=_PartialUndo()),
-                contextlib.redirect_stdout(rollback_out),
-            ):
-                rc_rollback = inst_mod.main(["--app", "codex", "--yes", "--skip-test"])
-            self.assertEqual(rc_rollback, 1)
-            rollback_payload = json.loads(rollback_out.getvalue())
-            self.assertFalse(rollback_payload["ok"])
-            self.assertEqual(rollback_payload["backup_dir"], "C:/bk/demo")
-            self.assertFalse(rollback_payload["local_rolled_back"])
-            self.assertIn("无法自动恢复", rollback_payload["rollback_error"])
-            self.assertFalse(rollback_payload["wsl_sync"]["ok"])
-
-    def test_antigravity_uninstall_preserves_custom_rules_and_toml_escapes(self) -> None:
-        # 1. render._toml_str 正确转义回车与制表符且可通过 tomllib 解析
-        escaped = render._toml_str("第一行\r\n第二行\t缩进\"引号\"")
-        parsed = tomllib.loads(f"v = {escaped}\n")
-        self.assertEqual(parsed["v"], "第一行\r\n第二行\t缩进\"引号\"")
-
-        # 2. Antigravity 卸载保留受管区段外的用户自定义规则；无自定义内容时清空文件
-        with tempfile.TemporaryDirectory(prefix="test-l3-agy-uninst-") as tmp:
-            root = Path(tmp).resolve()
-            targets = deploy.ClientTargets(
-                antigravity=root / ".gemini" / "config" / "plugins" / "user-guard",
-                codex=root / ".codex",
-                claude=root / ".claude",
-                dsh=root / ".dsh",
-                opencode=root / ".config" / "opencode",
-            )
-            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["antigravity"], no_zotero=True)
-            res = deploy.apply_plan(plan, dry_run=False, sandbox=True)
-            self.assertTrue(res["ok"])
-
-            rules_file = targets.antigravity / "rules" / "AGENTS.md"
-            self.assertTrue(rules_file.is_file())
-            custom_note = "\n# 本机自定义补充规则\n- 仅保留在受管区段之外。\n"
-            rules_file.write_text(rules_file.read_text(encoding="utf-8") + custom_note, encoding="utf-8")
-
-            uninst = deploy.uninstall_clients(REPO_ROOT, targets, clients=["antigravity"], dry_run=False)
-            self.assertTrue(uninst["ok"])
-            self.assertTrue(rules_file.is_file())
-            remaining = rules_file.read_text(encoding="utf-8")
-            self.assertIn("本机自定义补充规则", remaining)
-            self.assertNotIn(render.MANAGED_START, remaining)
-
-
-    def test_rules_toml_and_mixed_hooks_roundtrip(self) -> None:
-        block = f"{render.MANAGED_START}\n受管正文\n{render.MANAGED_END}\n"
-        for text in ("  前言  \r\n\r\n  后记  ", "\ufeff# 原文\n\n末行", "  \n", "\ufeff\r\n"):
-            merged = render.merge_managed_fence(text, block)
-            self.assertEqual(render.merge_managed_fence(merged, block), merged)
-            self.assertEqual(render.strip_managed_fence(merged), text)
-        for broken in (render.MANAGED_START, render.MANAGED_END, block + block,
-                       render.MANAGED_END + "\n" + render.MANAGED_START):
-            with self.assertRaises(ValueError):
-                render.merge_managed_fence(broken, block)
-            with self.assertRaises(ValueError):
-                render.strip_managed_fence(broken)
-
-        for original in (
-            "[features] # 私有设置\nother=true\n", '["features"] # 引号\nother=true\n',
-            "features.other = true\n", "features = {other=true}\n",
-            "[other]\nhooks=false\n", "features.hooks=false\n", "features.codex_hooks=false\n",
-            "[features] # 遗留迁移\ncodex_hooks = true\nother = true\n",
-            "[other]\ncodex_hooks = true\n\n[features]\ncodex_hooks = true\nother = true\n",
-            "features.codex_hooks = true\n",
-            "features = {codex_hooks = true, other = true}\n",
-            '[mcp_servers.zotero] # 用户设置\ncommand="personal"\n',
-            '[mcp_servers.Zotero] # 大小写变体\ncommand="personal"\n',
-            'mcp_servers = {other = {command="x"}}\n',
-            'mcp_servers = {}\n',
-            'mcp_servers.other = {command="x"}\n',
-            '[mcp_servers]\nother = {command="x"}\n',
-            'note = """\n[features]\n"""\n',
-            "# trailing comment without newline",
-        ):
-            parsed = tomllib.loads(original)
-            merged = render.merge_codex_config_toml(original, zotero_exe="test")
-            feats = parsed.setdefault("features", {})
-            if "hooks" not in feats:
-                if feats.get("codex_hooks") is True:
-                    feats.pop("codex_hooks")
-                    feats["hooks"] = True
-                elif "codex_hooks" not in feats:
-                    feats["hooks"] = True
-            result = tomllib.loads(merged)
-            self.assertEqual(result["features"], feats)
-            z_key = "Zotero" if "Zotero" in parsed.get("mcp_servers", {}) else "zotero"
-            self.assertEqual(result["mcp_servers"][z_key]["command"], "personal" if "personal" in original else "test")
-            if z_key == "Zotero":
-                self.assertNotIn("zotero", result["mcp_servers"])
-            self.assertEqual(
-                {k: v for k, v in result["mcp_servers"].items() if k.casefold() != "zotero"},
-                {k: v for k, v in parsed.get("mcp_servers", {}).items() if k.casefold() != "zotero"},
-            )
-            self.assertEqual(render.merge_codex_config_toml(merged, zotero_exe="test"), merged)
-            if "note" in parsed:
-                self.assertEqual(result["note"], parsed["note"])
-        self.assertIsNone(render.merge_agy_zotero_mcp('{"mcpServers":{"Zotero":{"command":"x"}}}', "test"))
-        self.assertIsNone(render.merge_agy_zotero_mcp('{"mcpServers":{"custom":{"command":"/bin/zotero-mcp"}}}', "test"))
-        with self.assertRaises(tomllib.TOMLDecodeError):
-            render.merge_codex_config_toml("[features")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            clients = list(deploy.ALL_CLIENTS)
-            targets = deploy.ClientTargets(*(root / name for name in clients))
-            private = {"type": "command", "command": "python personal/uguard_hook.py"}
-            personal = {"matcher": "*", "hooks": [private]}
-            for name in ("codex", "claude"):
-                home = getattr(targets, name)
-                home.mkdir()
-                target = home / ("hooks.json" if name == "codex" else "settings.json")
-                target.write_text(json.dumps({"extra": "personal", "hooks": {"Stop": [
-                    {"matcher": "*", "hooks": [private, {"type": "command", "command": "python hooks/uguard_hook.py"}]}
-                ]}}), encoding="utf-8")
-            before = b"\xef\xbb\xbf  # Personal\r\n\r\nKeep.  "
-            (targets.codex / "AGENTS.md").write_bytes(before)
-            config = targets.codex / "config.toml"
-            config.write_bytes(b"\xef\xbb\xbf[features] # comment\r\nother = true\r\n")
-            settings = targets.claude / "settings.json"
-            settings.write_bytes(b"\xef\xbb\xbf" + settings.read_bytes() + b"\r\n")
-            for idx in range(2):
-                plan = deploy.build_install_plan(REPO_ROOT, targets, clients=clients, no_zotero=True)
-                applied = deploy.apply_plan(plan, sandbox=True)
-                self.assertEqual(config.read_bytes(), b"\xef\xbb\xbf[features] # comment\r\nhooks = true\r\nother = true\r\n")
-                self.assertTrue(settings.read_bytes().startswith(b"\xef\xbb\xbf"))
-                self.assertNotIn(b"\n", settings.read_bytes().replace(b"\r\n", b""))
-                if idx:
-                    self.assertEqual(applied["written"], 0)
-                for path in (targets.codex / "hooks.json", targets.claude / "settings.json"):
-                    current = json.loads(path.read_bytes())
-                    self.assertEqual(current["hooks"]["Stop"][0], personal)
-                    self.assertEqual(len(current["hooks"]["Stop"]), 2)
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=clients)
-            for path in (targets.codex / "hooks.json", targets.claude / "settings.json"):
-                self.assertEqual(json.loads(path.read_bytes()), {"extra": "personal", "hooks": {"Stop": [personal]}})
-            self.assertEqual((targets.codex / "AGENTS.md").read_bytes(), before)
-            self.assertTrue(settings.read_bytes().startswith(b"\xef\xbb\xbf"))
-            self.assertNotIn(b"\n", settings.read_bytes().replace(b"\r\n", b""))
-
-    def test_audit_and_dry_run_report_empty_legacy_directories(self) -> None:
-        import contextlib
-        import io
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            targets = deploy.ClientTargets(*(root / name for name in deploy.ALL_CLIENTS))
-            legacy_dir = targets.codex / "skills" / "cae-harness"
-            legacy_dir.mkdir(parents=True)
-            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["codex"], no_zotero=True)
-            self.assertIn(legacy_dir, plan.retire_dirs)
-            report = deploy.audit_upgrade(REPO_ROOT, targets, clients=["codex"], no_zotero=True)
-            self.assertIn(str(legacy_dir), report["codex"]["legacy_files"])
-            self.assertFalse(report["summary"]["all_aligned"])
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                deploy.apply_plan(plan, dry_run=True, sandbox=True)
-            self.assertIn(f"[Dry-Run RETIRE DIR] {legacy_dir}", out.getvalue().splitlines())
-
-    def test_runtime_only_audit_full_scan_and_private_files(self) -> None:
-        from runtime.l3_meta import evolve
-        from unittest import mock
-        for runtime_only in (False, True):
-            with self.subTest(runtime_only=runtime_only), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve()
-                clients = list(deploy.ALL_CLIENTS)
-                targets = deploy.ClientTargets(*(root / name for name in clients))
-                extra_files = (
-                    targets.claude / "skills/cae-history/scripts/personal.py",
-                    targets.codex / "skills/cae-axioms/scripts/_axiom_lib/old.py",
-                    targets.codex / "skills/cae-axioms/scripts/_axiom_lib/notes.local.txt",
-                    targets.codex / "skills/cae-interop/extra.local.yaml",
-                    targets.dsh / "skills/fleet-evolve/work.txt",
-                    targets.antigravity / "hooks/_lib/local_module.py",
-                )
-                for p in extra_files:
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_bytes(b"custom")
-                opts = dict(clients=clients, runtime_only=runtime_only, no_zotero=True)
-                plan = deploy.build_install_plan(REPO_ROOT, targets, **opts)
-                deploy.apply_plan(plan, sandbox=True)
-                before = {p: p.stat().st_mtime_ns for p in root.rglob("*")}
-                check = deploy.audit_upgrade(REPO_ROOT, targets, **opts)
-                self.assertTrue(check["summary"]["all_aligned"], check)
-                self.assertEqual(check["summary"]["runtime_only"], runtime_only)
-                with mock.patch.object(evolve.catalog, "discover_fleet", return_value={
-                    "python": "3.14", "clients": {n: {} for n in ("agy", "claude", "codex", "dsh", "opencode")}
-                }):
-                    scan = evolve.full_scan(REPO_ROOT, targets, app="codex", local_only=True, offline=True,
-                                            runtime_only=runtime_only, no_zotero=opts['no_zotero'], probe_cli_help=False)
-                self.assertTrue(scan["summary"]["local_upgrade_aligned"])
-                self.assertEqual(scan["upgrade_audit"]["summary"]["evaluated_clients"], ["codex"])
-                self.assertEqual(before, {p: p.stat().st_mtime_ns for p in root.rglob("*")})
-                if runtime_only:
-                    self.assertFalse(deploy.audit_upgrade(REPO_ROOT, targets, no_zotero=True)["summary"]["all_aligned"])
-                deploy.uninstall_clients(REPO_ROOT, targets, clients=clients, runtime_only=runtime_only)
-                for p in extra_files:
-                    self.assertEqual(p.read_bytes(), b"custom")
-
-    def test_preflight_rollback_and_backup_manifest(self) -> None:
-        from unittest import mock
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            targets = deploy.ClientTargets(*(root / name for name in deploy.ALL_CLIENTS))
-            targets.dsh.mkdir()
-            invalid = targets.dsh / "AGENTS.md"
-            invalid.write_text(render.MANAGED_END, encoding="utf-8")
-            for dry in (True, False):
-                with self.assertRaises(ValueError):
-                    deploy.build_install_plan(REPO_ROOT, targets, clients=["codex", "dsh"], no_zotero=True)
-                self.assertFalse(targets.codex.exists())
-                targets.codex.mkdir()
-                marker = targets.codex / "hooks.json"
-                marker.write_bytes(b"{}")
-                with self.assertRaises(ValueError):
-                    deploy.uninstall_clients(REPO_ROOT, targets, clients=["codex", "dsh"], dry_run=dry)
-                self.assertEqual(marker.read_bytes(), b"{}")
-                marker.unlink()
-                targets.codex.rmdir()
-            invalid.write_bytes(b"original")
-            new = root / "nested/test"
-            later = root / "will-fail"
-            plan = deploy.DeployPlan(writes={invalid: b"updated", new: b"created", later: b"unreachable"})
-            writer = deploy.core.atomic_write_bytes
-
-            def fail_once(path, data, **kwargs):
-                if path == later:
-                    raise OSError("模拟后续文件写入失败")
-                return writer(path, data, **kwargs)
-
-            with mock.patch.object(deploy.core, "atomic_write_bytes", side_effect=fail_once):
-                with self.assertRaises(OSError):
-                    deploy.apply_plan(plan, sandbox=True)
-            self.assertEqual(invalid.read_bytes(), b"original")
-            self.assertFalse(new.parent.exists())
-            self.assertFalse(later.exists())
-            with mock.patch.object(deploy, "_backup_root", return_value=root / "backup"):
-                res = deploy.apply_plan(plan, sandbox=True)
-            backup = Path(res["backup_dir"])
-            manifest = json.loads((backup / "manifest.json").read_bytes())
-            self.assertEqual((backup / manifest[0]["original"]).read_bytes(), b"original")
-            self.assertIsNone(manifest[1]["original"])
-
-    def test_shared_configuration_validation_and_legacy_hook_preservation(self) -> None:
-        self.assertIsNone(render.merge_agy_zotero_mcp('{"mcpServers":{"zotero":{}}}', "test"))
-        for config in ('{"plugins":[]}', '{"plugins":{"user-guard":1}}',
-                       '{"plugins":{"user-guard":{"enabled":"no"}}}', '{"a":1,"a":2}', '{"v":NaN}'):
-            with self.assertRaises(ValueError):
-                render.merge_agy_plugin_enabled(config)
-        with self.assertRaises(ValueError):
-            render.merge_settings_hooks('{"hooks":{"Stop":[]},"hooks":{}}', {})
-        for blank in ("", "  \n"):
-            merged = render.merge_settings_hooks(blank, {"hooks": {"Stop": [{"hooks": []}]}})
-            self.assertEqual(json.loads(merged), {"hooks": {"Stop": [{"hooks": []}]}})
-            self.assertIn("mcpServers", json.loads(render.merge_agy_zotero_mcp(blank, "test")))
-            self.assertTrue(json.loads(render.merge_agy_plugin_enabled(blank))["plugins"]["user-guard"]["enabled"])
-        keep = {"plugins": {"user-guard": {"other": 1}}}
-        enabled = render.merge_agy_plugin_enabled(json.dumps(keep))
-        self.assertEqual(json.loads(render.merge_agy_plugin_enabled(enabled, remove_only=True)), keep)
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp).resolve()
-            targets = deploy.ClientTargets(*(base / name for name in deploy.ALL_CLIENTS))
-            targets.claude.mkdir()
-            legacy = targets.claude / "hooks.json"
-            user = {"type": "command", "command": "python my_custom.py"}
-            group = {"hooks": {"Stop": [{"matcher": ".*", "hooks": [user, {"command": "python status_guard.py"}]}]}}
-            legacy.write_text(json.dumps(group), encoding="utf-8")
-            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["claude"], no_zotero=True)
-            deploy.apply_plan(plan, sandbox=True)
-            group["hooks"]["Stop"][0]["hooks"] = [user]
-            self.assertEqual(json.loads(legacy.read_bytes()), group)
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=["claude"])
-            self.assertEqual(json.loads(legacy.read_bytes()), group)
-
-    def test_zotero_optional_components_follow_same_mode(self) -> None:
-        from unittest import mock
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(deploy.probe, "detect_zotero_mcp", return_value="demo-zotero"):
-            base = Path(tmp).resolve()
-            targets = deploy.ClientTargets(
-                base / "agy/plugins/user-guard",
-                base / "codex",
-                base / "claude",
-                base / "dsh",
-                base / "opencode",
-            )
-            clients = ["codex", "antigravity"]
-            without = deploy.build_install_plan(REPO_ROOT, targets, clients=clients, no_zotero=True)
-            deploy.apply_plan(without, sandbox=True)
-            self.assertTrue(deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, no_zotero=True)["summary"]["all_aligned"])
-            default = deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, no_zotero=False)
-            from runtime.l3_meta import evolve
-            with mock.patch.object(evolve.catalog, "discover_fleet", return_value={
-                "python": "3.14", "clients": {n: {} for n in ("agy", "claude", "codex", "dsh", "opencode")}
-            }):
-                report = evolve.full_scan(REPO_ROOT, targets, app="codex", local_only=True, offline=True, probe_cli_help=False)
-                self.assertFalse(report["summary"]["local_upgrade_aligned"])
-                self.assertIn(str(targets.codex / "config.toml"), report["upgrade_audit"]["codex"]["drift_files"])
-            self.assertFalse(default["summary"]["all_aligned"])
-            self.assertIn(str(base / "agy/mcp_config.json"), default["antigravity"]["missing_files"])
-            self.assertIn(str(targets.codex / "config.toml"), default["codex"]["drift_files"])
-            with_mcp = deploy.build_install_plan(REPO_ROOT, targets, clients=clients, no_zotero=False)
-            deploy.apply_plan(with_mcp, sandbox=True)
-            self.assertTrue(deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, no_zotero=False)["summary"]["all_aligned"])
-
-    def test_cascade_modes_and_noninteractive_safety(self) -> None:
-        import contextlib
-        import io
-        import install
-        from unittest import mock
-        with (mock.patch.object(install, "_should_cascade_wsl", return_value=True),
-              mock.patch.object(install, "_run_wsl_cascade", return_value={"ok": True}) as peer,
-              mock.patch.object(deploy, "audit_upgrade", return_value={"summary": {"all_aligned": True}}),
-              mock.patch.object(install.sys, "stdin", io.StringIO()), contextlib.redirect_stdout(io.StringIO())):
-            args = ["--app", "codex", "--runtime-only", "--no-zotero"]
-            self.assertEqual(install.main(["--audit-upgrade", *args]), 0)
-            self.assertIn("--runtime-only", peer.call_args.args[0])
-            self.assertIn("--no-zotero", peer.call_args.args[0])
-            for flags in ([], ["--uninstall"], ["--check"], ["--offline"]):
-                self.assertNotEqual(install.main(flags), 0)
-            self.assertEqual(peer.call_count, 1)
-            with tempfile.TemporaryDirectory() as tmp:
-                target = Path(tmp).resolve() / "file"
-                target.write_bytes(b"original")
-                plan = deploy.DeployPlan(writes={target: b"change"})
-                peer.side_effect = [{"ok": True}, {"ok": False}]
-                with (mock.patch.object(deploy, "build_install_plan", return_value=plan),
-                      mock.patch.object(deploy, "_backup_root", return_value=target.parent / "backups")):
-                    self.assertNotEqual(install.main([*args, "--yes", "--skip-test"]), 0)
-                self.assertEqual(target.read_bytes(), b"original")
-
-    def test_v631_toml_str_escapes_backspace_and_formfeed(self) -> None:
-        raw = "a\bb\fc\td\ne\\f\"g"
-        escaped = render._toml_str(raw)
-        self.assertIn(r"\b", escaped)
-        self.assertIn(r"\f", escaped)
-        parsed = render.tomllib.loads(f"v = {escaped}\n")
-        self.assertEqual(parsed["v"], raw)
-
-    def test_expand_apps_comma_aliases_symmetric_mode_switch_and_isolated_flat_cli(self) -> None:
-        from contextlib import closing
-        import sqlite3
-
-        # 1. --app 逗号组合与短别名解析
-        self.assertEqual(deploy.expand_apps("agy,codex"), ["antigravity", "codex"])
-        self.assertEqual(deploy.expand_apps("oc,agy"), ["antigravity", "opencode"])
-        self.assertEqual(deploy.expand_apps("dsh, claude, agy"), ["antigravity", "claude", "dsh"])
-        self.assertEqual(deploy.expand_apps("both"), ["antigravity", "codex"])
-        self.assertEqual(deploy.expand_apps("all"), list(deploy.ALL_CLIENTS))
-        for bad_app in ("", "agy,", ",codex", "unknown"):
-            with self.assertRaises(ValueError):
-                deploy.expand_apps(bad_app)
-
-        # 2. full <-> --runtime-only 对称切换、cases.local.jsonl / personal.py / .pyc 保护、平铺部署隔离执行与卸载无残留
-        with tempfile.TemporaryDirectory(prefix="test-l3-modeswitch-") as tmp:
-            base = Path(tmp).resolve()
-            targets = deploy.ClientTargets(
-                antigravity=base / "agy" / "plugins" / "user-guard",
-                codex=base / "codex",
-                claude=base / "claude",
-                dsh=base / "dsh",
-                opencode=base / "opencode",
-            )
-            clients = list(deploy.ALL_CLIENTS)
-            full_plan = deploy.build_install_plan(REPO_ROOT, targets, clients=clients, no_zotero=True)
-            deploy.apply_plan(full_plan, sandbox=True)
-
-            # 在已部署目录之外以 -I -B 隔离运行平铺脚本，确保无 REPO_ROOT 依赖且零 __pycache__
-            for rel_cli in (
-                targets.codex / "skills/cae-axioms/scripts/cae_axioms.py",
-                targets.codex / "skills/cae-history/scripts/cae_history.py",
-                targets.codex / "skills/cae-interop/scripts/peer_agent.py",
-                targets.codex / "hooks/uguard_hook.py",
-            ):
-                proc = subprocess.run(
-                    [sys.executable, "-I", "-B", "-X", "utf8", str(rel_cli), "--help"],
-                    cwd=base,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=15,
-                    check=False,
-                )
-                self.assertEqual(proc.returncode, 0, f"{rel_cli}: {proc.stderr}")
-            self.assertEqual(list(base.rglob("__pycache__")), [])
-
-            # 注入用户私有 cases.local.jsonl、personal.py 与字节码缓存（含受管同名词干扩展 core.local.cpython-314.pyc）
-            full_plugin_obj = json.loads((targets.antigravity / "plugin.json").read_text(encoding="utf-8"))
-            self.assertTrue(any("cae-writing" in p for p in full_plugin_obj["suggestedPrompts"]))
-            self.assertTrue(any("cae_axioms.py" in p for p in full_plugin_obj["suggestedPrompts"]))
-
-            local_cases = targets.codex / "skills/cae-axioms/cases/cases.local.jsonl"
-            local_cases.write_text('{"case_id":"LOCAL-0001"}\n', encoding="utf-8")
-            personal_py = targets.codex / "skills/cae-axioms/scripts/personal.py"
-            personal_py.write_text("X = 1\n", encoding="utf-8")
-            pycache_dir = personal_py.parent / "__pycache__"
-            pycache_dir.mkdir(parents=True)
-            managed_pyc = pycache_dir / "cae_axioms.cpython-314.pyc"
-            managed_core_pyc = pycache_dir / "core.cpython-314.pyc"
-            core_local_pyc = pycache_dir / "core.local.cpython-314.pyc"
-            personal_pyc = pycache_dir / "personal.cpython-314.pyc"
-            managed_pyc.write_bytes(b"pyc-managed")
-            managed_core_pyc.write_bytes(b"pyc-managed-core")
-            core_local_pyc.write_bytes(b"pyc-core-local")
-            personal_pyc.write_bytes(b"pyc-personal")
-
-            # 切换前 --audit-upgrade --runtime-only 必须检出仍留在磁盘上的受管科研技能
-            pre_rt_audit = deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, runtime_only=True, no_zotero=True)
-            self.assertFalse(pre_rt_audit["summary"]["all_aligned"])
-
-            # 执行 full -> --runtime-only 切换
-            rt_plan = deploy.build_install_plan(REPO_ROOT, targets, clients=clients, runtime_only=True, no_zotero=True)
-            deploy.apply_plan(rt_plan, sandbox=True)
-            self.assertFalse((targets.antigravity / "skills/cae-axioms").exists())
-            self.assertFalse((targets.antigravity / "skills/cae-writing").exists())
-            self.assertFalse((targets.codex / "skills/cae-axioms/SKILL.md").exists())
-            self.assertFalse(managed_pyc.exists())
-            self.assertFalse(managed_core_pyc.exists())
-            self.assertTrue(core_local_pyc.is_file())
-            self.assertTrue(local_cases.is_file())
-            self.assertTrue(personal_py.is_file())
-            self.assertTrue(personal_pyc.is_file())
-
-            rt_plugin_raw = (targets.antigravity / "plugin.json").read_bytes()
-            self.assertNotIn(b"\r", rt_plugin_raw)
-            rt_plugin_txt = rt_plugin_raw.decode("utf-8")
-            self.assertNotIn("cae_axioms.py", rt_plugin_txt)
-            self.assertNotIn("cae-writing", rt_plugin_txt)
-            rt_plugin_obj = json.loads(rt_plugin_txt)
-            self.assertEqual(len(rt_plugin_obj["suggestedPrompts"]), 2)
-
-            # 切换后尽管含 cases.local.jsonl、personal.py 与 core.local.cpython-314.pyc，--audit-upgrade --runtime-only 必须精确返回 all_aligned=True
-            post_rt_audit = deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, runtime_only=True, no_zotero=True)
-            self.assertTrue(post_rt_audit["summary"]["all_aligned"], post_rt_audit)
-
-            # 即便在完整安装后直接运行 --uninstall --runtime-only，也不得残留孤儿科研技能目录，且须保留 core.local.cpython-314.pyc
-            full_plan_2 = deploy.build_install_plan(REPO_ROOT, targets, clients=["antigravity"], no_zotero=True)
-            deploy.apply_plan(full_plan_2, sandbox=True)
-            self.assertTrue((targets.antigravity / "skills/cae-axioms/SKILL.md").is_file())
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=clients, runtime_only=True)
-            self.assertFalse(targets.antigravity.exists())
-            self.assertTrue(local_cases.is_file())
-            self.assertTrue(personal_py.is_file())
-            self.assertTrue(core_local_pyc.is_file())
-
-            # 3. CC Switch Zotero MCP 只读归属判定与损坏配置路径上下文报错
-            fake_db = base / "cc-switch.db"
-            with closing(sqlite3.connect(fake_db)) as conn:
-                conn.execute("CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, enabled_codex INTEGER)")
-                conn.execute("INSERT INTO mcp_servers VALUES ('zotero', 'Zotero MCP', 0)")
-                conn.commit()
-            mtime_before = fake_db.stat().st_mtime_ns
-            self.assertTrue(probe.ccswitch_owns_zotero_mcp(fake_db))
-            self.assertEqual(fake_db.stat().st_mtime_ns, mtime_before)
-
-            bad_codex = base / "bad_codex"
-            bad_codex.mkdir()
-            bad_toml = bad_codex / "config.toml"
-            bad_toml.write_text("[features\nbroken", encoding="utf-8")
-            bad_targets = deploy.ClientTargets(base / "b_agy", bad_codex, base / "b_claude", base / "b_dsh", base / "b_oc")
-            with self.assertRaises(ValueError) as ctx:
-                deploy.build_install_plan(REPO_ROOT, bad_targets, clients=["codex"], no_zotero=True)
-            self.assertIn(str(bad_toml), str(ctx.exception))
-
-    def test_stage2b_probe_fallback_bounded_deploy_and_wsl_token_redaction(self) -> None:
-        from contextlib import closing
-        import shutil
-        import sqlite3
-        import install
-        from unittest import mock
-
-        with tempfile.TemporaryDirectory(prefix="test-rt4-l3-") as tmp:
-            base = Path(tmp).resolve()
-
-            # 1. probe.ccswitch_owns_zotero_mcp 回退直查 SQLite 分支解析 server_config.command（支持 Windows/POSIX 路径）
-            fb_db = base / "cc-switch-fallback.db"
-            with closing(sqlite3.connect(fb_db)) as conn:
-                conn.execute(
-                    'CREATE TABLE mcp_servers ("id" TEXT PRIMARY KEY, "name" TEXT, "server_config" TEXT)'
-                )
-                conn.execute(
-                    "INSERT INTO mcp_servers VALUES (?, ?, ?)",
-                    ("lit", "Literature", json.dumps({"command": r"C:\Tools\zotero-mcp.exe"})),
-                )
-                conn.commit()
-            # 传入不含 mcp_servers 列表的 cc_info 强制进入直接 SQLite 回退分支
-            self.assertTrue(probe.ccswitch_owns_zotero_mcp(fb_db, cc_info={"db_present": True}))
-
-            other_db = base / "cc-switch-other.db"
-            with closing(sqlite3.connect(other_db)) as conn:
-                conn.execute('CREATE TABLE mcp_servers ("id" TEXT PRIMARY KEY, "name" TEXT, "server_config" TEXT)')
-                conn.execute(
-                    "INSERT INTO mcp_servers VALUES (?, ?, ?)",
-                    ("fs", "Filesystem", json.dumps({"command": "npx"})),
-                )
-                conn.commit()
-            self.assertFalse(probe.ccswitch_owns_zotero_mcp(other_db, cc_info={"db_present": True}))
-
-            # probe 复用 core.readonly_sqlite_snapshot 与 core.quote_sqlite_ident，默认上限为 512 MiB
-            self.assertFalse(hasattr(probe, "_copy_bounded_nofollow"))
-            self.assertFalse(hasattr(probe, "_qident"))
-            self.assertEqual(probe._CCSWITCH_DB_MAX_BYTES, 512 * 1024 * 1024)
-            with self.assertRaises(ValueError):
-                with deploy.core.readonly_sqlite_snapshot(fb_db, max_bytes=16):
-                    pass
-
-            # 2. deploy._read_file 委托 core.read_bounded_bytes（缺失返回 None，正常返回原文，超限抛 ValueError）
-            self.assertIsNone(deploy._read_file(base / "nonexistent.txt"))
-            reg_file = base / "regular.txt"
-            reg_file.write_bytes(b"hello-deploy\n")
-            self.assertEqual(deploy._read_file(reg_file), b"hello-deploy\n")
-            with mock.patch.object(deploy, "_MANAGED_FILE_MAX_BYTES", 4):
-                with self.assertRaises(ValueError):
-                    deploy._read_file(reg_file)
-
-            # 3. deploy._backup_root(sandbox=True) 沙箱备份目录创建与 POSIX UID/0o700 归属保护
-            bdir = deploy._backup_root(sandbox=True)
-            try:
-                self.assertTrue(bdir.is_dir())
-                if os.name != "nt" and hasattr(os, "getuid"):
-                    self.assertEqual(bdir.parent.name, f"cae-runtime-sandbox-backups-{os.getuid()}")
-                    self.assertEqual(bdir.parent.lstat().st_mode & 0o077, 0)
-            finally:
-                shutil.rmtree(bdir, ignore_errors=True)
-
-            # 4. install._run_wsl_cascade 仅脱敏 240 字符错误尾部中的密钥令牌，保留本机排障路径（R4）
-            tok_sk = "sk-proj-" + ("X" * 24)
-            tok_gh = "ghp_" + ("Y" * 24)
-            local_diag_path = r"C:\Users\demo\work\config.toml"
-            fake_stderr = f"WSL failed at {local_diag_path} with token {tok_sk} and {tok_gh}"
-            fake_proc = subprocess.CompletedProcess(["wsl"], 1, stdout="", stderr=fake_stderr)
-            with mock.patch.object(install.subprocess, "run", return_value=fake_proc):
-                casc = install._run_wsl_cascade(["--audit-upgrade", "--local-only"])
-            self.assertFalse(casc["ok"])
-            self.assertIn(local_diag_path, casc["error"])
-            self.assertNotIn(tok_sk, casc["error"])
-            self.assertNotIn(tok_gh, casc["error"])
-            self.assertIn("<REDACTED>", casc["error"])
-
-    def test_v605_full_legacy_tree_upgrade_zero_residual_and_boundary_safety(self) -> None:
-        """模拟 V5.x-V6.0.5（含 V6.1.3 内联备份与 V6.3.0 分层案例包）全量旧目录跨代升级归零及极端边界保护。"""
-        import hashlib
-        from unittest import mock
-
-        with tempfile.TemporaryDirectory(prefix="t-l3-mig-") as tmp:
-            deep_cn = Path(tmp).resolve() / "跨代升级中文深层目录_流固耦合课题组" / "沙箱客户端状态"
-            targets = deploy.ClientTargets(
-                antigravity=deep_cn / "agy" / "plugins" / "user-guard",
-                codex=deep_cn / "codex",
-                claude=deep_cn / "claude",
-                dsh=deep_cn / "dsh",
-                opencode=deep_cn / "opencode",
-            )
-
-            # 1. 铺设 V5.x-V6.0.5 + V6.1.3 + V6.3.0 全量历史受管残留文件与 __pycache__ 字节码
-            for cli in deploy.ALL_CLIENTS:
-                croot = getattr(targets, cli)
-                sdir = croot / "skills"
-                for rel in deploy._RETIRED_SKILL_FILES:
-                    fp = sdir / rel
-                    deploy.core.atomic_write_text(fp, "# historical managed skill asset\n")
-                    if fp.suffix == ".py":
-                        deploy.core.atomic_write_bytes(
-                            fp.parent / "__pycache__" / f"{fp.stem}.cpython-314.pyc",
-                            b"\x00\x00\x00\x00",
-                        )
-                for rel in deploy.RETIRED_AXIOM_FILES:
-                    deploy.core.atomic_write_text(sdir / "cae-axioms" / rel, "# historical axiom asset\n")
-                for rel in deploy._RETIRED_CLIENT_EXTRA_FILES.get(cli, ()):
-                    deploy.core.atomic_write_text(croot / rel, "# historical extra asset\n")
-                if cli not in ("dsh", "opencode"):
-                    # [M-B5] 预置旧版非空 hooks/_lib/__init__.py，验证升级后原子覆写为空字节包标记
-                    deploy.core.atomic_write_bytes(croot / "hooks" / "_lib" / "__init__.py", b"# legacy v6.0.4 non-empty init\n")
-                    for rel in deploy.RETIRED_HOOK_FILES:
-                        fp = croot / "hooks" / rel
-                        deploy.core.atomic_write_text(fp, "# historical hook asset\n")
-                        if fp.suffix == ".py":
-                            deploy.core.atomic_write_bytes(
-                                fp.parent / "__pycache__" / f"{fp.stem}.cpython-314.pyc",
-                                b"\x00\x00\x00\x00",
-                            )
-
-                # V6.1.3 内容寻址内联备份 .user-guard-backup/<sha256>/...
-                old_bytes = b"# v6.0.4 backed up skill\n"
-                old_sha = hashlib.sha256(old_bytes).hexdigest()
-                deploy.core.atomic_write_bytes(
-                    sdir / "cae-harness" / ".user-guard-backup" / old_sha / "SKILL.md",
-                    old_bytes,
-                )
-            deep_bak_bytes = b"# v6.1.3 antigravity root deep inline backup\n"
-            deep_bak_sha = hashlib.sha256(deep_bak_bytes).hexdigest()
-            deploy.core.atomic_write_bytes(
-                targets.antigravity
-                / ".user-guard-backup"
-                / deep_bak_sha
-                / "skills"
-                / "cae-harness"
-                / "scripts"
-                / "coverage_gate.py",
-                deep_bak_bytes,
-            )
-
-            deploy.core.atomic_write_text(
-                targets.antigravity / "plugin.json",
-                json.dumps({"name": "user-guard", "version": "6.0.4"}),
-            )
-
-            # 2. 预置用户私有文件与 ATK1-ATK8 极端边界样本（必须 100% 保留）
-            deploy.core.atomic_write_text(
-                targets.codex / "skills" / "cae-harness" / "fleet_profile.local.json",
-                '{"runtime_tunables":{"tag":"keep-me"}}\n',
-            )
-            local_cases = targets.codex / "skills" / "cae-axioms" / "cases" / "cases.local.jsonl"
-            deploy.core.atomic_write_text(local_cases, '{"case_id":"LOCAL-001"}\n')
-            private_layer3 = (
-                targets.claude
-                / "skills"
-                / "cfd-sciml-research-dossier"
-                / "references"
-                / "layer3-private-turbulence-notes.md"
-            )
-            deploy.core.atomic_write_text(private_layer3, "# Private Layer 3 Research Notes\n")
-            custom_user_script = targets.antigravity / "skills" / "my-custom-solver" / "run.py"
-            deploy.core.atomic_write_text(custom_user_script, "print('custom')\n")
-
-            # [ATK1] 用户在现役 hooks/_lib 下自建空子目录，以及在无层号残留的 dsh cases/packs 下自建空子目录，均严禁误删
-            user_empty_hook_pkg = targets.codex / "hooks" / "_lib" / "my_user_pkg"
-            deploy.core.win_fs_path(user_empty_hook_pkg).mkdir(parents=True, exist_ok=True)
-            for lvl in ("L0", "L1", "L2H", "L2E"):
-                lvl_dir = targets.dsh / "skills" / "cae-axioms" / "cases" / "packs" / lvl
-                for f_fs in list(deploy.core.win_fs_path(lvl_dir).glob("*")):
-                    f_fs.unlink()
-                deploy.core.win_fs_path(lvl_dir).rmdir()
-            user_empty_pack_dir = targets.dsh / "skills" / "cae-axioms" / "cases" / "packs" / "my_user_pack"
-            deploy.core.win_fs_path(user_empty_pack_dir).mkdir(parents=True, exist_ok=True)
-
-            # Claude V5.x 旧路由目录（用户改写过的 router.json 严格保留）
-            router_dir = targets.claude / "router"
-            for rname in deploy.RETIRED_CLAUDE_ROUTER_FILES:
-                content = (
-                    "# Claude Code 本地轻量路由器\nccswitch_db = ''\n"
-                    if rname == "router.py"
-                    else json.dumps(deploy._HISTORICAL_DEFAULT_ROUTER_CONFIGS[0])
-                    if rname.endswith(".json")
-                    else "# legacy router file\n"
-                )
-                deploy.core.atomic_write_text(router_dir / rname, content)
-            custom_router_json = router_dir / "router.json"
-            deploy.core.atomic_write_text(
-                custom_router_json,
-                json.dumps({"listen": "127.0.0.1", "port": 18240, "custom_route": True}),
-            )
-
-            # [ATK3 / ATK4 / ATK5] Claude settings.json 与独立 hooks.json 混合边界：
-            # - 跨机用户主目录旧钩子 C:/Users/demo/.claude/hooks/status_guard.py -> 必须清理
-            # - 工作区项目级钩子 C:/work/myproj/.claude/hooks/status_guard.py -> 必须保留（ATK5）
-            # - echo 文本含 policy.json / __init__.py / personal/status_guard.py -> 不得误豁免旧文件退役（ATK3）
-            # - 独立 claude/hooks.json 引用 bash <claude>/hooks/background_status.py -> 必须保护磁盘同名脚本（ATK4）
-            proj_custom_hook = {"type": "command", "command": "python3 C:/work/myproj/.claude/hooks/status_guard.py"}
-            echo_noise_hook = {
-                "type": "command",
-                "command": "echo 'using policy.json and mypkg/__init__.py and personal/status_guard.py'",
-            }
-            standalone_bash_hook = {
-                "type": "command",
-                "command": f"bash {(targets.claude / 'hooks' / 'background_status.py').as_posix()}",
-            }
-            deploy.core.atomic_write_text(
-                targets.claude / "settings.json",
-                json.dumps({
-                    "hooks": {
-                        "PreToolUse": [{"hooks": [
-                            {"type": "command", "command": "python3 C:/Users/demo/.claude/hooks/status_guard.py"},
-                            proj_custom_hook,
-                        ]}],
-                        "Notification": [{"hooks": [echo_noise_hook]}],
-                    }
-                }),
-            )
-            deploy.core.atomic_write_text(
-                targets.claude / "hooks.json",
-                json.dumps({
-                    "hooks": {
-                        "Stop": [{"hooks": [
-                            {"type": "command", "command": "python3 /home/example/.claude/hooks/handoff_gate.py"},
-                            standalone_bash_hook,
-                        ]}],
-                    }
-                }),
-            )
-
-            # 3. [M-B1] 按当前宿主平台在无 dsh 可执行文件模拟下执行五端升级与一致性核查
-            with mock.patch("shutil.which", return_value=None):
-                plan = deploy.build_install_plan(
-                    REPO_ROOT,
-                    targets,
-                    clients=list(deploy.ALL_CLIENTS),
-                    no_zotero=True,
-                )
-                self.assertNotIn(targets.codex / "hooks" / "_lib", plan.retire_dirs)
-                self.assertNotIn(user_empty_hook_pkg, plan.retire_dirs)
-                self.assertNotIn(user_empty_pack_dir, plan.retire_dirs)
-                applied = deploy.apply_plan(plan, dry_run=False, sandbox=True)
-                self.assertTrue(applied["ok"])
-
-                audit = deploy.audit_upgrade(
-                    REPO_ROOT,
-                    targets,
-                    clients=list(deploy.ALL_CLIENTS),
-                    no_zotero=True,
-                )
-
-            # 4. 断言五端升级后 legacy_files 全部归零且 all_aligned 为 True
-            for cli in deploy.ALL_CLIENTS:
-                self.assertEqual(audit[cli]["legacy_files"], [], f"{cli} 仍残留旧文件: {audit[cli]['legacy_files']}")
-                self.assertTrue(audit[cli]["aligned"], audit[cli])
-            self.assertTrue(audit["summary"]["all_aligned"], audit)
-
-            # 5. 断言旧资产清空、_lib/__init__.py 覆写为空包标记，且私有文件与 ATK1/3/4/5 边界全部成立
-            self.assertFalse(deploy.core.win_fs_path(targets.codex / "skills" / "cae-harness").exists())
-            self.assertFalse(deploy.core.win_fs_path(targets.codex / "skills" / "fleet-evolve").exists())
-            self.assertFalse(deploy.core.win_fs_path(targets.codex / "skills" / "cfd-sciml-research-dossier").exists())
-            self.assertFalse(deploy.core.win_fs_path(targets.codex / "skills" / "cae-axioms" / "cases" / "packs").exists())
-            self.assertEqual(deploy._read_file(targets.codex / "hooks" / "_lib" / "__init__.py"), b"")
-            self.assertFalse(deploy.core.win_fs_path(targets.codex / "hooks" / "_lib" / "shell_lex.py").exists())
-            self.assertTrue(deploy.core.win_fs_path(targets.codex / "hooks" / "_lib" / "core.py").is_file())
-            self.assertTrue(deploy.core.win_fs_path(user_empty_hook_pkg).is_dir())
-            self.assertTrue(deploy.core.win_fs_path(user_empty_pack_dir).is_dir())
-            self.assertTrue(deploy.core.win_fs_path(targets.codex / "skills" / "cae-interop" / "fleet_profile.local.json").is_file())
-            self.assertTrue(deploy.core.win_fs_path(local_cases).is_file())
-            self.assertTrue(deploy.core.win_fs_path(private_layer3).is_file())
-            self.assertFalse(deploy.core.win_fs_path(targets.claude / "skills" / "cfd-sciml-research-dossier" / "SKILL.md").exists())
-            self.assertTrue(deploy.core.win_fs_path(custom_user_script).is_file())
-            self.assertTrue(deploy.core.win_fs_path(custom_router_json).is_file())
-            self.assertFalse(deploy.core.win_fs_path(router_dir / "router.py").exists())
-            # [ATK3] 现役或旧版 handoff/policy.json 须无损保留；echo 命令不豁免旧脚本 status_guard.py 退役
-            for client_root in (targets.antigravity, targets.codex, targets.claude):
-                policy = client_root / "hooks" / "state" / "handoff" / "policy.json"
-                self.assertEqual(deploy._read_file(policy), b"# historical hook asset\n")
-            self.assertFalse(deploy.core.win_fs_path(targets.claude / "hooks" / "status_guard.py").exists())
-            # [ATK4] claude/hooks.json 自定义引用的同名脚本保留，跨机旧钩子清除
-            self.assertTrue(deploy.core.win_fs_path(targets.claude / "hooks" / "background_status.py").is_file())
-            merged_claude = json.loads(deploy._read_file(targets.claude / "settings.json").decode("utf-8"))
-            self.assertEqual(merged_claude["hooks"]["PreToolUse"][0]["hooks"], [proj_custom_hook])
-            self.assertEqual(merged_claude["hooks"]["Notification"][0]["hooks"], [echo_noise_hook])
-            merged_standalone = json.loads(deploy._read_file(targets.claude / "hooks.json").decode("utf-8"))
-            self.assertEqual(merged_standalone["hooks"]["Stop"][0]["hooks"], [standalone_bash_hook])
-
-            # 6. 断言默认未修改 router.json 整目录退场、ATK2 无关 router/README.md 保留、ATK7/ATK8 归属保护及卸载清空 _lib
-            default_router_claude = deep_cn / "claude_default_router"
-            deploy.core.atomic_write_text(default_router_claude / "router" / "router.py", "# Xinyu Li\nccswitch_db = ''\n")
-            deploy.core.atomic_write_text(
-                default_router_claude / "router" / "router.json",
-                json.dumps(deploy._HISTORICAL_DEFAULT_ROUTER_CONFIGS[1]),
-            )
-            t2 = deploy.ClientTargets(
-                antigravity=deep_cn / "clean_agy",
-                codex=deep_cn / "clean_codex",
-                claude=default_router_claude,
-                dsh=deep_cn / "clean_dsh",
-                opencode=deep_cn / "clean_oc",
-            )
-            p_cl = deploy.build_install_plan(REPO_ROOT, t2, clients=["codex", "claude"], no_zotero=True)
-            deploy.apply_plan(p_cl, dry_run=False, sandbox=True)
-            self.assertFalse(deploy.core.win_fs_path(default_router_claude / "router").exists())
-            deploy.uninstall_clients(REPO_ROOT, t2, clients=["codex"], dry_run=False)
-            self.assertFalse(deploy.core.win_fs_path(t2.codex / "hooks" / "_lib").exists())
-
-            # [ATK2] 无 router.py 且无专属签名文件的无关用户 router/README.md 绝不误删
-            atk2_claude = deep_cn / "claude_atk2"
-            atk2_readme = atk2_claude / "router" / "README.md"
-            deploy.core.atomic_write_text(atk2_readme, "# My unrelated Go router notes\n")
-            t_atk2 = deploy.ClientTargets(deep_cn / "a_atk2", deep_cn / "c_atk2", atk2_claude, deep_cn / "d_atk2", deep_cn / "o_atk2")
-            p_atk2 = deploy.build_install_plan(REPO_ROOT, t_atk2, clients=["claude"], no_zotero=True)
-            deploy.apply_plan(p_atk2, dry_run=False, sandbox=True)
-            self.assertTrue(deploy.core.win_fs_path(atk2_readme).is_file())
-
-            # [ATK7 & ATK8] 非 user-guard 插件目录、含无关 README.md 或仅含空 skills/ 的第三方目录均严格拒绝覆盖与卸载
-            foreign_plugin = deep_cn / "foreign_plugin"
-            deploy.core.atomic_write_text(foreign_plugin / "plugin.json", json.dumps({"name": "other-third-party-plugin"}))
-            deploy.core.atomic_write_text(foreign_plugin / "README.md", "Do not touch\n")
-            t_foreign = deploy.ClientTargets(foreign_plugin, deep_cn / "fc", deep_cn / "fcl", deep_cn / "fd", deep_cn / "fo")
             with self.assertRaises(ValueError):
                 deploy.build_install_plan(REPO_ROOT, t_foreign, clients=["antigravity"], no_zotero=True)
             with self.assertRaises(ValueError):
-                deploy.uninstall_clients(REPO_ROOT, t_foreign, clients=["antigravity"], dry_run=False)
-            self.assertEqual(deploy._read_file(foreign_plugin / "README.md"), b"Do not touch\n")
+                deploy.uninstall_clients(REPO_ROOT, t_foreign, clients=["antigravity"])
+            self.assertEqual((foreign_agy / "plugin.json").read_bytes(), foreign_pj_bytes)
 
-            unmarked_dir = deep_cn / "unmarked_third_party"
-            deploy.core.win_fs_path(unmarked_dir / "skills").mkdir(parents=True, exist_ok=True)
-            deploy.core.atomic_write_text(unmarked_dir / "README.md", "Project docs\n")
-            t_unmarked = deploy.ClientTargets(unmarked_dir, deep_cn / "uc", deep_cn / "ucl", deep_cn / "ud", deep_cn / "uo")
+            # 无 .user-guard-manifest.json 时，若用户预先自建了 V7 历史账本未登记的同名文件 verification-baseline.md，升级拒绝覆盖且卸载原样保留
+            user_vb = t_foreign.codex / "skills/cae-numerical/references/verification-baseline.md"
+            user_vb_bytes = b"# User Preexisting Custom Verification Notes\n"
+            user_vb.parent.mkdir(parents=True, exist_ok=True)
+            user_vb.write_bytes(user_vb_bytes)
             with self.assertRaises(ValueError):
-                deploy.build_install_plan(REPO_ROOT, t_unmarked, clients=["antigravity"], no_zotero=True)
+                deploy.build_install_plan(REPO_ROOT, t_foreign, clients=["codex"], no_zotero=True)
+            self.assertEqual(user_vb.read_bytes(), user_vb_bytes)
+            un_res = deploy.uninstall_clients(REPO_ROOT, t_foreign, clients=["codex"])
+            self.assertTrue(un_res["ok"])
+            self.assertTrue(user_vb.is_file())
+            self.assertEqual(user_vb.read_bytes(), user_vb_bytes)
+            self.assertIn(str(user_vb), un_res["preserved_user_files"])
+
+            # 已安装 --runtime-only（含 .user-guard-manifest.json）后，若用户自建了未受管的 verification-baseline.md，升级完整模式同样拒绝覆盖；生成计划后新建同名文件亦触发 TOCTOU 保护
+            deploy.apply_plan(deploy.build_install_plan(REPO_ROOT, t_foreign, clients=["dsh"], runtime_only=True, no_zotero=True), sandbox=True)
+            dsh_vb = t_foreign.dsh / "skills/cae-numerical/references/verification-baseline.md"
+            dsh_vb.parent.mkdir(parents=True, exist_ok=True)
+            dsh_vb.write_bytes(user_vb_bytes)
             with self.assertRaises(ValueError):
-                deploy.uninstall_clients(REPO_ROOT, t_unmarked, clients=["antigravity"], dry_run=False)
-            self.assertEqual(deploy._read_file(unmarked_dir / "README.md"), b"Project docs\n")
-
-            # 7. [ATK6 & M-H3] Windows \\?\ 本地扩展盘符路径与 >= 260 字符深层中文路径验证
-            if os.name == "nt":
-                self.assertFalse(deploy.core.is_safe_local_path(Path(r"\\?\C:")))
-                self.assertFalse(deploy.core.is_safe_local_path(Path(r"\\?\C:\foo\..\bar")))
-                self.assertFalse(deploy.core.is_safe_local_path(Path(r"\\?\UNC\server\share\file.txt")))
-                ext_repo = Path("\\\\?\\" + str(REPO_ROOT))
-                self.assertTrue(deploy.core.is_safe_local_path(ext_repo))
-
-                pad_base = Path(tmp).resolve() / ("深层中文超长路径边界验证_" * 14)
-                long_targets = deploy.ClientTargets(
-                    antigravity=pad_base / "agy" / "plugins" / "user-guard",
-                    codex=pad_base / "codex",
-                    claude=pad_base / "claude",
-                    dsh=pad_base / "dsh",
-                    opencode=pad_base / "opencode",
-                )
-                long_plan = deploy.build_install_plan(REPO_ROOT, long_targets, clients=["dsh"], runtime_only=True, no_zotero=True)
-                self.assertGreaterEqual(max(len(str(p)) for p in long_plan.writes), 260)
-                deploy.apply_plan(long_plan, dry_run=False, sandbox=True)
-                long_audit = deploy.audit_upgrade(REPO_ROOT, long_targets, clients=["dsh"], runtime_only=True, no_zotero=True)
-                self.assertTrue(long_audit["summary"]["all_aligned"], long_audit)
-                deploy.uninstall_clients(REPO_ROOT, long_targets, clients=["dsh"], runtime_only=True, dry_run=False)
-
-                # probe.ccswitch_owns_zotero_mcp 与 catalog.read_ccswitch_readonly 在 >= 260 字符深层路径下正常只读识别
-                import sqlite3
-                from contextlib import closing
-
-                seed_db = Path(tmp).resolve() / "seed_cc.db"
-                with closing(sqlite3.connect(seed_db)) as conn:
-                    conn.execute(
-                        "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, server_config TEXT, enabled_codex INTEGER)"
-                    )
-                    conn.execute(
-                        "INSERT INTO mcp_servers VALUES ('lit', 'Zotero', '{\"command\":\"zotero-mcp\"}', 1)"
-                    )
-                    conn.commit()
-                long_db = pad_base / "ccswitch_深层只读配置目录" / "cc-switch.db"
-                deploy.core.win_fs_path(long_db.parent).mkdir(parents=True, exist_ok=True)
-                deploy.core.win_fs_path(long_db).write_bytes(seed_db.read_bytes())
-                self.assertGreaterEqual(len(str(long_db)), 260)
-                self.assertTrue(probe.ccswitch_owns_zotero_mcp(long_db))
-                self.assertTrue(probe.ccswitch_owns_zotero_mcp(long_db, cc_info={}))
-
-    def test_all_git_tags_managed_templates_zero_omission_diff(self) -> None:
-        """遍历本仓全部 Git 历史标签的 template/ 与历史动态注入清单，校验现役写入集 + 退役白名单零遗漏。"""
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("当前源码树不含 .git 历史库，跳过标签全遍历校验")
-        tag_proc = subprocess.run(
-            ["git", "tag", "-l"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        if tag_proc.returncode != 0 or not tag_proc.stdout.strip():
-            self.skipTest("git tag 不可用或无历史标签")
-        tags = sorted(t.strip() for t in tag_proc.stdout.splitlines() if t.strip())
-        if len(tags) < 50:
-            shallow_proc = subprocess.run(
-                ["git", "rev-parse", "--is-shallow-repository"],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-            )
-            if shallow_proc.returncode == 0 and shallow_proc.stdout.strip().lower() == "true":
-                self.skipTest("当前为浅克隆仓库，跳过全量历史标签遍历校验")
-        self.assertGreaterEqual(len(tags), 50)
-
-        sim_root = Path("C:/Users/demo/sim") if os.name == "nt" else Path("/sim")
-        sim_targets = deploy.ClientTargets(
-            antigravity=sim_root / "agy" / "plugins" / "user-guard",
-            codex=sim_root / "codex",
-            claude=sim_root / "claude",
-            dsh=sim_root / "dsh",
-            opencode=sim_root / "opencode",
-        )
-        active_plan = deploy.build_install_plan(
-            REPO_ROOT,
-            sim_targets,
-            clients=list(deploy.ALL_CLIENTS),
-            python_exe="/usr/bin/python3.14",
-            runtime_only=False,
-            no_zotero=True,
-            target_platform="posix",
-        )
-        active_rels: dict[str, set[str]] = {}
-        for cli in deploy.ALL_CLIENTS:
-            croot = getattr(sim_targets, cli)
-            active_rels[cli] = {
-                p.relative_to(croot).as_posix()
-                for p in active_plan.writes
-                if p.is_relative_to(croot)
-            }
-
-        retired_skill_set = set(deploy._RETIRED_SKILL_FILES)
-        retired_axiom_set = set(deploy.RETIRED_AXIOM_FILES)
-        retired_hook_set = set(deploy.RETIRED_HOOK_FILES)
-        retired_router_set = {f"router/{name}" for name in deploy.RETIRED_CLAUDE_ROUTER_FILES}
-
-        def _is_covered(client: str, rel: str) -> bool:
-            if rel in active_rels[client]:
-                return True
-            if rel.startswith("skills/") and rel.removeprefix("skills/") in retired_skill_set:
-                return True
-            if rel.startswith("skills/cae-axioms/") and rel.removeprefix("skills/cae-axioms/") in retired_axiom_set:
-                return True
-            if client not in ("dsh", "opencode") and rel.startswith("hooks/") and rel.removeprefix("hooks/") in retired_hook_set:
-                return True
-            if client == "claude" and rel in retired_router_set:
-                return True
-            if rel in deploy._RETIRED_CLIENT_EXTRA_FILES.get(client, ()):
-                return True
-            return False
-
-        repo_only_templates = {
-            "template/_shared/agents_spec.json",
-            "template/_shared/legacy-assets.json",
-            "template/rules/global_rules.tmpl",
-        }
-        all_historical_templates: set[str] = set()
-        for tag in tags:
-            ls_proc = subprocess.run(
-                ["git", "ls-tree", "-r", "--name-only", tag, "template"],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=True,
-            )
-            all_historical_templates.update(ln.strip() for ln in ls_proc.stdout.splitlines() if ln.strip())
-
-        uncovered: list[tuple[str, str, str]] = []
-        for tpath in sorted(all_historical_templates):
-            if tpath in repo_only_templates:
-                continue
-            if tpath.startswith("template/skills/cae-axioms/cases/packs/") and "/L" not in tpath:
-                continue
-            mapped: list[tuple[str, str]] = []
-            if tpath.startswith("template/user-guard/"):
-                rel = tpath.removeprefix("template/user-guard/")
-                mapped.append(("antigravity", rel))
-                if rel.startswith("hooks/"):
-                    mapped.extend((("codex", rel), ("claude", rel)))
-                elif rel.startswith("skills/"):
-                    mapped.extend((cli, rel) for cli in ("codex", "claude", "dsh", "opencode"))
-            elif tpath.startswith("template/skills/"):
-                rel = "skills/" + tpath.removeprefix("template/skills/")
-                mapped.extend((cli, rel) for cli in deploy.ALL_CLIENTS)
-            elif tpath.startswith("template/commands/"):
-                rel = "commands/" + tpath.removeprefix("template/commands/")
-                mapped.extend((cli, rel) for cli in ("claude", "opencode"))
-            elif tpath.startswith("template/codex/"):
-                mapped.append(("codex", tpath.removeprefix("template/codex/")))
-            elif tpath.startswith("template/claude/"):
-                sub = tpath.removeprefix("template/claude/")
-                if sub == "hooks.json":
-                    continue
-                mapped.append(("claude", "hooks/ccswitch_admin.py" if sub == "ccswitch_admin.py" else sub))
-            elif tpath.startswith("template/cloud-gemini/"):
-                rel = "skills/" + tpath.removeprefix("template/cloud-gemini/")
-                mapped.extend((cli, rel) for cli in deploy.ALL_CLIENTS)
-            else:
-                uncovered.append(("unknown", tpath, tpath))
-                continue
-
-            for cli, rel in mapped:
-                if not _is_covered(cli, rel):
-                    uncovered.append((cli, rel, tpath))
-
-        dynamic_injections = [
-            *(
-                (cli, "skills/cae-harness/scripts/_harness/uguard_core.py", "dynamic:_extra_mirror_files")
-                for cli in deploy.ALL_CLIENTS
-            ),
-            *(
-                (cli, "skills/fleet-evolve/scripts/uguard_core.py", "dynamic:export_cloud_skills")
-                for cli in deploy.ALL_CLIENTS
-            ),
-            ("codex", "hooks/state/handoff/policy.json", "dynamic:_handoff_policy_file_change"),
-            ("claude", "hooks/state/handoff/policy.json", "dynamic:_handoff_policy_file_change"),
-            ("claude", "router/uguard_core.py", "dynamic:_uninstall_claude_router_managed_files"),
-        ]
-        for cli, rel, origin in dynamic_injections:
-            if not _is_covered(cli, rel):
-                uncovered.append((cli, rel, origin))
-
-        self.assertEqual(uncovered, [], f"发现未被现役写入集或退役白名单覆盖的历史受管资产: {uncovered}")
-
-    def test_windows_transient_delete_pending_retry_in_unlink_and_prune(self) -> None:
-        """验证 Windows 目录监听导致的短暂句柄占用（WinError 5/32/145）经有界退避重试后可干净回收。"""
-        from unittest import mock
-
-        with tempfile.TemporaryDirectory(prefix="t-win-retry-") as tmp:
+                deploy.build_install_plan(REPO_ROOT, t_foreign, clients=["dsh"], runtime_only=False, no_zotero=True)
+            self.assertEqual(dsh_vb.read_bytes(), user_vb_bytes)
+            cl_plan = deploy.build_install_plan(REPO_ROOT, t_foreign, clients=["claude"], runtime_only=False, no_zotero=True)
+            cl_vb = t_foreign.claude / "skills/cae-numerical/references/verification-baseline.md"
+            cl_vb.parent.mkdir(parents=True, exist_ok=True)
+            cl_vb.write_bytes(user_vb_bytes)
+            with self.assertRaises(ValueError):
+                deploy.apply_plan(cl_plan, sandbox=True)
+            self.assertEqual(cl_vb.read_bytes(), user_vb_bytes)
+        # C. Antigravity 官方默认启用边界（H10）：安装与升级零读写宿主 config.json / mcp_config.json
+        h10_case = scenarios["agy_official_default_enabled_no_host_config_mutation"]
+        with tempfile.TemporaryDirectory(prefix="t-l3-agy-h10-") as tmp:
             base = Path(tmp).resolve()
-            nested_dir = base / ".user-guard-backup" / ("a" * 64) / "skills"
-            nested_file = nested_dir / "coverage_gate.py"
-            deploy.core.atomic_write_text(nested_file, "# transient lock test\n")
-
-            orig_unlink = Path.unlink
-            orig_rmdir = Path.rmdir
-            unlink_attempts = {"n": 0}
-            rmdir_attempts = {"n": 0}
-
-            def flaky_unlink(self_path: Path, *args, **kwargs):
-                if self_path.name == "coverage_gate.py" and unlink_attempts["n"] == 0:
-                    unlink_attempts["n"] += 1
-                    err = PermissionError("短暂文件句柄占用")
-                    err.winerror = 32
-                    raise err
-                return orig_unlink(self_path, *args, **kwargs)
-
-            def flaky_rmdir(self_path: Path, *args, **kwargs):
-                if self_path.name == "skills" and rmdir_attempts["n"] == 0:
-                    rmdir_attempts["n"] += 1
-                    err = OSError("子目录句柄尚处 DELETE_PENDING")
-                    err.winerror = 145
-                    raise err
-                return orig_rmdir(self_path, *args, **kwargs)
-
-            with (
-                mock.patch.object(deploy.os, "name", "nt"),
-                mock.patch.object(deploy.time, "sleep"),
-                mock.patch.object(Path, "unlink", flaky_unlink),
-                mock.patch.object(Path, "rmdir", flaky_rmdir),
-            ):
-                deploy._unlink_file(nested_file)
-                deploy._prune_empty({nested_dir, nested_dir.parent, nested_dir.parent.parent})
-
-            self.assertEqual(unlink_attempts["n"], 1)
-            self.assertEqual(rmdir_attempts["n"], 1)
-            self.assertFalse(deploy.core.win_fs_path(base / ".user-guard-backup").exists())
-
-    def test_opencode_config_merge_strip_home_resolution_and_linux_uninstalled_compat(self) -> None:
-        from unittest import mock
-
-        # 1. 空配置合成 -> 幂等 -> strip 完全清空为 {}
-        fresh = render.merge_opencode_config(None)
-        parsed_fresh = json.loads(fresh)
-        self.assertEqual(parsed_fresh["$schema"], "https://opencode.ai/config.json")
-        self.assertEqual(parsed_fresh["share"], "disabled")
-        self.assertIs(parsed_fresh["warming"], False)
-        self.assertEqual(parsed_fresh["experimental"], {"subagent_depth": 1})
-        self.assertEqual(parsed_fresh["compaction"], {"auto": True, "buffer": "15%"})
-        self.assertEqual(parsed_fresh["plugins"], ["-opencode.provider.openai-context-caps"])
-        self.assertEqual(
-            parsed_fresh["providers"]["google-ai-plan"]["models"]["gemini-4-neon"]["limit"],
-            {"context": 1048576, "output": 65536},
-        )
-        self.assertEqual(
-            parsed_fresh["providers"]["deepseek"]["models"]["deepseek-flash"]["limit"],
-            {"context": 1048576, "output": 393216},
-        )
-        self.assertEqual(
-            parsed_fresh["providers"]["opencode"]["models"]["deepseek-v4.1-flash-free"]["limit"],
-            {"context": 200000, "output": 32000},
-        )
-        self.assertEqual(render.merge_opencode_config(fresh), fresh)
-        self.assertEqual(json.loads(render.merge_opencode_config(fresh, strip=True)), {})
-
-        # 2. 用户已自定义 experimental.subagent_depth=2 与 baseURL 时，merge 不覆盖，strip 亦不误删用户修改项
-        user_override = {
-            "experimental": {"subagent_depth": 2},
-            "mcp": {"browse": {"type": "local"}},
-            "providers": {
-                "deepseek": {"baseURL": "https://custom-proxy.example/v1"},
-            },
-        }
-        merged_custom = render.merge_opencode_config(json.dumps(user_override))
-        parsed_mc = json.loads(merged_custom)
-        self.assertEqual(parsed_mc["experimental"]["subagent_depth"], 2)
-
-        # 缺失归属清单时，不得误删用户手写的 share 与 warming
-        user_manual_raw = json.dumps({"share": "disabled", "warming": False}, ensure_ascii=False, indent=2) + "\n"
-        kept_manual, del_manual = render.strip_opencode_config_with_ownership(user_manual_raw, None)
-        self.assertFalse(del_manual)
-        self.assertEqual(json.loads(kept_manual), {"share": "disabled", "warming": False})
-        self.assertEqual(parsed_mc["providers"]["deepseek"]["baseURL"], "https://custom-proxy.example/v1")
-        self.assertEqual(
-            parsed_mc["providers"]["deepseek"]["models"]["deepseek-v4-pro"]["limit"]["output"],
-            393216,
-        )
-        stripped_custom = json.loads(render.merge_opencode_config(merged_custom, strip=True))
-        self.assertEqual(stripped_custom, user_override)
-
-        for bad_json in ('{"plugins":"not-list"}', '{"compaction":[]}', '{"providers":1}', '{"a":1,"a":2}'):
-            with self.assertRaises(ValueError):
-                render.merge_opencode_config(bad_json)
-
-        # 3. default_opencode_home 单源复用 catalog.resolve_opencode_config_dir（无参尊重环境变量，显式 home 沙箱隔离）与 POSIX/WSL 安全兼容
-        from types import SimpleNamespace
-
-        fake_home = Path("/home/demo")
-        with mock.patch.dict(os.environ, {"OPENCODE_CONFIG_DIR": "/tmp/custom_oc", "XDG_CONFIG_HOME": "/tmp/xdg"}, clear=False):
-            self.assertTrue(deploy.default_opencode_home().as_posix().endswith("/tmp/custom_oc"))
-            self.assertTrue(render.make_render_context("opencode").client_home.as_posix().endswith("/tmp/custom_oc"))
-            self.assertTrue(deploy.default_opencode_home(fake_home).as_posix().endswith("/home/demo/.config/opencode"))
-        fake_posix_os = SimpleNamespace(
-            name="posix",
-            environ={**os.environ, "OPENCODE_CONFIG_DIR": "", "XDG_CONFIG_HOME": "/tmp/xdg"},
-        )
-        with mock.patch.object(deploy.catalog, "os", fake_posix_os):
-            self.assertTrue(deploy.default_opencode_home().as_posix().endswith("/tmp/xdg/opencode"))
-
-        with tempfile.TemporaryDirectory(prefix="t-oc-uninst-empty-") as tmp:
-            base = Path(tmp).resolve()
+            gemini_cfg = base / ".gemini" / "config"
             targets = deploy.ClientTargets(
-                antigravity=base / "agy",
-                codex=base / "codex",
-                claude=base / "claude",
-                dsh=base / "dsh",
-                opencode=base / "missing_config" / "opencode",
-            )
-            # 目录最初不存在（如 WSL 未装 OpenCode）时卸载零报错跳过，安装自动建目录且卸载纯受管 opencode.json 后清空
-            uninst_noop = deploy.uninstall_clients(REPO_ROOT, targets, clients=["opencode"], dry_run=False)
-            self.assertTrue(uninst_noop["ok"])
-            self.assertEqual(uninst_noop["removed"], 0)
-
-            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["opencode"], runtime_only=True, no_zotero=True)
-            deploy.apply_plan(plan, dry_run=False, sandbox=True)
-            self.assertTrue((targets.opencode / "opencode.json").is_file())
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=["opencode"], runtime_only=True, dry_run=False)
-            self.assertFalse((targets.opencode / "opencode.json").exists())
-            self.assertFalse((targets.opencode / render.OPENCODE_OWNERSHIP_FILE).exists())
-
-    def test_opencode_depth_migration_preserves_user_ownership(self) -> None:
-        """迁移字段位置时，用户已有的值与安装器补入的默认值需要分别核对。"""
-        legacy = ["subagent_depth"]
-        target = ["experimental", "subagent_depth"]
-        user = {
-            "share": "disabled",
-            "warming": False,
-            "plugins": ["-opencode.provider.openai-context-caps", "user-plugin"],
-            "mcp": {"local_srv": {"type": "local"}},
-            "providers": {"custom": {"models": {"example": {}}}},
-        }
-        # 依次列出旧值、新位置的用户值、旧清单记录、迁移有效值及卸载后应保留的值。
-        for old, current, paths, effective, retained in (
-            (1, None, None, 1, 1),
-            (1, None, [], 1, 1),
-            (2, None, [], 2, 2),
-            (1, None, [legacy], 1, None),
-            (2, None, [legacy], 2, 2),
-            (1, 1, [legacy], 1, 1),
-            (1, 2, [legacy], 2, 2),
-            (None, 1, [legacy], 1, 1),
-            (1, 1, [target], 1, 1),
-            (2, 1, [target], 2, 2),
-        ):
-            with self.subTest(old=old, current=current, paths=paths):
-                initial = {**user, "experimental": {"user_feature": True}}
-                if old is not None:
-                    initial["subagent_depth"] = old
-                if current is not None:
-                    initial["experimental"]["subagent_depth"] = current
-                previous = None if paths is None else json.dumps({
-                    "schema": 1, "created_file": False, "added_plugin": False, "added_paths": paths,
-                })
-                merged, manifest = render.build_opencode_ownership(json.dumps(initial), previous)
-                self.assertNotIn("subagent_depth", json.loads(merged))
-                self.assertEqual(json.loads(merged)["experimental"], {"user_feature": True, "subagent_depth": effective})
-                self.assertEqual(render.build_opencode_ownership(merged, manifest), (merged, manifest))
-                stripped, delete = render.strip_opencode_config_with_ownership(merged, manifest)
-                self.assertFalse(delete)
-                expected = {**user, "experimental": {"user_feature": True}}
-                if retained is not None:
-                    expected["experimental"]["subagent_depth"] = retained
-                self.assertEqual(json.loads(stripped), expected)
-                added = json.loads(manifest)["added_paths"]
-                self.assertNotIn(legacy, added)
-                self.assertEqual(target in added, retained is None)
-
-    def test_opencode_depth_and_ownership_version_validation(self) -> None:
-        manifest = {"schema": 1, "added_paths": [], "created_file": False, "added_plugin": False}
-        for value in (True, "1", 1.0, None):
-            for data in ({"subagent_depth": value}, {"experimental": {"subagent_depth": value}}):
-                with self.subTest(data=data):
-                    with self.assertRaises(ValueError):
-                        render.build_opencode_ownership(json.dumps(data))
-                    with self.assertRaises(ValueError):
-                        render.strip_opencode_config_with_ownership(json.dumps(data), json.dumps(manifest))
-
-        for schema in (0, 2, True, "1", 1.0, None):
-            with self.subTest(schema=schema):
-                raw = json.dumps({**manifest, "schema": schema})
-                with self.assertRaises(ValueError):
-                    render.build_opencode_ownership("{}", raw)
-                with self.assertRaises(ValueError):
-                    render.strip_opencode_config_with_ownership("{}", raw)
-
-        # 即使主配置已经移除，未知版本的归属清单仍须保留。
-        with tempfile.TemporaryDirectory(prefix="oc-orphan-") as tmp:
-            root = Path(tmp).resolve()
-            oc = root / "opencode"
-            oc.mkdir()
-            targets = deploy.ClientTargets(root / "agy", root / "codex", root / "claude", root / "dsh", oc)
-            own = oc / render.OPENCODE_OWNERSHIP_FILE
-            original = json.dumps({**manifest, "schema": 2}).encode()
-            own.write_bytes(original)
-            with self.assertRaises(ValueError):
-                deploy.build_install_plan(REPO_ROOT, targets, clients=["opencode"], runtime_only=True, no_zotero=True)
-            with self.assertRaises(ValueError):
-                deploy.uninstall_clients(REPO_ROOT, targets, clients=["opencode"], runtime_only=True)
-            self.assertEqual(own.read_bytes(), original)
-            self.assertFalse((oc / "opencode.json").exists())
-
-    def test_opencode_uninstall_requires_ownership_evidence(self) -> None:
-        # 默认字段或插件可清理，用户在安装前显式创建的空容器应保留。
-        for original in (
-            {"experimental": {}},
-            {"plugins": []},
-            {"compaction": {}, "providers": {"openai": {"models": {}}}},
-        ):
-            with self.subTest(original=original):
-                merged, manifest = render.build_opencode_ownership(json.dumps(original))
-                self.assertEqual(render.build_opencode_ownership(merged, manifest), (merged, manifest))
-                stripped, delete = render.strip_opencode_config_with_ownership(merged, manifest)
-                self.assertFalse(delete)
-                self.assertEqual(json.loads(stripped), original)
-
-        # 插件名和默认值不能证明字段的归属。缺清单时，不应改写内容或删除原文件。
-        for depth in ({"subagent_depth": 1}, {"experimental": {"subagent_depth": 1}}):
-            with self.subTest(depth=depth):
-                raw = json.dumps({
-                    **depth,
-                    "share": "disabled",
-                    "warming": False,
-                    "plugins": ["-opencode.provider.openai-context-caps", "my-plugin"],
-                    "compaction": {"auto": True, "buffer": "15%"},
-                    "providers": {"custom": {"models": {"example": {}}}},
-                })
-                self.assertEqual(render.strip_opencode_config_with_ownership(raw, None), (raw, False))
-
-        # 直接卸载旧版时只回退清单所指的旧字段，不能连带删除用户写入的新字段。
-        own = json.dumps({
-            "schema": 1, "created_file": False, "added_plugin": False, "added_paths": [["subagent_depth"]],
-        })
-        for value in (1, 2):
-            with self.subTest(legacy_value=value):
-                original = {"subagent_depth": value, "experimental": {"subagent_depth": 1}}
-                stripped, delete = render.strip_opencode_config_with_ownership(json.dumps(original), own)
-                self.assertFalse(delete)
-                self.assertEqual(json.loads(stripped), {"experimental": original["experimental"]} if value == 1 else original)
-
-    def test_opencode_depth_upgrade_and_conflict_in_sandbox(self) -> None:
-        """直接检验部署入口的冲突保护、重复安装和卸载后的用户文件。"""
-        with tempfile.TemporaryDirectory(prefix="oc-a2-") as tmp:
-            root = Path(tmp).resolve()
-            oc = root / "opencode"
-            oc.mkdir()
-            targets = deploy.ClientTargets(root / "agy", root / "codex", root / "claude", root / "dsh", oc)
-            cfg = oc / "opencode.json"
-            own = oc / render.OPENCODE_OWNERSHIP_FILE
-
-            def plan():
-                return deploy.build_install_plan(
-                    REPO_ROOT, targets, clients=["opencode"], runtime_only=True, no_zotero=True
-                )
-
-            # 用户在两处自行写入不同值，安装器无依据替用户选择。
-            with self.subTest(case="用户值冲突"):
-                original = b'{"subagent_depth":2,"experimental":{"subagent_depth":1}}'
-                cfg.write_bytes(original)
-                with self.assertRaises(ValueError):
-                    plan()
-                self.assertEqual(cfg.read_bytes(), original)
-                self.assertFalse(own.exists())
-
-            with self.subTest(case="无效清单"):
-                broken = b'{"schema":1,"created_file":false,"added_paths":[[]],"added_plugin":false}'
-                own.write_bytes(broken)
-                cfg.write_bytes(b'{"subagent_depth":1}')
-                with self.assertRaises(ValueError):
-                    plan()
-                with self.assertRaises(ValueError):
-                    deploy.uninstall_clients(REPO_ROOT, targets, clients=["opencode"], runtime_only=True)
-                self.assertEqual(cfg.read_bytes(), b'{"subagent_depth":1}')
-                self.assertEqual(own.read_bytes(), broken)
-
-            own.unlink()
-            cfg.write_bytes(b'{"subagent_depth":1,"mcp":{"local_srv":{"type":"local"}}}')
-            self.assertTrue(deploy.apply_plan(plan(), sandbox=True)["ok"])
-            self.assertEqual(deploy.apply_plan(plan(), sandbox=True)["written"], 0)
-            audit = deploy.audit_upgrade(
-                REPO_ROOT, targets, clients=["opencode"], runtime_only=True, no_zotero=True
-            )
-            self.assertTrue(audit["summary"]["all_aligned"], audit)
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=["opencode"], runtime_only=True)
-            self.assertFalse(own.exists())
-            self.assertEqual(json.loads(cfg.read_bytes()), {
-                "experimental": {"subagent_depth": 1}, "mcp": {"local_srv": {"type": "local"}},
-            })
-
-            # 清单丢失后仍要校验配置。配置损坏应阻止整次卸载，保留原有受管命令。
-            command = oc / "commands" / "review.md"
-            payload = (render.MANAGED_COMMAND_MARKER + "\n").encode()
-            for bad in (b'{"broken":', b'{"plugins":false}', b'{"experimental":{"subagent_depth":true}}'):
-                with self.subTest(bad=bad):
-                    cfg.write_bytes(bad)
-                    command.parent.mkdir(exist_ok=True)
-                    command.write_bytes(payload)
-                    with self.assertRaises(ValueError):
-                        deploy.uninstall_clients(REPO_ROOT, targets, clients=["opencode"], runtime_only=True)
-                    self.assertEqual(cfg.read_bytes(), bad)
-                    self.assertEqual(command.read_bytes(), payload)
-                    self.assertFalse(own.exists())
-
-    def test_a11_a12_a13_opencode_ownership_managed_commands_and_render_quoting(self) -> None:
-        from contextlib import closing
-        import sqlite3
-
-        with tempfile.TemporaryDirectory(prefix="test-l3-a11-a13-") as tmp:
-            base = Path(tmp).resolve()
-            targets = deploy.ClientTargets(
-                antigravity=base / "agy" / "plugins" / "user-guard",
+                antigravity=gemini_cfg / "plugins" / "user-guard",
                 codex=base / "codex",
                 claude=base / "claude",
                 dsh=base / "dsh",
                 opencode=base / "opencode",
             )
-            targets.claude.mkdir(parents=True)
-            targets.opencode.mkdir(parents=True)
-
-            # A11: 用户原有 opencode.json 中与受管默认值同值的字段/插件在卸载后必须保留
-            pre_oc = {
-                "share": "disabled",
-                "experimental": {"subagent_depth": 1},
-                "plugins": ["-opencode.provider.openai-context-caps", "user-plugin"],
-                "mcp": {"local_srv": {"type": "local"}},
-            }
-            (targets.opencode / "opencode.json").write_text(
-                json.dumps(pre_oc, ensure_ascii=False, indent=2) + "\n",
+            host_cfg = gemini_cfg / "config.json"
+            host_mcp = gemini_cfg / "mcp_config.json"
+            # 1) 宿主配置文件不存在时：安装与升级均绝不创建
+            with mock.patch.object(deploy.probe, "detect_zotero_mcp", return_value="demo-zotero"):
+                p1 = deploy.build_install_plan(REPO_ROOT, targets, clients=["antigravity"], no_zotero=False)
+                deploy.apply_plan(p1, sandbox=True)
+            self.assertFalse(host_cfg.exists())
+            self.assertFalse(host_mcp.exists())
+            # 2) 宿主配置文件已存在时：安装与升级绝不改动字节或 mtime
+            pre_fixtures = h10_case["preexisting_host_config_fixtures"]
+            raw_cfg_fixture = pre_fixtures["~/.gemini/config/config.json"].encode("utf-8")
+            raw_mcp_fixture = pre_fixtures["~/.gemini/config/mcp_config.json"].encode("utf-8")
+            host_cfg.write_bytes(raw_cfg_fixture)
+            host_mcp.write_bytes(raw_mcp_fixture)
+            old_ts = 1_700_000_000
+            os.utime(host_cfg, (old_ts, old_ts))
+            os.utime(host_mcp, (old_ts, old_ts))
+            cfg_mtime_before = host_cfg.stat().st_mtime_ns
+            mcp_mtime_before = host_mcp.stat().st_mtime_ns
+            with mock.patch.object(deploy.probe, "detect_zotero_mcp", return_value="demo-zotero"):
+                p2 = deploy.build_install_plan(REPO_ROOT, targets, clients=["antigravity"], runtime_only=True, no_zotero=False)
+                self.assertNotIn(host_cfg, p2.writes)
+                self.assertNotIn(host_mcp, p2.writes)
+                deploy.apply_plan(p2, sandbox=True)
+                audit_h10 = deploy.audit_upgrade(REPO_ROOT, targets, clients=["antigravity"], runtime_only=True)
+            self.assertEqual(host_cfg.read_bytes(), raw_cfg_fixture)
+            self.assertEqual(host_mcp.read_bytes(), raw_mcp_fixture)
+            self.assertEqual(host_cfg.stat().st_mtime_ns, cfg_mtime_before)
+            self.assertEqual(host_mcp.stat().st_mtime_ns, mcp_mtime_before)
+            self.assertEqual(audit_h10["antigravity"]["legacy_host_config_keys"], [])
+            # 3) 存在旧版残留 user-guard 键时：--audit-upgrade 只读报告，仅显式 --uninstall 时精准清理
+            host_cfg.write_text(
+                json.dumps({"customUserFlag": True, "plugins": {"user-guard": {"enabled": True}, "other": {"enabled": True}}}),
                 encoding="utf-8",
             )
-
-            # A12: 预置无受管标记的同名用户自建 commands/review.md
-            custom_claude_rev = targets.claude / "commands" / "review.md"
-            custom_oc_rev = targets.opencode / "commands" / "review.md"
-            for p in (custom_claude_rev, custom_oc_rev):
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("# My Custom Review Command\n", encoding="utf-8")
-
-            plan = deploy.build_install_plan(
-                REPO_ROOT,
-                targets,
-                clients=["claude", "opencode"],
-                runtime_only=True,
-                no_zotero=True,
-            )
-            applied = deploy.apply_plan(plan, dry_run=False, sandbox=True)
-            self.assertTrue(applied["ok"])
-
-            # A12 安装保护与 --audit-upgrade 零误报漂移
-            self.assertEqual(custom_claude_rev.read_text(encoding="utf-8"), "# My Custom Review Command\n")
-            self.assertEqual(custom_oc_rev.read_text(encoding="utf-8"), "# My Custom Review Command\n")
-            self.assertIn(render.MANAGED_COMMAND_MARKER, (targets.claude / "commands" / "grill-me.md").read_text(encoding="utf-8"))
-            self.assertIn(render.MANAGED_COMMAND_MARKER, (targets.opencode / "commands" / "grill-me.md").read_text(encoding="utf-8"))
-
-            own_path = targets.opencode / render.OPENCODE_OWNERSHIP_FILE
-            self.assertTrue(own_path.is_file())
-            own_data = json.loads(own_path.read_text(encoding="utf-8"))
-            self.assertFalse(own_data["created_file"])
-            self.assertFalse(own_data["added_plugin"])
-            self.assertNotIn(["share"], own_data["added_paths"])
-            self.assertNotIn(["experimental", "subagent_depth"], own_data["added_paths"])
-            self.assertIn(["warming"], own_data["added_paths"])
-            self.assertIn(
-                ["providers", "opencode", "models", "deepseek-v4.1-flash-free", "limit", "context"],
-                own_data["added_paths"],
-            )
-
-            # 重复安装幂等 written==0 且 audit_upgrade 完全对齐
-            repeat_plan = deploy.build_install_plan(
-                REPO_ROOT, targets, clients=["claude", "opencode"], runtime_only=True, no_zotero=True
-            )
-            repeat_res = deploy.apply_plan(repeat_plan, dry_run=False, sandbox=True)
-            self.assertEqual(repeat_res["written"], 0)
-            audit = deploy.audit_upgrade(
-                REPO_ROOT, targets, clients=["claude", "opencode"], runtime_only=True, no_zotero=True
-            )
-            self.assertTrue(audit["summary"]["all_aligned"], audit)
-
-            # 安装后用户修改某受管新增字段 compaction.buffer -> "20%"，卸载时须保留该修改
-            oc_edited = json.loads((targets.opencode / "opencode.json").read_text(encoding="utf-8"))
-            oc_edited["compaction"]["buffer"] = "20%"
-            (targets.opencode / "opencode.json").write_text(
-                json.dumps(oc_edited, ensure_ascii=False, indent=2) + "\n",
+            host_mcp.write_text(
+                json.dumps({"mcpServers": {"user-local-mcp": {"command": "node"}, "user-guard": {"command": "old"}}}),
                 encoding="utf-8",
             )
+            audit_legacy = deploy.audit_upgrade(REPO_ROOT, targets, clients=["antigravity"], runtime_only=True)
+            self.assertEqual(len(audit_legacy["antigravity"]["legacy_host_config_keys"]), 2)
+            self.assertIn("user-guard", json.loads(host_cfg.read_text(encoding="utf-8"))["plugins"])
+            deploy.uninstall_clients(REPO_ROOT, targets, clients=["antigravity"])
+            self.assertFalse(targets.antigravity.exists())
+            cleaned_cfg = json.loads(host_cfg.read_text(encoding="utf-8"))
+            cleaned_mcp = json.loads(host_mcp.read_text(encoding="utf-8"))
+            self.assertEqual(cleaned_cfg, {"customUserFlag": True, "plugins": {"other": {"enabled": True}}})
+            self.assertEqual(cleaned_mcp, {"mcpServers": {"user-local-mcp": {"command": "node"}}})
 
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=["claude", "opencode"], runtime_only=True, dry_run=False)
-            # A12 卸载保留无标记同名用户命令、删除受管命令
-            self.assertEqual(custom_claude_rev.read_text(encoding="utf-8"), "# My Custom Review Command\n")
-            self.assertEqual(custom_oc_rev.read_text(encoding="utf-8"), "# My Custom Review Command\n")
-            self.assertFalse((targets.claude / "commands" / "grill-me.md").exists())
-            self.assertFalse((targets.opencode / "commands" / "grill-me.md").exists())
-            # A11 卸载还原：保留原有同值字段/插件与用户后改字段，剥离其余受管新增默认项并清理归属清单
-            self.assertFalse(own_path.exists())
-            oc_after = json.loads((targets.opencode / "opencode.json").read_text(encoding="utf-8"))
-            self.assertEqual(oc_after, {**pre_oc, "compaction": {"buffer": "20%"}})
-
-            # A11: 预置空 {} 的 opencode.json 安装后 created_file=False，卸载后保留 {} 文件而不误删
-            empty_oc_dir = base / "opencode_empty_pre"
-            empty_oc_dir.mkdir()
-            (empty_oc_dir / "opencode.json").write_text("{}\n", encoding="utf-8")
-            t_empty = deploy.ClientTargets(base / "ea", base / "ec", base / "ecl", base / "ed", empty_oc_dir)
-            deploy.apply_plan(
-                deploy.build_install_plan(REPO_ROOT, t_empty, clients=["opencode"], runtime_only=True, no_zotero=True),
-                dry_run=False,
-                sandbox=True,
-            )
-            deploy.uninstall_clients(REPO_ROOT, t_empty, clients=["opencode"], runtime_only=True, dry_run=False)
-            self.assertTrue((empty_oc_dir / "opencode.json").is_file())
-            self.assertEqual(json.loads((empty_oc_dir / "opencode.json").read_text(encoding="utf-8")), {})
-            self.assertFalse((empty_oc_dir / render.OPENCODE_OWNERSHIP_FILE).exists())
-
-            # render.py 拒绝控制字符/引号并安全引号化含 shell 特殊字符的脚本路径
-            for bad_py, bad_home in (
-                ("python\n-c x", Path("/tmp/c")),
-                ('python"bad', Path("/tmp/c")),
-                ("python\x00", Path("/tmp/c")),
-                ("python3", Path('/tmp/bad"dir')),
-            ):
-                with self.assertRaises(ValueError):
-                    render.render_hooks_json("codex", bad_py, bad_home)
-            self.assertIn(" ./hooks/uguard_hook.py ", render._quoted_cmd("python3", "./hooks/uguard_hook.py", "--client antigravity"))
-            special_cmd = render._quoted_cmd("python3", "/tmp/dir(1)&$'`/hooks/uguard_hook.py", "--client codex")
-            self.assertIn('"/tmp/dir(1)&$\'`/hooks/uguard_hook.py"', special_cmd)
-
-            # A13: ccswitch_owns_zotero_mcp 透传 max_bytes 至 catalog.read_ccswitch_readonly
-            z_db = base / "zotero_cc.db"
-            with closing(sqlite3.connect(z_db)) as conn:
-                conn.execute("CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, server_config TEXT)")
-                conn.execute("INSERT INTO mcp_servers VALUES ('lit', 'Zotero', '{\"command\":\"zotero-mcp\"}')")
-                conn.commit()
-            self.assertTrue(probe.ccswitch_owns_zotero_mcp(z_db))
-            self.assertFalse(probe.ccswitch_owns_zotero_mcp(z_db, max_bytes=16))
-
-    def test_v650_r4_ownership_reset_observed_commands_zotero_wsl_tty_ci_and_shallow_skip(self) -> None:
-        from unittest import mock
-        import install
-
-        # 1. 陈旧 .user-guard-opencode.json (created_file=false) 但磁盘无 opencode.json 时重装须重置 created_file=true 并在卸载后删除空文件
-        stale_own = json.dumps({"schema": 1, "created_file": False, "added_paths": [["warming"]], "added_plugin": False})
-        _merged_oc, reset_own_raw = render.build_opencode_ownership(None, stale_own)
-        reset_own = render.parse_opencode_ownership(reset_own_raw)
-        assert reset_own is not None
-        self.assertTrue(reset_own["created_file"])
-        self.assertTrue(reset_own["added_plugin"])
-        _stripped, should_del = render.strip_opencode_config_with_ownership(_merged_oc, reset_own_raw)
-        self.assertTrue(should_del)
-
-        # 2. build_install_plan 与 uninstall_clients 记录 commands/*.md 快照，并发替换为自建命令文件时 apply_plan 拒绝覆盖/删除
-        with tempfile.TemporaryDirectory(prefix="t-r4-cmd-race-") as tmp:
-            base = Path(tmp).resolve()
-            targets = deploy.ClientTargets(
-                antigravity=base / "agy",
-                codex=base / "codex",
-                claude=base / "claude",
-                dsh=base / "dsh",
-                opencode=base / "opencode",
-            )
-            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["opencode"], runtime_only=True, no_zotero=True)
-            race_cmd = targets.opencode / "commands" / "self-check.md"
-            self.assertIn(race_cmd, plan.observed)
-            race_cmd.parent.mkdir(parents=True, exist_ok=True)
-            race_cmd.write_text("# User created self-check concurrently\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                deploy.apply_plan(plan, dry_run=False, sandbox=True)
-            self.assertEqual(race_cmd.read_text(encoding="utf-8"), "# User created self-check concurrently\n")
-
-        # 3. probe.detect_zotero_mcp 在 POSIX/WSL 下拒绝 /mnt/<盘符>/ 与 .exe/.cmd 跨侧包装器
-        with tempfile.TemporaryDirectory(prefix="t-r4-zotero-") as tmp:
-            zroot = Path(tmp).resolve()
-            win_exe = zroot / "zotero-mcp.exe"
-            linux_bin = zroot / "zotero-mcp"
-            win_exe.write_bytes(b"MZ")
-            linux_bin.write_bytes(b"#!/bin/sh\n")
-            self.assertTrue(probe._is_cross_side_zotero_path(Path("/mnt/c/Users/demo/bin/zotero-mcp"), is_windows=False))
-            self.assertTrue(probe._is_cross_side_zotero_path(win_exe, is_windows=False))
-            self.assertFalse(probe._is_cross_side_zotero_path(linux_bin, is_windows=False))
-            from types import SimpleNamespace
-
-            fake_probe_os = SimpleNamespace(
-                name="posix",
-                environ={**os.environ, "PATH": f"/mnt/c/Users/demo/bin{os.pathsep}{zroot}", "APPDATA": str(zroot)},
-                pathsep=os.pathsep,
-                path=os.path,
-            )
-            with (
-                mock.patch.object(probe, "os", fake_probe_os),
-                mock.patch.object(probe.shutil, "which", side_effect=lambda name, path=None: str(linux_bin) if path == str(zroot) else "/mnt/c/Users/demo/bin/zotero-mcp"),
-            ):
-                self.assertIsNone(probe.detect_zotero_mcp(str(win_exe)))
-                self.assertEqual(probe.detect_zotero_mcp(), str(linux_bin))
-
-        # 4. install.py 非交互保护同时校验 stdin.isatty() 与 stdout.isatty()；install.ps1 捕获分支关闭 StandardInput；ci.yml 全历史标签拉取
-        with (
-            mock.patch.object(install.sys.stdin, "isatty", return_value=True),
-            mock.patch.object(install.sys.stdout, "isatty", return_value=False),
-        ):
-            with self.assertRaises(ValueError):
-                install._main(["--app", "dsh", "--dsh-home", str(REPO_ROOT / "state" / "dummy_dsh")])
-        ps1_txt = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8-sig")
-        self.assertIn("RedirectStandardInput = $true", ps1_txt)
-        self.assertIn("$proc.StandardInput.Close()", ps1_txt)
-        ci_txt = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("fetch-depth: 0", ci_txt)
-        self.assertIn("fetch-tags: true", ci_txt)
-
-        # 5. 单标签浅克隆环境下 test_all_git_tags_managed_templates_zero_omission_diff 安全调用 skipTest 而非中断安装自测
-        def _fake_git_run(cmd, *a, **kw):
-            if cmd[:3] == ["git", "tag", "-l"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="V6.5.0\n", stderr="")
-            if cmd[:3] == ["git", "rev-parse", "--is-shallow-repository"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
-            raise AssertionError(f"unexpected subprocess.run: {cmd}")
-
-        with mock.patch.object(subprocess, "run", side_effect=_fake_git_run):
-            with self.assertRaises(unittest.SkipTest):
-                self.test_all_git_tags_managed_templates_zero_omission_diff()
-
-    def test_v700_wave2_budgets_5skills_peer_retirement_selfcheck_and_42b_protections(self) -> None:
-        """覆盖 V7.0.0 第 2 波全部硬性指标：规则预算、5 技能切换回收、技能负向边界、4 端 readonly-clean 与 peer-* 退役、plugin.json Schema、AGY self-check 零断链及 4.2-B 归属保护。"""
-        import re as _re
-
-        # 1. 根 AGENTS.md <= 3584 B，且 20 组合渲染全局规则均 <= 2560 B
-        root_agents_bytes = (REPO_ROOT / "AGENTS.md").read_bytes()
-        self.assertLessEqual(len(root_agents_bytes), 3584)
-
+    def test_fixture_group3_4_5_rules_cards_selfcheck_and_plugin_manifest(self) -> None:
+        # 1. 第 3 组：20 组合全局规则字节上限 <= 2160 B（严守总纲 <= 2560 B）、主会话职责边界、零工具串味、零宿主路径与零死链
+        hyg = self.attacks["global_rules_20_combo_hygiene"]
+        combo_count = 0
         for ro in (False, True):
             for plat in ("windows", "posix"):
-                py_sim = "C:/Users/demo user/Python 3.14/python.exe" if plat == "windows" else "/home/demo user/.local/bin/python3.14"
+                py_sim = ("C:/Users/demo user/Python 3.14/python.exe" if plat == "windows" else "/home/demo user/.local/bin/python3.14")
                 base = Path("C:/Users/demo user/sim_root") if plat == "windows" else Path("/home/demo user/sim_root")
                 sim_t = deploy.ClientTargets(base / "agy/plugins/user-guard", base / "codex", base / "claude", base / "dsh", base / "opencode")
                 plan = deploy.build_install_plan(
-                    REPO_ROOT, sim_t, clients=list(deploy.ALL_CLIENTS), python_exe=py_sim,
-                    runtime_only=ro, no_zotero=True, target_platform=plat,
+                    REPO_ROOT,
+                    sim_t,
+                    clients=list(hyg["clients"]),
+                    python_exe=py_sim,
+                    runtime_only=ro,
+                    no_zotero=True,
+                    target_platform=plat,
                 )
-                for cli in deploy.ALL_CLIENTS:
+                for cli in hyg["clients"]:
+                    combo_count += 1
                     croot = getattr(sim_t, cli)
                     rrel = {"antigravity": "rules/AGENTS.md", "claude": "CLAUDE.md"}.get(cli, "AGENTS.md")
                     rbytes = plan.writes[croot / rrel]
-                    self.assertLessEqual(len(rbytes), 2560, f"{cli}/{plat}/ro={ro}: {len(rbytes)} B > 2560 B")
-
-                    # 检查该端全部分发 .md 文件零仓外相对断链
+                    rtxt = rbytes.decode("utf-8")
+                    self.assertLessEqual(
+                        len(rbytes),
+                        hyg["max_utf8_bytes"],
+                        f"{cli}/{plat}/ro={ro}: {len(rbytes)} B > {hyg['max_utf8_bytes']} B",
+                    )
+                    self.assertLessEqual(
+                        len(rbytes),
+                        hyg["target_refined_utf8_bytes"],
+                        f"{cli}/{plat}/ro={ro}: {len(rbytes)} B > {hyg['target_refined_utf8_bytes']} B",
+                    )
+                    self.assertNotIn("edit_file", rtxt, f"{cli}/{plat}/ro={ro} 混入单端编辑工具名 edit_file")
+                    for bleed_tok in hyg["client_exclusive_tool_bleed_rules"][cli]:
+                        self.assertNotIn(bleed_tok, rtxt, f"{cli}/{plat}/ro={ro} 串入禁用词 {bleed_tok}")
+                    for host_pat in hyg["forbidden_host_path_patterns"]:
+                        self.assertNotIn(host_pat, rtxt, f"{cli}/{plat}/ro={ro} 泄漏宿主路径 {host_pat}")
+                    if ro:
+                        for sk_ref in hyg["runtime_only_forbidden_skill_refs"]:
+                            self.assertNotIn(sk_ref, rtxt, f"{cli}/{plat} runtime_only 残留 {sk_ref}")
+                    else:
+                        self.assertIn("不得诉诸文献共识", rtxt)
+                        self.assertIn("展开至底层数学定义并核查未验证前提", rtxt)
+                    self.assertIn("主会话专注现场核查、方案统筹、分片调度与原文件行号及退出码复核", rtxt)
+                    self.assertIn("超 2 轮未收敛的调试循环", rtxt)
+                    self.assertIn("严禁主会话亲自反复试改代码或直读长日志挤占主窗口", rtxt)
+                    self.assertIn("<= 40%", rtxt)
+                    self.assertIn("<= 240 KiB", rtxt)
+                    self.assertIn("<= 120 KiB", rtxt)
+                    self.assertIn("<= 4,096 B", rtxt)
+                    # 验证五端 20 组合新装零输出已退役命令、self-check 技能与跨目录自检清单，且全部 Markdown 零死链
                     cfiles = {p.relative_to(croot).as_posix(): raw for p, raw in plan.writes.items() if p.is_relative_to(croot)}
+                    self.assertFalse(any(rel.startswith("commands/") for rel in cfiles), f"{cli}/{plat}/ro={ro} 不应生成 commands/")
+                    self.assertFalse(any(rel.startswith("skills/self-check/") for rel in cfiles), f"{cli}/{plat}/ro={ro} 不应生成 skills/self-check/")
+                    self.assertNotIn("skills/cae-interop/references/author-inquiry-checklist.md", cfiles)
                     for rel_md, raw_md in cfiles.items():
                         if not rel_md.endswith(".md"):
                             continue
+                        md_txt = raw_md.decode("utf-8")
+                        self.assertNotIn("disable-model-invocation", md_txt, f"{cli}/{rel_md}")
                         in_fence = False
-                        parent_parts = Path(rel_md).parent.parts
-                        for ln in raw_md.decode("utf-8").splitlines():
-                            if ln.strip().startswith("```"):
+                        parent_parts = list(Path(rel_md).parent.parts)
+                        for ln in md_txt.splitlines():
+                            if ln.strip().startswith(("```", "~~~")):
                                 in_fence = not in_fence
                                 continue
                             if in_fence:
                                 continue
                             for m in charter_check._MD_INLINE_OR_CODE_RE.finditer(ln):
-                                link_tgt = m.group(1) or m.group(2)
-                                if not link_tgt or link_tgt.startswith(("http://", "https://", "mailto:", "file://", "conversation://", "#")):
+                                tgt = m.group(1) or m.group(2)
+                                if not tgt or tgt.startswith(("http://", "https://", "mailto:", "file://", "conversation://", "#")):
                                     continue
-                                path_part = link_tgt.split("#", 1)[0]
+                                path_part = tgt.split("#", 1)[0]
                                 if not path_part:
                                     continue
-                                norm_parts: list[str] = list(parent_parts)
-                                escaped = False
+                                norm_parts = list(parent_parts)
                                 for seg in path_part.split("/"):
                                     if not seg or seg == ".":
                                         continue
                                     if seg == "..":
-                                        if not norm_parts:
-                                            escaped = True
-                                            break
+                                        self.assertTrue(norm_parts, f"越界链接: {cli}/{rel_md} -> {tgt}")
                                         norm_parts.pop()
                                     else:
                                         norm_parts.append(seg)
-                                resolved_rel = "/".join(norm_parts)
-                                self.assertFalse(escaped, f"仓外越界相对链接 [{cli}/{plat}/ro={ro}/{rel_md}] -> {link_tgt}")
-                                self.assertIn(resolved_rel, cfiles, f"分发产物断链 [{cli}/{plat}/ro={ro}/{rel_md}] -> {link_tgt} (resolved={resolved_rel})")
+                                self.assertIn("/".join(norm_parts), cfiles, f"断链: {cli}/{rel_md} -> {tgt}")
+        self.assertEqual(combo_count, hyg["total_combinations"])
+        # 验证仓库态已裁撤 template/commands/，仓内保留 docs/author-inquiry-checklist.md
+        self.assertFalse((REPO_ROOT / "template" / "commands").exists())
+        self.assertTrue((REPO_ROOT / "docs" / "author-inquiry-checklist.md").is_file())
+        # 2. 第 4 组：四端 4 张只读与净室代理卡片安全边界
+        cards_fx = self.attacks["readonly_agent_cards_security"]
+        spec_path = REPO_ROOT / "template" / "_shared" / "agents_spec.json"
+        spec_obj = json.loads(spec_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(spec_obj["agents"].keys()), set(cards_fx["card_names"]))
+        agy_fx = cards_fx["antigravity_all_4_cards"]
+        agy_cards = render.render_agent_cards(spec_path, "antigravity")
+        for stem in agy_fx["cards"]:
+            txt = agy_cards[f"{stem}.md"]
+            self.assertIn("\ninheritMcp: false\n", txt, stem)
+            for fb_tool in agy_fx["forbidden_tools"]:
+                self.assertNotIn(fb_tool, txt, stem)
+        codex_fx = cards_fx["codex_all_4_cards"]
+        codex_cards = render.render_agent_cards(spec_path, "codex")
+        for stem in codex_fx["cards"]:
+            txt = codex_cards[f"{stem}.toml"]
+            parsed = tomllib.loads(txt)
+            self.assertEqual(parsed["sandbox_mode"], codex_fx["expected_sandbox_mode"])
+            self.assertNotIn("model", parsed, stem)
+            for fb_m in codex_fx["forbidden_hardcoded_models"]:
+                self.assertNotIn(fb_m, txt, stem)
+        claude_fx = cards_fx["claude_all_4_cards"]
+        claude_cards = render.render_agent_cards(spec_path, "claude")
+        for stem in claude_fx["cards"]:
+            txt = claude_cards[f"{stem}.md"]
+            self.assertIn(f"\nmaxTurns: {claude_fx['expected_max_turns']}\n", txt, stem)
+            m_dis = re.search(r"(?m)^disallowedTools:\s*(.+)$", txt)
+            self.assertIsNotNone(m_dis, stem)
+            assert m_dis is not None
+            dis_items = {x.strip() for x in m_dis.group(1).split(",") if x.strip()}
+            self.assertTrue(set(claude_fx["required_disallowed_tools"]).issubset(dis_items), stem)
+        oc_fx = cards_fx["opencode_all_4_cards"]
+        oc_cards = render.render_agent_cards(spec_path, "opencode")
+        for stem in oc_fx["cards"]:
+            oc_spec = spec_obj["agents"][stem]["opencode"]
+            self.assertIn(oc_fx["required_permission_key"], oc_spec)
+            self.assertIsInstance(oc_spec[oc_fx["required_permission_key"]], dict)
+            for dep_k in oc_fx["forbidden_deprecated_keys"]:
+                self.assertNotIn(dep_k, oc_spec)
+            txt = oc_cards[f"{stem}.md"]
+            self.assertIn("\npermission:\n", txt)
+            self.assertNotIn("\npermissions:", txt)
+            self.assertNotIn("- action:", txt)
+            for sec_pat in oc_fx["required_blocked_secret_patterns"]:
+                self.assertIn(sec_pat, txt, f"{stem}: missing {sec_pat}")
+        self.assertIn("  skill: deny\n", oc_cards["readonly-clean.md"])
+        mesh_fx = cards_fx["all_cards_massive_mesh_gate"]
+        clean_gate = mesh_fx["readonly_clean_domain_agnostic_gate"]
+        rendered_by_client = {"antigravity": agy_cards, "codex": codex_cards, "claude": claude_cards, "opencode": oc_cards}
+        for cli in mesh_fx["clients"]:
+            ext = ".toml" if cli == "codex" else ".md"
+            for stem in mesh_fx["cards"]:
+                card_txt = rendered_by_client[cli][f"{stem}{ext}"]
+                for mesh_ext in mesh_fx["required_massive_mesh_extensions_guard"]:
+                    self.assertIn(mesh_ext, card_txt, f"{cli}/{stem} missing {mesh_ext}")
+                if stem == clean_gate["card"]:
+                    for cfd_term in clean_gate["forbidden_cfd_pde_discrete_operator_terms"]:
+                        self.assertIsNone(
+                            re.search(rf"(?<![A-Za-z]){re.escape(cfd_term)}(?![A-Za-z])", card_txt),
+                            f"{cli}/{stem} leaked {cfd_term}",
+                        )
+        # 3. 第 5 组 plugin_json_allowed_keys_only 与 VERSION 单源对齐
+        pj_fx = self.attacks["evolve_wsl_and_plugin_manifest_checks"]["plugin_json_allowed_keys_only"]
+        pj_obj = json.loads((REPO_ROOT / pj_fx["target_path"]).read_text(encoding="utf-8"))
+        repo_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(repo_ver, "8.0.0")
+        self.assertEqual(pj_obj["version"], repo_ver)
+        self.assertTrue(set(pj_obj.keys()).issubset(set(pj_fx["allowed_official_top_level_keys"])))
+        for bad_k in (*pj_fx["forbidden_unofficial_keys"], *pj_fx["additional_forbidden_leak_keys"]):
+            self.assertNotIn(bad_k, pj_obj)
 
-        # 2. 5 项核心受管技能（含 cae-numerical）description <= 480 字符且含显式负向排除句；plugin.json Schema 校验
-        self.assertEqual(
-            deploy.ACTIVE_SKILLS,
-            ("cae-interop", "cae-history", "cae-writing", "cae-numerical", "cae-axioms"),
-        )
-        self.assertEqual(deploy.RUNTIME_SKILLS, ("cae-interop", "cae-history"))
-        for sname in deploy.ACTIVE_SKILLS:
-            sm_path = REPO_ROOT / "template" / "skills" / sname / "SKILL.md"
-            self.assertTrue(sm_path.is_file(), f"缺少受管技能: {sm_path}")
-            raw_sm = sm_path.read_text(encoding="utf-8")
-            m_fm = _re.match(r"^---\n([\s\S]*?)\n---\n", raw_sm)
-            self.assertIsNotNone(m_fm, sname)
-            assert m_fm is not None
-            desc_lines: list[str] = []
-            in_desc = False
-            for ln in m_fm.group(1).splitlines():
-                if ln.startswith("description:"):
-                    in_desc = True
-                    tail = ln.split(":", 1)[1].strip()
-                    if tail not in ("", ">", ">-", "|", "|-"):
-                        desc_lines.append(tail.strip('"').strip("'"))
-                elif in_desc:
-                    if ln.startswith((" ", "\t")):
-                        desc_lines.append(ln.strip())
-                    else:
-                        in_desc = False
-            desc_text = " ".join(desc_lines).strip()
-            self.assertGreater(len(desc_text), 20, sname)
-            self.assertLessEqual(len(desc_text), 480, f"{sname}: len={len(desc_text)}")
-            if sname == "cae-numerical":
-                self.assertLessEqual(len(desc_text), 240, f"{sname}: len={len(desc_text)}")
-            self.assertRegex(desc_text, r"(?:勿加载|切勿加载|严禁加载|勿在)", f"{sname} 缺少显式负向排除句: {desc_text}")
-
-        pjson = json.loads((REPO_ROOT / "template" / "user-guard" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(pjson["version"], "7.0.0")
-        self.assertLessEqual(len(pjson["description"]), 160)
-        self.assertLessEqual(len(pjson["suggestedPrompts"]), 3)
-        self.assertGreaterEqual(len(pjson["suggestedPrompts"]), 1)
-
-        # 3. 沙箱实装：full 5 技能 <-> runtime 2 技能切换回收、AGY self-check (disable-model-invocation: true)、旧 peer-* 清扫、4.2-B config.json 与 policy.json 保护
-        with tempfile.TemporaryDirectory(prefix="t-v700-w2-") as tmp:
-            root = Path(tmp).resolve()
+    def test_sandbox_detached_5skills_execution_uninstall_codex_opencode_and_rollback(self) -> None:
+        # 确认 uninstall_clients 已移除 runtime_only 死参
+        uninst_params = inspect.signature(deploy.uninstall_clients).parameters
+        self.assertNotIn("runtime_only", uninst_params)
+        with tempfile.TemporaryDirectory(prefix="t-l3-full-sandbox-") as tmp:
+            base = Path(tmp).resolve()
+            isolated_cwd = base / "detached_cwd"
+            isolated_cwd.mkdir()
             targets = deploy.ClientTargets(
-                antigravity=root / "agy_cfg" / "plugins" / "user-guard",
-                codex=root / "codex",
-                claude=root / "claude",
-                dsh=root / "dsh",
-                opencode=root / "opencode",
+                antigravity=base / "agy_cfg/plugins/user-guard",
+                codex=base / "codex",
+                claude=base / "claude",
+                dsh=base / "dsh",
+                opencode=base / "opencode",
             )
-            # 预置四端全部旧 peer-* 卡片与 handoff/policy.json
-            for p_rel in ("peer-agy.md", "peer-codex.md", "peer-claude.md", "peer-dsh.md", "peer-opencode.md"):
-                deploy.core.atomic_write_text(targets.antigravity / "agents" / p_rel, "# old peer\n")
-                deploy.core.atomic_write_text(targets.claude / "agents" / p_rel, "# old peer\n")
-                deploy.core.atomic_write_text(targets.opencode / "agents" / p_rel, "# old peer\n")
-            for p_toml in ("peer-agy.toml", "peer-codex.toml", "peer-claude.toml", "peer-dsh.toml", "peer-opencode.toml"):
-                deploy.core.atomic_write_text(targets.codex / "agents" / p_toml, 'name = "old"\n')
-            deploy.core.atomic_write_text(targets.antigravity / "plugin.json", '{"name":"user-guard","version":"6.5.2"}\n')
-            policy_path = targets.codex / "hooks" / "state" / "handoff" / "policy.json"
-            deploy.core.atomic_write_bytes(policy_path, b'{"mode":"advisory","compact_limit":5}')
-
-            # 4.2-B: 用户安装前已在 config.json 显式设置 user-guard.enabled = False 时，安装与卸载均不得篡改或删除该配置
-            agy_cfg_file = root / "agy_cfg" / "config.json"
-            user_pre_cfg = {"plugins": {"user-guard": {"enabled": False, "note": "keep"}}}
-            deploy.core.atomic_write_text(agy_cfg_file, json.dumps(user_pre_cfg))
-
-            full_plan = deploy.build_install_plan(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), no_zotero=True)
-            deploy.apply_plan(full_plan, sandbox=True)
-
-            # 旧 peer-* 在四端全部被清扫，仅存 4 张 readonly-* 卡
-            for cli, ext in (("antigravity", ".md"), ("codex", ".toml"), ("claude", ".md"), ("opencode", ".md")):
-                adir = getattr(targets, cli) / "agents"
-                actual_cards = {p.name for p in adir.iterdir() if p.is_file()}
-                self.assertEqual(
-                    actual_cards,
-                    {f"readonly-auditor{ext}", f"readonly-collaborator{ext}", f"readonly-reader{ext}", f"readonly-clean{ext}"},
-                    cli,
+            # 预置用户自定义规则、旧版 cae-harness/fleet_profile.local.json、Codex 注释与 BOM、Claude 自定义钩子、OpenCode 原有配置
+            targets.codex.mkdir(parents=True)
+            codex_rules_before = b"\xef\xbb\xbf# Personal Codex Rule\r\nKeep.\r\n"
+            (targets.codex / "AGENTS.md").write_bytes(codex_rules_before)
+            codex_cfg_before = b"\xef\xbb\xbf[features] # keep comment\r\nother = true\r\n"
+            (targets.codex / "config.toml").write_bytes(codex_cfg_before)
+            old_local = targets.codex / "skills/cae-harness/fleet_profile.local.json"
+            old_local.parent.mkdir(parents=True)
+            old_local.write_text('{"runtime_tunables":{"machine_tag":"lab-box"}}\n', encoding="utf-8")
+            targets.claude.mkdir(parents=True)
+            custom_hook = {"type": "command", "command": "echo custom-claude-hook"}
+            (targets.claude / "settings.json").write_text(
+                json.dumps({
+                    "env": {"ANTHROPIC_MODEL": "claude-sonnet-4-6"},
+                    "hooks": {
+                        "PostCompact": [{"hooks": [{"type": "command", "command": "python hooks/uguard_hook.py"}]}],
+                        "Notification": [{"hooks": [custom_hook]}],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            pre_oc = {
+                "share": "disabled",
+                "experimental": {"subagent_depth": 1},
+                "plugins": ["-opencode.provider.openai-context-caps", "user-oc-plugin"],
+                "mcp": {"local_srv": {"type": "local"}},
+            }
+            targets.opencode.mkdir(parents=True)
+            (targets.opencode / "opencode.json").write_text(json.dumps(pre_oc, indent=2) + "\n", encoding="utf-8")
+            custom_cmd = targets.opencode / "commands/review.md"
+            custom_cmd.parent.mkdir(parents=True)
+            custom_cmd.write_text("# User Custom Review\n", encoding="utf-8")
+            with mock.patch.object(deploy.probe, "detect_zotero_mcp", return_value="demo-zotero"):
+                plan = deploy.build_install_plan(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), no_zotero=False)
+                res = deploy.apply_plan(plan, sandbox=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["migrated"], 1)
+            self.assertTrue((targets.codex / "skills/cae-interop/fleet_profile.local.json").is_file())
+            self.assertFalse((targets.codex / "hooks/_lib/handoff.py").exists())
+            self.assertNotIn("PostCompact", json.loads((targets.claude / "settings.json").read_text(encoding="utf-8"))["hooks"])
+            # 剥离仓库 PYTHONPATH 在隔离临时目录直接运行全部已部署技能脚本与钩子脚本
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+            clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            clean_env["PYTHONNOUSERSITE"] = "1"
+            deployed_skills = targets.codex / "skills"
+            self.assertTrue((deployed_skills / "cae-writing/SKILL.md").is_file())
+            self.assertTrue((deployed_skills / "cae-numerical/references/verification-baseline.md").is_file())
+            self.assertFalse((deployed_skills / "cae-numerical/scripts").exists())
+            l2_fx_src = REPO_ROOT / "tests/fixtures/l2/stream_and_r6_attacks.json"
+            l2_fx_dst = deployed_skills / "tests/fixtures/l2/stream_and_r6_attacks.json"
+            l2_fx_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(l2_fx_src, l2_fx_dst)
+            cli_runs: tuple[tuple[Path, list[str], str], ...] = (
+                (deployed_skills / "cae-interop/scripts/peer_agent.py", ["--help"], ""),
+                (deployed_skills / "cae-interop/scripts/slice_budget.py", ["--self-test"], ""),
+                (deployed_skills / "cae-interop/scripts/r6_verify.py", ["--self-test"], ""),
+                (deployed_skills / "cae-history/scripts/cae_history.py", ["--help"], ""),
+                (deployed_skills / "cae-axioms/scripts/cae_axioms.py", ["--help"], ""),
+                (targets.codex / "hooks/uguard_hook.py", ["--client", "codex", "--event", "SessionStart"], "{}"),
+            )
+            for script_path, sargs, stdin_text in cli_runs:
+                self.assertTrue(script_path.is_file(), f"缺少已部署脚本: {script_path}")
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", "-X", "utf8", str(script_path), *sargs],
+                    cwd=isolated_cwd,
+                    env=clean_env,
+                    input=stdin_text,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                    check=False,
                 )
+                self.assertEqual(proc.returncode, 0, f"{script_path.name} failed: {proc.stdout}\n{proc.stderr}")
+            shutil.rmtree(deployed_skills / "tests")
+            self.assertEqual(list(targets.codex.rglob("__pycache__")), [])
+            # 一致性核对与幂等重装
+            with mock.patch.object(deploy.probe, "detect_zotero_mcp", return_value="demo-zotero"):
+                audit = deploy.audit_upgrade(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), no_zotero=False)
+                self.assertTrue(audit["summary"]["all_aligned"], audit)
+                repeat = deploy.apply_plan(
+                    deploy.build_install_plan(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), no_zotero=False),
+                    sandbox=True,
+                )
+            self.assertEqual(repeat["written"], 0)
+            # 精确卸载：验证 Codex config.toml 受管区段（hooks 与 mcp_servers.zotero）精确剥离且保留原有注释/BOM/CRLF，OpenCode 保留同值用户配置
+            deploy.uninstall_clients(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS))
+            self.assertFalse(targets.antigravity.exists())
+            self.assertEqual((targets.codex / "AGENTS.md").read_bytes(), codex_rules_before)
+            self.assertEqual((targets.codex / "config.toml").read_bytes(), codex_cfg_before)
+            self.assertEqual(json.loads((targets.opencode / "opencode.json").read_text(encoding="utf-8")), pre_oc)
+            self.assertEqual(custom_cmd.read_text(encoding="utf-8"), "# User Custom Review\n")
+            self.assertFalse((targets.opencode / "commands/grill-me.md").exists())
+            # 全新空目录安装 Codex 后再卸载：由安装器新建的 config.toml 剥离后为空时整文件清理，目录不留残余
+            fresh_t = deploy.ClientTargets(*(base / f"fresh_{c}" for c in deploy.ALL_CLIENTS))
+            deploy.apply_plan(deploy.build_install_plan(REPO_ROOT, fresh_t, clients=["codex"], runtime_only=True, no_zotero=True), sandbox=True)
+            self.assertTrue((fresh_t.codex / "config.toml").is_file())
+            deploy.uninstall_clients(REPO_ROOT, fresh_t, clients=["codex"])
+            self.assertFalse((fresh_t.codex / "config.toml").exists())
+            self.assertFalse(fresh_t.codex.exists())
+            # 并发 TOCTOU 篡改保护与中途写入失败原子回滚
+            race_t = deploy.ClientTargets(*(base / f"race_{c}" for c in deploy.ALL_CLIENTS))
+            race_plan = deploy.build_install_plan(REPO_ROOT, race_t, clients=["opencode"], runtime_only=True, no_zotero=True)
+            race_cfg = race_t.opencode / "opencode.json"
+            race_cfg.parent.mkdir(parents=True, exist_ok=True)
+            race_cfg.write_text('{"share":"manual"}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                deploy.apply_plan(race_plan, sandbox=True)
+            self.assertEqual(race_cfg.read_text(encoding="utf-8"), '{"share":"manual"}\n')
+            existing_f = base / "rollback_existing.txt"
+            existing_f.write_bytes(b"original-bytes")
+            new_f = base / "rollback_sub/new.txt"
+            fail_f = base / "rollback_fail.txt"
+            rb_plan = deploy.DeployPlan(writes={existing_f: b"mutated", new_f: b"created", fail_f: b"boom"})
+            orig_write = deploy.core.atomic_write_bytes
+            def _fail_on_third(path: Path, data: bytes, **kw: object) -> None:
+                if path == fail_f:
+                    raise OSError("simulated disk write failure")
+                orig_write(path, data, **kw)  # type: ignore[arg-type]
+            with mock.patch.object(deploy.core, "atomic_write_bytes", side_effect=_fail_on_third):
+                with self.assertRaises(OSError):
+                    deploy.apply_plan(rb_plan, sandbox=True)
+            self.assertEqual(existing_f.read_bytes(), b"original-bytes")
+            self.assertFalse(new_f.parent.exists())
+            # CC Switch 只读归属判定与 install.py WSL 错误令牌脱敏
+            cc_db = base / "cc-switch.db"
+            with closing(sqlite3.connect(cc_db)) as conn:
+                conn.execute("CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, server_config TEXT)")
+                conn.execute("INSERT INTO mcp_servers VALUES ('lit', 'Zotero', '{\"command\":\"zotero-mcp\"}')")
+                conn.commit()
+            db_mtime = cc_db.stat().st_mtime_ns
+            self.assertTrue(probe.ccswitch_owns_zotero_mcp(cc_db))
+            self.assertFalse(probe.ccswitch_owns_zotero_mcp(cc_db, max_bytes=16))
+            self.assertEqual(cc_db.stat().st_mtime_ns, db_mtime)
+            tok_sk = "sk-proj-" + ("A" * 28)
+            fake_proc = subprocess.CompletedProcess(["wsl"], 1, stdout="", stderr=f"failed with {tok_sk}")
+            with mock.patch.object(install_mod.subprocess, "run", return_value=fake_proc):
+                casc = install_mod._run_wsl_cascade(["--audit-upgrade", "--local-only"])
+            self.assertFalse(casc["ok"])
+            self.assertNotIn(tok_sk, casc["error"])
+            self.assertIn("<REDACTED>", casc["error"])
 
-            # AGY self-check 技能具备 disable-model-invocation: true，且 full 模式下 cae-numerical 已分发
-            agy_sc = (targets.antigravity / "skills" / "self-check" / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("disable-model-invocation: true\n", agy_sc)
-            self.assertTrue((targets.antigravity / "skills" / "cae-numerical" / "SKILL.md").is_file())
-            self.assertTrue((targets.codex / "skills" / "cae-numerical" / "SKILL.md").is_file())
-            self.assertEqual(json.loads(agy_cfg_file.read_text(encoding="utf-8")), user_pre_cfg)
-            self.assertEqual(policy_path.read_bytes(), b'{"mode":"advisory","compact_limit":5}')
+    def test_retired_commands_recovery_and_opencode_provider_strip_atomicity(self) -> None:
+        pc_body = "请直接执行以下只读命令生成本机跨客户端离线 HTML 选型卡：\n\n```{{SHELL}}\n{{PEER_CMD}} --card\n```\n\n执行要求：\n1. 仅向用户原样返回该命令输出的本地离线 HTML `file:///` 链接与单行就绪摘要（标准输出严格低于 200 字节），严禁将模型目录或账号列表展开写入对话上下文。\n2. 待用户在浏览器选型卡中点选目标客户端、模型、推理挡位与预设并粘贴短指令后，结合附加任务说明 `$ARGUMENTS`（若未指定具体参数，则结合当前会话待办任务）先以 `--dry-run` 预演参数，再按确认范围执行跨端调用。\n"
+        sc_body = "请在不修改任何代码与文档文件的只读前提下，针对目标任务 `$ARGUMENTS`（若未指定参数，则针对当前工作区待规划或待验收的变更）逐项执行维护者元思维自检：\n\n1. **大逻辑单向性与防堆叠瘦身**：核查模块职责是否维持严格单向无环依赖；先行只读读取[维护者元思维自检清单]({{CHK_LINK}})（本机已分发路径 `{{SKILLS_DIR}}/cae-interop/references/author-inquiry-checklist.md`）以及课题内 `.cae/project_anchors.md`（若存在）并逐条对照。评估新增功能是否引入重复抽象层或可同步精简的旧分支，防止功能堆叠。\n2. **原生能力匹配与边界保护**：核查配置、权限、上下文窗口及跨模块接口是否充分利用当前环境原生机制，升级、回退与异常路径是否保护用户既有数据与显式前提，严禁静默降级。\n3. **公理与数学物理严格性（涉及形式化核验、算法推导或数值计算时）**：排查是否存在结论前置写入假设、未消费中间前提、跨结构无共享项并置或单点退化模型见证；严格区分纯数学定理与可选建模假设，区分真值误差、可测离散残差与可识别偏差窗口。\n4. **单源表述与实证分层**：检查同一机制是否仅在基准位置详述一次（R0）、术语与书面语是否准确平实（R1、R2），并明确列出遗漏的决策盲点、推荐方案及区分“源码静态核对、离线单测、实机或算例实测”的验证清单。\n"
+        mk = render.MANAGED_COMMAND_MARKER
+        oc_pc = ('---\ndescription: "生成低于 200 字节标准输出的本机离线跨客户端模型选型卡链接"\nagent: build\nsubagent: false\n---\n' + pc_body + f"\n{mk}\n").replace("{{SHELL}}", "sh").replace("{{PEER_CMD}}", "'/opt/o'\\''brien/python3.14' -B -X utf8 '/opt/o'\\''brien/oc/skills/cae-interop/scripts/peer_agent.py'")
+        cl_pc = ('---\ndescription: "生成低于 200 字节标准输出的本机离线跨客户端模型选型卡链接"\n---\n' + pc_body + f"\n{mk}\n").replace("{{SHELL}}", "powershell").replace("{{PEER_CMD}}", '& "D:/demo user/py/python.exe" -B -X utf8 "D:/demo user/claude/skills/cae-interop/scripts/peer_agent.py"')
+        oc_sc = ('---\ndescription: "按维护者元思维自检清单审视当前需求、架构瘦身、公理严格性与验证边界，完成确认前不修改文件"\nagent: plan\nsubagent: false\n---\n' + sc_body.replace("{{CHK_LINK}}", "../skills/cae-interop/references/author-inquiry-checklist.md") + f"\n{mk}\n").replace("{{SKILLS_DIR}}", "/opt/o'brien/oc/skills")
+        agy_sc = ('---\nname: self-check\ndescription: "按维护者元思维自检清单审视当前需求、架构瘦身、公理严格性与验证边界，完成确认前不修改文件。仅在用户显式点名自检时手动触发；常规自动推理回合勿加载。"\n---\n# 维护者元思维自检技能\n\n' + sc_body.replace("{{CHK_LINK}}", "../cae-interop/references/author-inquiry-checklist.md")).replace("{{SKILLS_DIR}}", "D:/demo user/agy/skills")
+        real_ledger = deploy.load_legacy_v7_ledger(REPO_ROOT)
+        for cli in deploy.ALL_CLIENTS:
+            self.assertGreaterEqual(len(real_ledger[cli].get("skills/cae-interop/references/author-inquiry-checklist.md", set())), 6)
+        chk_bytes = b"# Legacy Retired Checklist\n"
+        chk_sha = hashlib.sha256(chk_bytes).hexdigest()
+        ledger_chk = {c: {k: set(v) for k, v in m.items()} for c, m in real_ledger.items()}
+        for c in deploy.ALL_CLIENTS:
+            ledger_chk[c].setdefault("skills/cae-interop/references/author-inquiry-checklist.md", set()).add(chk_sha)
+        for mode in ("upgrade_no_manifest", "upgrade_with_manifest", "uninstall_no_manifest", "uninstall_with_manifest"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix=f"t-l3-ret-{mode}-") as tmp:
+                base = Path(tmp).resolve()
+                t = deploy.ClientTargets(base / "agy/plugins/user-guard", base / "codex", base / "claude", base / "dsh", base / "opencode")
+                t_arg = deploy.ClientTargets(base / "a2", base / "x2", base / "c2", base / "d2", base / "o2")
+                seeds = {
+                    t.opencode / "commands/peer-card.md": oc_pc.encode("utf-8"), t.opencode / "commands/self-check.md": oc_sc.encode("utf-8"),
+                    t.opencode / "skills/cae-interop/references/author-inquiry-checklist.md": chk_bytes,
+                    t.claude / "commands/peer-card.md": cl_pc.encode("utf-8"), t.claude / "commands/custom.md": b"# User Custom\n",
+                    t.claude / "commands/self-check.md": oc_sc.replace("逐项执行", "按定制流程执行").encode("utf-8"),
+                    t_arg.opencode / "commands/peer-card.md": oc_pc.replace(" --card\n```", " --card --extra\n```").encode("utf-8"),
+                    t.antigravity / "skills/self-check/SKILL.md": agy_sc.encode("utf-8"),
+                    t.antigravity / "skills/cae-interop/references/author-inquiry-checklist.md": chk_bytes,
+                    t.antigravity / render.AGY_OWNERSHIP_FILE: b'{"schema":1,"plugin":"user-guard"}\n',
+                }
+                for p, raw in seeds.items():
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(raw)
+                if "with_manifest" in mode:
+                    for root in (t.opencode, t.claude, t.antigravity, t_arg.opencode):
+                        (root / render.USER_GUARD_MANIFEST_FILE).write_text(json.dumps({"schema": 1, "files": {"skills/cae-interop/references/author-inquiry-checklist.md": chk_sha}}), encoding="utf-8")
+                with mock.patch.object(deploy, "load_legacy_v7_ledger", return_value=ledger_chk):
+                    if mode.startswith("upgrade"):
+                        deploy.apply_plan(deploy.build_install_plan(REPO_ROOT, t, clients=["opencode", "claude", "antigravity"], no_zotero=True), sandbox=True)
+                        deploy.apply_plan(deploy.build_install_plan(REPO_ROOT, t_arg, clients=["opencode"], runtime_only=True, no_zotero=True), sandbox=True)
+                    else:
+                        deploy.uninstall_clients(REPO_ROOT, t, clients=["opencode", "claude", "antigravity"])
+                        deploy.uninstall_clients(REPO_ROOT, t_arg, clients=["opencode"])
+                self.assertFalse((t.opencode / "commands").exists() or (t.opencode / "skills/cae-interop/references/author-inquiry-checklist.md").exists())
+                self.assertFalse((t.claude / "commands/peer-card.md").exists() or (t.antigravity / "skills/self-check").exists() or (t.antigravity / "skills/cae-interop/references").exists())
+                self.assertTrue((t.claude / "commands/custom.md").is_file() and "按定制流程执行" in (t.claude / "commands/self-check.md").read_text(encoding="utf-8"))
+                self.assertIn("--card --extra", (t_arg.opencode / "commands/peer-card.md").read_text(encoding="utf-8"))
+        # OpenCode 升级、归属卸载与 merge_opencode_config(strip=True) 供应商协议元数据原子保留/剥离
+        v7_raw = json.dumps({**render._OPENCODE_MANAGED_DEFAULTS, "plugins": [render._OPENCODE_MANAGED_PLUGIN], **render._OPENCODE_RETIRED_DEFAULTS}, ensure_ascii=False, indent=2) + "\n"
+        v7_own = json.dumps({"schema": 1, "created_file": True, "added_plugin": True, "added_paths": sorted(render._collect_all_leaf_paths(render._OPENCODE_MANAGED_DEFAULTS) + render._collect_all_leaf_paths(render._OPENCODE_RETIRED_DEFAULTS))})
+        up_oc, up_own = render.build_opencode_ownership(v7_raw, v7_own)
+        self.assertTrue("providers" not in json.loads(up_oc) and not any(p[0] == "providers" for p in json.loads(up_own)["added_paths"]))
+        self.assertTrue(render.strip_opencode_config_with_ownership(up_oc, up_own)[1] and render.strip_opencode_config_with_ownership(v7_raw, v7_own)[1])
+        self.assertEqual(json.loads(render.merge_opencode_config(v7_raw, strip=True)), {})
+        for mutate_kind in ("custom_model", "api_key"):
+            user_v7 = json.loads(v7_raw)
+            if mutate_kind == "custom_model":
+                user_v7["providers"]["deepseek"]["models"]["user-r1"] = {"limit": {"context": 65536}}
+            else:
+                user_v7["providers"]["deepseek"]["apiKey"] = "env:CUSTOM_DS_KEY"
+            u_raw = json.dumps(user_v7, ensure_ascii=False, indent=2) + "\n"
+            s_txt, s_del = render.strip_opencode_config_with_ownership(u_raw, v7_own)
+            for lbl, out_obj, del_flag in (("upgrade", json.loads(render.build_opencode_ownership(u_raw, v7_own)[0]), False), ("strip_own", json.loads(s_txt), s_del), ("strip_fb", json.loads(render.merge_opencode_config(u_raw, strip=True)), False)):
+                self.assertFalse(del_flag, lbl)
+                self.assertEqual(set(out_obj["providers"].keys()), {"deepseek"}, lbl)
+                ds = out_obj["providers"]["deepseek"]
+                self.assertTrue({"package", "baseURL", "env", "compatibility"} <= set(ds.keys()), lbl)
+                self.assertEqual(list(ds["models"].keys()) if mutate_kind == "custom_model" else ds.get("apiKey"), ["user-r1"] if mutate_kind == "custom_model" else "env:CUSTOM_DS_KEY", lbl)
 
-            # 切换 --runtime-only 自动精确回收 cae-numerical、cae-writing、cae-axioms，且 audit_upgrade 对齐
-            rt_plan = deploy.build_install_plan(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), runtime_only=True, no_zotero=True)
-            deploy.apply_plan(rt_plan, sandbox=True)
-            self.assertFalse((targets.antigravity / "skills" / "cae-numerical").exists())
-            self.assertFalse((targets.codex / "skills" / "cae-numerical").exists())
-            self.assertTrue((targets.antigravity / "skills" / "self-check" / "SKILL.md").is_file())
-            rt_audit = deploy.audit_upgrade(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), runtime_only=True, no_zotero=True)
-            self.assertTrue(rt_audit["summary"]["all_aligned"], rt_audit)
+    def test_install_ps1_utf8_bom_and_stdin_close_static_invariants(self) -> None:
+        ps1_path = REPO_ROOT / "install.ps1"
+        raw = ps1_path.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "install.ps1 必须以 UTF-8 with BOM (0xEF 0xBB 0xBF) 保存")
+        txt = raw.decode("utf-8-sig")
+        self.assertGreaterEqual(txt.count("RedirectStandardInput = $true"), 2)
+        self.assertGreaterEqual(txt.count(".StandardInput.Close()"), 2)
+        self.assertIn("function Sort-UvPythonDirectories", txt)
+        self.assertIn("function ConvertTo-NormalizedCliArgs", txt)
+        sh_raw = (REPO_ROOT / "install.sh").read_bytes()
+        self.assertFalse(sh_raw.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\r", sh_raw)
 
-            # 卸载后保留用户原有 config.json 与 handoff/policy.json
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=list(deploy.ALL_CLIENTS), runtime_only=True)
-            self.assertEqual(json.loads(agy_cfg_file.read_text(encoding="utf-8")), user_pre_cfg)
-            self.assertEqual(policy_path.read_bytes(), b'{"mode":"advisory","compact_limit":5}')
-
-            # 4.2-B 补充：安装器补入 enabled=True 后用户手动改为 False，再升级与卸载均保留用户的 False 与空容器结构
-            for initial, edited in ((True, False), (None, True), (None, False)):
-                sub_cfg_dir = root / f"sw_{initial}_{edited}"
-                sub_t = deploy.ClientTargets(sub_cfg_dir / "plugins/user-guard", root / "c1", root / "c2", root / "c3", root / "c4")
-                sub_cfg = sub_cfg_dir / "config.json"
-                orig_obj: dict[str, object] = {"plugins": {"user-guard": {"note": "keep"}}}
-                if initial is not None:
-                    orig_obj["plugins"]["user-guard"]["enabled"] = initial  # type: ignore[index]
-                deploy.core.atomic_write_text(sub_cfg, json.dumps(orig_obj))
-                deploy.apply_plan(deploy.build_install_plan(REPO_ROOT, sub_t, clients=["antigravity"], runtime_only=True, no_zotero=True), sandbox=True)
-                cur_obj = json.loads(sub_cfg.read_text(encoding="utf-8"))
-                self.assertIs(cur_obj["plugins"]["user-guard"]["enabled"], True)
-                if edited:
-                    cur_obj["plugins"]["user-guard"]["enabled"] = False
-                    orig_obj["plugins"]["user-guard"]["enabled"] = False  # type: ignore[index]
-                    deploy.core.atomic_write_text(sub_cfg, json.dumps(cur_obj))
-                deploy.apply_plan(deploy.build_install_plan(REPO_ROOT, sub_t, clients=["antigravity"], runtime_only=True, no_zotero=True), sandbox=True)
-                deploy.uninstall_clients(REPO_ROOT, sub_t, clients=["antigravity"], runtime_only=True)
-                self.assertEqual(json.loads(sub_cfg.read_text(encoding="utf-8")), orig_obj)
-
-    def test_v700_wave2b_cleanroom_frontmatter_readme_help_and_custom_target_uninstall(self) -> None:
-        import install
-
-        with tempfile.TemporaryDirectory(prefix="t-w2b-custom-agy-") as tmp:
-            root = Path(tmp).resolve()
-            custom_agy = root / "custom_parent" / "user-guard"
-            targets = deploy.ClientTargets(
-                antigravity=custom_agy,
-                codex=root / "codex",
-                claude=root / "claude",
-                dsh=root / "dsh",
-                opencode=root / "opencode",
-            )
-            full_plan = deploy.build_install_plan(
-                REPO_ROOT,
-                targets,
-                clients=["antigravity", "codex", "claude", "opencode"],
-                runtime_only=False,
-                no_zotero=True,
-            )
-
-            codex_clean_raw = full_plan.writes[targets.codex / "agents" / "readonly-clean.toml"].decode("utf-8")
-            parsed_codex_clean = render.tomllib.loads(codex_clean_raw)
-            self.assertIs(parsed_codex_clean.get("features", {}).get("skip_host_skill_discovery"), True)
-            self.assertIn("skip_host_skill_discovery = true", codex_clean_raw)
-
-            claude_clean_raw = full_plan.writes[targets.claude / "agents" / "readonly-clean.md"].decode("utf-8")
-            claude_auditor_raw = full_plan.writes[targets.claude / "agents" / "readonly-auditor.md"].decode("utf-8")
-            self.assertIn("\nomitClaudeMd: true\n", claude_clean_raw)
-            self.assertNotIn("omitClaudeMd", claude_auditor_raw)
-
-            claude_cmd_raw = full_plan.writes[targets.claude / "commands" / "clean-review.md"].decode("utf-8")
-            oc_cmd_raw = full_plan.writes[targets.opencode / "commands" / "clean-review.md"].decode("utf-8")
-            expected_lead = "优先委派或启用 `readonly-clean` 只读净室子代理（零技能先验、零文件写入、零脚本执行）对以下目标开展独立缺陷证伪审查"
-            self.assertIn(expected_lead, claude_cmd_raw)
-            self.assertIn(expected_lead, oc_cmd_raw)
-
-            agy_readme = full_plan.writes[custom_agy / "README.md"].decode("utf-8")
-            self.assertIn(
-                "4 张本端只读与净室盲审代理卡片（`readonly-auditor`、`readonly-collaborator`、`readonly-reader`、`readonly-clean`）",
-                agy_readme,
-            )
-            self.assertIn("`skills/cae-numerical/`", agy_readme)
-            self.assertIn("`skills/self-check/`", agy_readme)
-            self.assertIn("精简模式（`--runtime-only`）跳过 `cae-writing`、`cae-numerical` 与 `cae-axioms` 三项科研域技能", agy_readme)
-
-            rt_action = next(a for a in install._build_parser()._actions if "--runtime-only" in a.option_strings)
-            self.assertEqual(
-                rt_action.help,
-                "仅安装运行域（规则、钩子、cae-interop 与 cae-history），跳过 cae-writing、cae-numerical 与 cae-axioms",
-            )
-
-            # 自定义非 plugins 父目录名 --target-dir 卸载后不得残留 .user-guard-antigravity.json
-            rt_plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["antigravity"], runtime_only=True, no_zotero=True)
-            deploy.apply_plan(rt_plan, sandbox=True)
-            marker = custom_agy / render.AGY_OWNERSHIP_FILE
-            deploy.core.atomic_write_text(
-                marker,
-                json.dumps({"schema": 1, "added_enabled": True, "created_from": "enabled"}, indent=2) + "\n",
-            )
-            self.assertTrue(marker.is_file())
-            deploy.uninstall_clients(REPO_ROOT, targets, clients=["antigravity"], runtime_only=True)
-            self.assertFalse(marker.exists())
-            self.assertFalse(custom_agy.exists())
-
+    def test_windows_powershell51_ast_helpers_and_long_paths(self) -> None:
+        if os.name != "nt":
+            self._platform_skip("仅在 Windows 宿主实跑 PowerShell 5.1 原生 AST 解析器与超长扩展路径测试")
+        ps_exe = shutil.which("powershell.exe") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ps1_file = str(REPO_ROOT / "install.ps1")
+        ps_check_script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "$tokens = $null; $errors = $null\n"
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{ps1_file}', [ref]$tokens, [ref]$errors)\n"
+            "if ($errors.Count -gt 0) { throw ($errors | Out-String) }\n"
+            "$fnDefs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)\n"
+            "foreach ($fn in $fnDefs) { Invoke-Expression $fn.Extent.Text }\n"
+            "$normArgs = ConvertTo-NormalizedCliArgs @('--app', @('codex', 'claude'), '--dry-run')\n"
+            "$sortedUv = Sort-UvPythonDirectories @(\n"
+            "    'cpython-3.14.0rc2-windows-x86_64-none',\n"
+            "    'cpython-3.14.0-windows-x86_64-none',\n"
+            "    'cpython-3.14.1b1-windows-x86_64-none',\n"
+            "    'cpython-3.14.1rc2-windows-x86_64-none',\n"
+            "    'cpython-3.14.1rc10-windows-x86_64-none',\n"
+            "    'cpython-3.14.1-windows-x86_64-none',\n"
+            "    'cpython-3.14.11-windows-x86_64-none'\n"
+            ")\n"
+            "@{ parse_errors = $errors.Count; norm_args = $normArgs; sorted_uv = $sortedUv } | ConvertTo-Json -Compress\n"
+        )
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_check_script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            check=True,
+        )
+        ps_res = json.loads(proc.stdout.strip())
+        self.assertEqual(ps_res["parse_errors"], 0)
+        self.assertEqual(ps_res["norm_args"], ["--app", "codex,claude", "--dry-run"])
+        self.assertEqual(
+            ps_res["sorted_uv"],
+            [
+                "cpython-3.14.11-windows-x86_64-none",
+                "cpython-3.14.1-windows-x86_64-none",
+                "cpython-3.14.1rc10-windows-x86_64-none",
+                "cpython-3.14.1rc2-windows-x86_64-none",
+                "cpython-3.14.1b1-windows-x86_64-none",
+                "cpython-3.14.0-windows-x86_64-none",
+                "cpython-3.14.0rc2-windows-x86_64-none",
+            ],
+        )
+        # 实测 >= 260 字符深层中文路径部署、对齐审计与精确卸载
+        with tempfile.TemporaryDirectory(prefix="t-win-long-") as tmp:
+            pad_base = Path(tmp).resolve() / ("深层中文超长路径边界验证_" * 14)
+            long_t = deploy.ClientTargets(*(pad_base / c for c in deploy.ALL_CLIENTS))
+            long_plan = deploy.build_install_plan(REPO_ROOT, long_t, clients=["dsh"], runtime_only=True, no_zotero=True)
+            self.assertGreaterEqual(max(len(str(p)) for p in long_plan.writes), 260)
+            deploy.apply_plan(long_plan, sandbox=True)
+            self.assertTrue(deploy.audit_upgrade(REPO_ROOT, long_t, clients=["dsh"], runtime_only=True, no_zotero=True)["summary"]["all_aligned"])
+            deploy.uninstall_clients(REPO_ROOT, long_t, clients=["dsh"])
 
 if __name__ == "__main__":
     unittest.main()

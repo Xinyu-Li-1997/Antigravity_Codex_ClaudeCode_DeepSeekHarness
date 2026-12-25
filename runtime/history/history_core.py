@@ -393,10 +393,10 @@ def _decode(rec, *envelopes):
 
 
 def _denied_cwd(paths, exclusions):
-    # 路径来自会话元数据，只作词法比较。不得跟随链接或打开记录中提到的目录。
+    # 路径来自会话元数据，只作词法与段落 glob 比较。不得跟随链接或打开记录中提到的目录。
     return bool(exclusions) and any(
-        store.path_is_relative_to(p, blocked)
-        for p in paths if _text(p) for blocked in exclusions)
+        store.is_excluded_path(p, exclusions)
+        for p in paths if _text(p))
 
 
 _AGY_TOOL_PATH_KEYS = (
@@ -774,12 +774,16 @@ def private_session_tree(path, *, allow_headless=False):
 
 def _walk(root, cfg, issues, *, allow_headless=False):
     root = store.policy_path(root)
-    paths = [store.policy_path(x) for x in cfg['exclude']] + [store.policy_path(cfg['dest']) / store.LIBRARY,
-                                                             store.state_path()]
+    eff_excl = store.effective_exclusions(cfg)
+    sys_paths = [cfg.get("_state_dir") or store.state_path()]
+    if isinstance(cfg.get("dest"), str) and cfg["dest"].strip():
+        sys_paths.append(store.policy_path(cfg["dest"]) / store.LIBRARY)
+
     def excluded(p):
         absolute = p.absolute()
         return (private_session_tree(absolute, allow_headless=allow_headless)
-                or any(store.path_is_relative_to(absolute, x) for x in paths))
+                or store.is_excluded_path(absolute, eff_excl)
+                or any(store.path_is_relative_to(absolute, x) for x in sys_paths))
     if excluded(root):
         return
     try:
@@ -872,9 +876,22 @@ def _item(cfg, meta, client, key):
             x for x in (meta.get('_files') or ([meta['file']] if meta.get('file') else ())) if x
         )
     )
+    cwd_candidates = list(
+        dict.fromkeys(
+            x
+            for x in (
+                meta.get('_project_root'),
+                meta.get('cwd'),
+                *meta.get('_directories', ()),
+                *(meta.get('_tool_paths') or ()),
+            )
+            if _text(x) and not str(x).startswith("legacy:")
+        )
+    )
     row = {'kind': bucket, 'project': project_id, 'device': cfg['device'], 'side': cfg['side'],
             '_sources': list(dict.fromkeys(x for x in (
                 *source_files, meta.get('_project_root'), meta.get('cwd'), *meta.get('_directories', ())) if x)),
+            '_cwd_candidates': cwd_candidates,
             'client': client, 'stamp': stamp, 'month': stamp[:7] or '未知时间', 'key': key}
     if len(source_files) > 1:
         row['_source_files'] = source_files
@@ -912,7 +929,7 @@ def session_doc(cfg, meta, client, events, fallback, *, extra_ids=()):
 
 def _legacy(src, cfg, issues):
     src = store.policy_path(src)
-    if private_session_tree(src) or any(store.path_is_relative_to(src, p) for p in cfg['exclude']):
+    if private_session_tree(src) or store.is_excluded_path(src, store.effective_exclusions(cfg)):
         raise ValueError("excluded_source")
     source = store.safe_path(src)
     if not store.core.win_fs_path(source).is_dir():
@@ -986,7 +1003,8 @@ def _receipt_facts(doc: dict) -> list[str]:
 
 
 def _project_docs(root, cfg, issues, *, small=False):
-    if private_session_tree(root) or any(store.path_is_relative_to(root, p) for p in cfg['exclude']):
+    eff_excl = store.effective_exclusions(cfg)
+    if private_session_tree(root) or store.is_excluded_path(root, eff_excl):
         return
     root = store.safe_path(root)
     if not store.core.win_fs_path(root).is_dir():
@@ -1001,7 +1019,7 @@ def _project_docs(root, cfg, issues, *, small=False):
                                   key=lambda p: not p.name.lower().endswith(".final.json")))
     terminal = set()
     for p in sources:
-        if any(store.path_is_relative_to(p, x) for x in cfg['exclude']):
+        if store.is_excluded_path(p, eff_excl):
             continue
         is_receipt = p.is_relative_to(root / '.agents') or p.is_relative_to(root / 'state/receipts')
         logical_path = p
@@ -1091,16 +1109,22 @@ def _sql_merge(seen, record):
 
 def _restricted_sql(cfg):
     """被排除的转录可能在数据库另有一份。不可打开禁读转录来求会话标识。"""
-    if not cfg["exclude"]:
+    eff_excl = store.effective_exclusions(cfg)
+    if not eff_excl:
         return False
     global_sources = [p.absolute() for client, p in roots() if client == "codex"]
     local_sources = [Path(p) / ".codex" for p in cfg["projects"]]
     # 排除整个课题时仍允许保留无课题信息的独立会话，并单列归属未核实的数量。
-    return any(any(_overlap(Path(x), src) for src in global_sources)
-               or any(Path(x) == src or any(Path(x).is_relative_to(src / sub)
-                                            for sub in ("sessions", "archived_sessions"))
-                      for src in local_sources)
-               for x in cfg["exclude"])
+    for rule in eff_excl:
+        if store.has_glob_magic(rule):
+            if any(store.is_excluded_path(src, (rule,)) for src in (*global_sources, *local_sources)):
+                return True
+        elif any(_overlap(Path(rule), src) for src in global_sources) or any(
+            Path(rule) == src or any(Path(rule).is_relative_to(src / sub) for sub in ("sessions", "archived_sessions"))
+            for src in local_sources
+        ):
+            return True
+    return False
 
 
 def _sql_directory(*records):
@@ -1299,7 +1323,8 @@ def _sql_group(rows, sid, db, cfg, issues, reference, *, echoes=None, thread_hin
     if missing:
         cfg.setdefault("_missing_sql_sessions", set()).add(store.digest("session", "codex", sid, ""))
     origin = None
-    for event in parse(rows, meta, issues, exclusions=cfg["exclude"], echoes=echoes, with_origin=missing):
+    eff_excl = store.effective_exclusions(cfg)
+    for event in parse(rows, meta, issues, exclusions=eff_excl, echoes=echoes, with_origin=missing):
         day = event[2][:10] or day or meta.get("stamp", "")[:10]
         signature = store.digest(*event[:2])
         if signature in suppressed:
@@ -1319,7 +1344,7 @@ def _sql_group(rows, sid, db, cfg, issues, reference, *, echoes=None, thread_hin
         if size > store.MAX_DOCUMENT:
             raise ValueError("oversize_session")
         data.setdefault(day, []).append(event)
-    if not data or meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
+    if not data or meta.get("_denied") or _denied_cwd([meta.get("cwd")], eff_excl):
         return
     if missing:
         meta.pop("cwd", None)
@@ -1329,7 +1354,7 @@ def _sql_group(rows, sid, db, cfg, issues, reference, *, echoes=None, thread_hin
     if scope and meta.get("cwd") and list(project(meta, cfg)) != scope:
         issues.append("sqlite_project_mismatch")
         return
-    if cfg["exclude"] and not scope and not meta.get("cwd"):
+    if eff_excl and not scope and not meta.get("cwd"):
         issues.append("sql_project_unconfirmed")
     for day, events in data.items():
         item, doc = session_doc(cfg, {**meta, "stamp": events[0][2] or day}, "codex", events, sid)
@@ -1486,11 +1511,12 @@ def _load_codex_threads_index(codex_dir: Path, cfg: dict) -> tuple[dict[str, dic
         return threads_meta, epoch_to_sid, path_to_sid
     ext_state = cfg.get("_ext_snap_state")
     ext_ws = (ext_state / ".ext-sqlite-snap") if isinstance(ext_state, Path) else None
+    eff_excl = store.effective_exclusions(cfg)
     for db in _discover_codex_sqlite_files(codex_dir):
         if not (_CODEX_STATE_DB_RE.match(db.name) or _CODEX_HISTORY_DB_RE.match(db.name)):
             continue
         paths = [db.with_name(db.name + ext) for ext in ("", "-wal", "-shm", "-journal")]
-        if any(store.path_is_relative_to(p, x) for p in paths for x in cfg["exclude"]):
+        if any(store.is_excluded_path(p, eff_excl) for p in paths):
             continue
         try:
             if not os.path.lexists(store.core.win_fs_path(store.safe_path(db))):
@@ -1620,7 +1646,7 @@ def _sql_documents(
             ):
                 continue
             tmeta = (threads_meta or {}).get(raw_sid) or (threads_meta or {}).get(logical_sid) or {}
-            if tmeta.get("cwd") and _denied_cwd([tmeta["cwd"]], cfg["exclude"]):
+            if tmeta.get("cwd") and _denied_cwd([tmeta["cwd"]], store.effective_exclusions(cfg)):
                 continue
             if tmeta.get("subagent"):
                 continue
@@ -1693,9 +1719,10 @@ def _sql_sessions(codex, cfg, issues, seen=None, *, threads_index=None):
         threads_meta, epoch_to_sid, _ = threads_index
     else:
         threads_meta, epoch_to_sid, _ = _load_codex_threads_index(codex, cfg)
+    eff_excl = store.effective_exclusions(cfg)
     for db in _discover_codex_sqlite_files(codex):
         paths = [db.with_name(db.name + ext) for ext in ("", "-wal", "-shm", "-journal")]
-        if any(store.path_is_relative_to(p, x) for p in paths for x in cfg["exclude"]):
+        if any(store.is_excluded_path(p, eff_excl) for p in paths):
             continue
         try:
             if not os.path.lexists(store.core.win_fs_path(store.safe_path(db))):
@@ -2009,9 +2036,10 @@ def _opencode_sessions(data_dir, cfg, issues, *, include_meta: bool = False):
     data_dir = store.policy_path(data_dir)
     if private_session_tree(data_dir):
         return
+    eff_excl = store.effective_exclusions(cfg)
     db = data_dir / "opencode.db"
     paths = [db.with_name(db.name + ext) for ext in ("", "-wal", "-shm", "-journal")]
-    if any(store.path_is_relative_to(p, x) for p in paths for x in cfg["exclude"]):
+    if any(store.is_excluded_path(p, eff_excl) for p in paths):
         return
     try:
         if not os.path.lexists(store.core.win_fs_path(store.safe_path(db))):
@@ -2099,7 +2127,7 @@ def _opencode_sessions(data_dir, cfg, issues, *, include_meta: bool = False):
                 if worktree in ("/", "\\"):
                     worktree = ""
                 candidate_dirs = [d for d in (raw_dir, worktree) if d]
-                if _denied_cwd(candidate_dirs, cfg["exclude"]):
+                if _denied_cwd(candidate_dirs, eff_excl):
                     continue
                 chosen_dir = raw_dir or worktree
                 sess_stamp = _time(srec.get("time_created") or srec.get("time_updated"))
@@ -2117,9 +2145,9 @@ def _opencode_sessions(data_dir, cfg, issues, *, include_meta: bool = False):
                 sess_issue_start = len(issues)
                 try:
                     events = _opencode_extract_session_events(
-                        con, sid, mcols, pcols, sess_stamp, issues, meta=meta, exclusions=cfg["exclude"]
+                        con, sid, mcols, pcols, sess_stamp, issues, meta=meta, exclusions=eff_excl
                     )
-                    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
+                    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], eff_excl):
                         continue
                     if not meta.get("_project_root") and meta.get("cwd"):
                         cwd_norm = Path(os.path.normpath(meta["cwd"]))
@@ -2205,12 +2233,13 @@ def _is_valid_agy_full_transcript(full_path: Path) -> bool:
 
 
 def _transcripts(cfg, issues):
+    eff_excl = store.effective_exclusions(cfg)
     folders = roots()
     headless = next((p.parent / "headless-sessions" for client, p in folders
                      if client == "dsh" and p.name == "sessions"), None)
     if headless and cfg.get("include_dsh_headless"):
         folders.append(("dsh", headless))
-    elif headless and not any(store.path_is_relative_to(headless, x) for x in cfg["exclude"]):
+    elif headless and not store.is_excluded_path(headless, eff_excl):
         try:
             if store.core.win_fs_path(store.safe_path(headless)).is_dir():
                 issues.append("dsh_headless_not_selected")
@@ -2238,7 +2267,7 @@ def _transcripts(cfg, issues):
                 if (client == 'antigravity' and root.name == 'conversations'
                         and re.fullmatch(r'[A-Za-z0-9_-]+', path.stem)):
                     directory = root.parent / "brain" / path.stem / ".system_generated"
-                    if not any(store.path_is_relative_to(directory, p) for p in cfg["exclude"]):
+                    if not store.is_excluded_path(directory, eff_excl):
                         alternate = any(
                             f.name.casefold() in ("transcript.jsonl", "transcript_full.jsonl")
                             and store.core.win_fs_path(f).is_file()
@@ -2255,7 +2284,7 @@ def _transcripts(cfg, issues):
                 if fname == 'transcript.jsonl':
                     sibling_full = path.with_name('transcript_full.jsonl')
                     if (
-                        not any(store.path_is_relative_to(sibling_full.absolute(), p) for p in cfg["exclude"])
+                        not store.is_excluded_path(sibling_full.absolute(), eff_excl)
                         and _is_valid_agy_full_transcript(sibling_full)
                     ):
                         continue
@@ -2267,13 +2296,16 @@ def _transcripts(cfg, issues):
                         and not _is_valid_agy_full_transcript(path)
                     ):
                         continue
-            if fname.endswith('.json') and not (fname.startswith(('session', 'conversation', 'transcript'))
-                    or root.name == 'conversations'):
+            if fname.endswith('.json') and not (
+                fname.startswith(('session', 'sess-', 'sess_', 'rollout-', 'conversation', 'transcript'))
+                or root.name == 'conversations'
+            ):
                 continue
             yield client, path, {}
 
 
 def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
+    eff_excl = store.effective_exclusions(cfg)
     meta["file"] = str(path)
     meta["_project_root"] = _match_project(path, cfg["projects"])
     headless = store.path_is_relative_to(path.absolute(), _dsh_home() / "headless-sessions")
@@ -2308,7 +2340,7 @@ def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
                     observed.add(kind)
             yield row
 
-    for event in parse(records(), meta, issues, exclusions=cfg["exclude"]):
+    for event in parse(records(), meta, issues, exclusions=eff_excl):
         size += len(event[1].encode('utf8')) + 128
         if size > store.MAX_DOCUMENT:
             raise ValueError("oversize_session")
@@ -2358,6 +2390,8 @@ def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
                 "compacted", "token_usage_record", "world_state", "inter_agent_communication_metadata",
             },
         }
+        if meta.get("_denied") or _denied_cwd([meta.get("cwd")], eff_excl):
+            return None
         if observed and observed <= known.get(client, set()):
             issues.append("no_visible_turns")
         else:
@@ -2366,7 +2400,7 @@ def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
     if expected_sid and meta.get('sid') and expected_sid != meta['sid']:
         issues.append('session_mismatch')
         return None
-    if meta.get("_denied") or _denied_cwd([meta.get('cwd')], cfg["exclude"]):
+    if meta.get("_denied") or _denied_cwd([meta.get('cwd')], eff_excl):
         return None
     fallback = store.digest(os.path.normcase(str(path)))
     if client == 'codex' and path.name.startswith('rollout-'):
@@ -2435,13 +2469,14 @@ def _agy_brain_session_dir(path: Path, client: str) -> Path | None:
 
 
 def _agy_brain_plan_stat_sig(path: Path, cfg: dict, client: str) -> list:
+    eff_excl = store.effective_exclusions(cfg)
     bdir = _agy_brain_session_dir(path, client)
-    if bdir is None or any(store.path_is_relative_to(bdir, x) for x in cfg["exclude"]):
+    if bdir is None or store.is_excluded_path(bdir, eff_excl):
         return []
     sigs = []
     for pname in store.AGY_BRAIN_PLAN_FILES:
         cand = bdir / pname
-        if any(store.path_is_relative_to(cand, x) for x in cfg["exclude"]):
+        if store.is_excluded_path(cand, eff_excl):
             continue
         try:
             if store.core.is_safe_local_path(cand) and not store.core.is_reparse_or_link(cand):
@@ -2454,13 +2489,14 @@ def _agy_brain_plan_stat_sig(path: Path, cfg: dict, client: str) -> list:
 
 
 def _agy_brain_plan_docs(path: Path, cfg: dict, client: str, meta: dict, issues: list[str]):
+    eff_excl = store.effective_exclusions(cfg)
     bdir = _agy_brain_session_dir(path, client)
-    if bdir is None or any(store.path_is_relative_to(bdir, x) for x in cfg["exclude"]):
+    if bdir is None or store.is_excluded_path(bdir, eff_excl):
         return
     sid = meta.get("sid") or bdir.name
     for pname in store.AGY_BRAIN_PLAN_FILES:
         cand = bdir / pname
-        if any(store.path_is_relative_to(cand, x) for x in cfg["exclude"]):
+        if store.is_excluded_path(cand, eff_excl):
             continue
         try:
             if not store.core.is_safe_local_path(cand) or store.core.is_reparse_or_link(cand):
@@ -2733,7 +2769,8 @@ def _codex_merged_session(shards: list[dict], cfg: dict, decompress, meta: dict,
         remaining_overlap = emitted_counts.copy()
         in_untimed_prefix = bool(emitted_counts)
         shard_emitted: list[tuple[str, str, str, str]] = []
-        for event in parse(shard_records(), s_meta, issues, exclusions=cfg["exclude"]):
+        eff_excl = store.effective_exclusions(cfg)
+        for event in parse(shard_records(), s_meta, issues, exclusions=eff_excl):
             role, body, stamp, branch = event
             ev_sig = (role, body, stamp, branch)
             if stamp:
@@ -2802,7 +2839,7 @@ def _codex_merged_session(shards: list[dict], cfg: dict, decompress, meta: dict,
     if expected_sid and logical_sid and expected_sid not in valid_expected:
         issues.append("session_mismatch")
         return
-    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
+    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], store.effective_exclusions(cfg)):
         return
     extra_stems = tuple(
         p.stem for p in paths if len(p.stem) >= 12
@@ -2861,19 +2898,53 @@ def _find_codex_sibling_shards_for_stop(path: Path, sid: str, cfg: dict, issues:
     return None
 
 
+_NEGATIVE_STAT_ISSUE_CODES = frozenset({
+    "oversize_session",
+    "oversize_record",
+    "unreadable_compressed",
+    "malformed_record",
+    "invalid_transcript",
+    "empty_or_unrecognized",
+    "unreadable_transcript",
+})
+
+
+def _mark_excluded_file(cfg: dict, path: Path, *, st: os.stat_result | None = None) -> None:
+    cfg["_saw_excluded"] = True
+    cfg.setdefault("_denied_sources", set()).add(Path(os.path.normpath(path)))
+    state_obj = cfg.get("_state_dir")
+    if isinstance(state_obj, Path) and not cfg.get("_ext_dry"):
+        with store.contextlib.suppress(OSError, ValueError):
+            rec = store.record_excluded_seen(state_obj, path, st=st)
+            excl_map = cfg.get("_excluded_seen_map")
+            if isinstance(excl_map, dict):
+                excl_map[rec["path_sha256"]] = rec
+
+
 def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
     """处理 on-stop 钩子触发的单会话快速增量采集与同项目轻量文档更新。"""
-    path, cwd, client, sid = stop
-    path = store.policy_path(path) if path else None
-    cwd = store.policy_path(cwd)
+    path_raw, cwd_raw, client, sid = stop
+    path = store.policy_path(path_raw) if (path_raw is not None and str(path_raw).strip()) else None
+    cwd = store.policy_path(cwd_raw) if (cwd_raw is not None and str(cwd_raw).strip()) else None
+    eff_excl = store.effective_exclusions(cfg)
+    state_obj = cfg.get("_state_dir")
+    excl_map = cfg.get("_excluded_seen_map")
+    stat_cache = cfg.get("_source_stat_cache")
     selected = (path and client == "dsh" and cfg.get("include_dsh_headless")
                 and _DSH_TRANSCRIPT.fullmatch(path.name))
-    if (path and not private_session_tree(path, allow_headless=selected)
-            and not any(store.path_is_relative_to(path.absolute(), x) for x in cfg["exclude"])):
+
+    if path is not None and not private_session_tree(path, allow_headless=selected):
+        if store.is_excluded_path(path.absolute(), eff_excl):
+            _mark_excluded_file(cfg, path)
+            return
+        if cwd is not None and _denied_cwd([str(cwd)], eff_excl):
+            store.record_stop_cwd(path, cfg, str(cwd))
+            _mark_excluded_file(cfg, path)
+            return
         if client == "antigravity" and path.name.casefold() == "transcript.jsonl":
             sibling_full = path.with_name("transcript_full.jsonl")
             if (
-                not any(store.path_is_relative_to(sibling_full.absolute(), x) for x in cfg["exclude"])
+                not store.is_excluded_path(sibling_full.absolute(), eff_excl)
                 and _is_valid_agy_full_transcript(sibling_full)
             ):
                 path = sibling_full
@@ -2891,49 +2962,80 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
             issues.append("session_mismatch")
         elif cfg.get("_stop_cwd_issue") == "invalid_stop_cwds" and store.stop_mask_key(path) not in cfg["_stop_cwds"]:
             issues.append("invalid_stop_cwds")
-        elif _denied_cwd([str(cwd)], cfg["exclude"]):
-            # 仅保存本机排除依据，后续补扫即使遇到无 cwd 的转录也不能交付它。
-            store.record_stop_cwd(path, cfg, str(cwd))
-        elif _denied_cwd(store.stop_directories(path, cfg), cfg["exclude"]):
+        elif _denied_cwd(store.stop_directories(path, cfg), eff_excl):
+            _mark_excluded_file(cfg, path)
             return
         else:
-            codex_shards = (
-                _find_codex_sibling_shards_for_stop(path, sid, cfg, issues, decompress)
-                if client == "codex"
-                else None
-            )
-            shard_paths = [s["path"] for s in codex_shards] if codex_shards else [path]
-            total_stop_bytes = sum(store.regular(sp).st_size for sp in shard_paths)
-            if total_stop_bytes > store.core.CODEX_META_MAX_LINE_BYTES:
-                for sp in shard_paths:
-                    store.mask_stop_ids("", sp, cfg, sid if sp == path else "")
-                    store.record_stop_cwd(sp, cfg, str(cwd))
-                issues.append("deferred_to_sync")
-            else:
+            try:
+                path_st = store.regular(path)
+            except _SAFE_FAILURES:
+                issues.append("unreadable_transcript")
+                path_st = None
+            if path_st is not None:
+                if eff_excl and isinstance(state_obj, Path) and store.is_excluded_seen_cached(
+                    state_obj, path, path_st, cached_map=excl_map if isinstance(excl_map, dict) else None
+                ):
+                    cfg["_saw_excluded"] = True
+                    return
+                if isinstance(stat_cache, dict) and store.is_negative_stat_cached(stat_cache, path, path_st):
+                    return
+                codex_shards = (
+                    _find_codex_sibling_shards_for_stop(path, sid, cfg, issues, decompress)
+                    if client == "codex"
+                    else None
+                )
+                shard_paths = [s["path"] for s in codex_shards] if codex_shards else [path]
                 try:
-                    meta = {"_directories": {str(cwd): None}}
-                    yielded_stop = False
-                    doc_iter = (
-                        _codex_merged_session(codex_shards, cfg, decompress, meta, issues, sid)
-                        if codex_shards
-                        else _session(path, cfg, client, decompress, meta, issues, sid)
-                    )
-                    for doc_pair in doc_iter:
-                        if not yielded_stop:
+                    total_stop_bytes = sum(store.regular(sp).st_size for sp in shard_paths)
+                except _SAFE_FAILURES:
+                    issues.append("unreadable_transcript")
+                    total_stop_bytes = -1
+                if total_stop_bytes > store.core.CODEX_META_MAX_LINE_BYTES:
+                    for sp in shard_paths:
+                        store.mask_stop_ids("", sp, cfg, sid if sp == path else "")
+                        if cwd is not None:
+                            store.record_stop_cwd(sp, cfg, str(cwd))
+                    issues.append("deferred_to_sync")
+                elif total_stop_bytes >= 0:
+                    start_len = len(issues)
+                    try:
+                        meta = {"_directories": {str(cwd): None}} if cwd is not None else {}
+                        yielded_stop = False
+                        doc_iter = (
+                            _codex_merged_session(codex_shards, cfg, decompress, meta, issues, sid)
+                            if codex_shards
+                            else _session(path, cfg, client, decompress, meta, issues, sid)
+                        )
+                        for doc_pair in doc_iter or ():
+                            if not yielded_stop and cwd is not None:
+                                for sp in shard_paths:
+                                    store.record_stop_cwd(sp, cfg, str(cwd))
+                            yielded_stop = True
+                            yield doc_pair
+                        if meta.get("_denied") or _denied_cwd([meta.get("cwd")], eff_excl):
+                            for sp in shard_paths:
+                                _mark_excluded_file(cfg, sp, st=path_st if sp == path else None)
+                            return
+                        if yielded_stop and not meta.get("_denied"):
+                            yield from _agy_brain_plan_docs(path, cfg, client, meta, issues)
+                        elif not yielded_stop and isinstance(stat_cache, dict):
+                            neg_hit = next((x for x in issues[start_len:] if x in _NEGATIVE_STAT_ISSUE_CODES), "")
+                            if neg_hit:
+                                store.record_negative_stat_cache(stat_cache, path, path_st, neg_hit)
+                                cfg["_stat_cache_dirty"] = True
+                    except _SAFE_FAILURES as exc:
+                        err_code = str(exc)
+                        if isinstance(exc, ValueError) and err_code == "oversize_session" and cwd is not None:
                             for sp in shard_paths:
                                 store.record_stop_cwd(sp, cfg, str(cwd))
-                        yielded_stop = True
-                        yield doc_pair
-                    if yielded_stop and not meta.get("_denied"):
-                        yield from _agy_brain_plan_docs(path, cfg, client, meta, issues)
-                except _SAFE_FAILURES as exc:
-                    if isinstance(exc, ValueError) and str(exc) == "oversize_session":
-                        for sp in shard_paths:
-                            store.record_stop_cwd(sp, cfg, str(cwd))
-                    issues.append("unreadable_transcript")
-    matched_cwd = _match_project(cwd, cfg["projects"])
-    if matched_cwd is not None:
-        yield from _project_docs(Path(matched_cwd), cfg, issues, small=True)
+                        issues.append("unreadable_transcript")
+                        if isinstance(stat_cache, dict) and err_code != "source_changed":
+                            store.record_negative_stat_cache(stat_cache, path, path_st, err_code or "unreadable_transcript")
+                            cfg["_stat_cache_dirty"] = True
+    if cwd is not None and not _denied_cwd([str(cwd)], eff_excl):
+        matched_cwd = _match_project(cwd, cfg["projects"])
+        if matched_cwd is not None:
+            yield from _project_docs(Path(matched_cwd), cfg, issues, small=True)
 
 
 def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, available):
@@ -2944,10 +3046,17 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
         yield from _stop_documents(cfg, issues, decompress, stop)
         return
     # 数量较大的会话依次处理，不将整台设备的原文汇集在内存中。
+    eff_excl = store.effective_exclusions(cfg)
+    state_obj = cfg.get("_state_dir")
+    excl_map = cfg.get("_excluded_seen_map")
+    stat_cache = cfg.get("_source_stat_cache")
+    local_docs_map = cfg.get("_local_docs_map") or {}
+    is_full = bool(cfg.get("_full_scan", False))
+    is_online = bool(cfg.get("_cloud_online", False))
     claimed = {}
     sql_seen = {}
-    inputs = sorted(cfg["projects"].items()), sorted(cfg["exclude"])
-    policy = store.digest("visibility-v13", *inputs)
+    inputs = sorted(cfg["projects"].items()), sorted(eff_excl)
+    policy = store.digest("visibility-v14", *inputs)
     if cfg.get("_require_origin"):
         policy = store.digest(policy, "explicit-origin")
     prior = cfg.get("_prior_cache", cache)
@@ -2962,13 +3071,24 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
             client = batch[0]["client"]
             path = batch[0]["path"]
             meta = batch[0]["meta"]
+            before = None
             try:
                 key = store.digest(client, os.path.normcase(str(path.absolute())))
                 present.add(key)
                 before = store.regular(path)
+                if eff_excl and isinstance(state_obj, Path) and store.is_excluded_seen_cached(
+                    state_obj, path, before, cached_map=excl_map if isinstance(excl_map, dict) else None
+                ):
+                    cfg["_saw_excluded"] = True
+                    if client != "codex":
+                        cfg.setdefault("_denied_sources", set()).add(path)
+                        continue
+                if not is_full and isinstance(stat_cache, dict) and store.is_negative_stat_cached(stat_cache, path, before):
+                    continue
                 stop_dirs = store.stop_directories(path, cfg)
-                if _denied_cwd(stop_dirs, cfg["exclude"]):
+                if _denied_cwd(stop_dirs, eff_excl):
                     meta["_denied"] = True
+                    _mark_excluded_file(cfg, path, st=before)
                     # Codex 还要按会话标识阻止同源数据库副本补投。
                     if client != "codex":
                         denied = cfg.setdefault("_denied_sources", set())
@@ -2983,8 +3103,28 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 plan_sigs = _agy_brain_plan_stat_sig(path, cfg, client)
                 stat_sig = [before.st_size, before.st_mtime_ns, before.st_ctime_ns]
                 prev = cache.get(key, {})
+                masking = cfg.get("_stop_masks", {}).get(store.stop_mask_key(path))
+                visible = policy
+                if masking is not None:
+                    visible = store.digest(visible, masking)
+                context = store.digest(stop_dirs, plan_sigs) if stop_dirs or plan_sigs else None
+                pos_key_policy = store.digest(visible, context or "")
+                pos_hit = (
+                    store.lookup_positive_stat_cache(stat_cache, path, before, pos_key_policy)
+                    if (not is_full and isinstance(stat_cache, dict) and client != "codex")
+                    else None
+                )
+                if (
+                    pos_hit is not None
+                    and all(local_docs_map.get(k, {}).get("sha256") == v for k, v in pos_hit["documents"].items())
+                    and (not is_online or all(available.get(k, {}).get("sha256") == v for k, v in pos_hit["documents"].items()))
+                ):
+                    claimed.update(pos_hit["documents"])
+                    continue
                 if prev.get("stat") == stat_sig and isinstance(prev.get("sha256"), str):
                     fingerprint = prev["sha256"]
+                elif pos_hit is not None and isinstance(pos_hit.get("sha256"), str):
+                    fingerprint = pos_hit["sha256"]
                 else:
                     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
                     with os.fdopen(os.open(store.core.win_fs_path(path), flags), "rb") as raw:
@@ -2992,12 +3132,6 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                             raise ValueError("source_changed")
                         h_src = hashlib.file_digest(raw, "sha256")
                     fingerprint = h_src.hexdigest()
-                masking = cfg.get("_stop_masks", {}).get(store.stop_mask_key(path))
-                visible = policy
-                if masking is not None:
-                    visible = store.digest(visible, masking)
-                # 工作目录和规划附件影响本次归档，但不改变缺源后可回证的发言计数与回显遮蔽。
-                context = store.digest(stop_dirs, plan_sigs) if stop_dirs or plan_sigs else None
                 if (prev.get("sha256") == fingerprint and prev.get("documents")
                         and prev.get("context") == context
                         and prev.get("policy") == visible and (client != "codex" or "sql_seen" in prev)
@@ -3010,12 +3144,24 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                     continue
                 start = len(issues)
                 documents = {}
-                session_docs = list(_session(path, cfg, client, decompress, meta, issues))
+                session_docs = list(_session(path, cfg, client, decompress, meta, issues) or ())
                 after = store.regular(path)
                 if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                     raise ValueError("source_changed")
-                if session_docs and not meta.get("_denied"):
+                if meta.get("_denied") or _denied_cwd([meta.get("cwd")], eff_excl):
+                    _mark_excluded_file(cfg, path, st=after)
+                    if isinstance(stat_cache, dict):
+                        psha = store.source_path_sha256(path)
+                        if psha in stat_cache:
+                            stat_cache.pop(psha, None)
+                            cfg["_stat_cache_dirty"] = True
+                elif session_docs:
                     session_docs.extend(_agy_brain_plan_docs(path, cfg, client, meta, issues))
+                elif isinstance(stat_cache, dict):
+                    neg_hit = next((x for x in issues[start:] if x in _NEGATIVE_STAT_ISSUE_CODES), "")
+                    if neg_hit:
+                        store.record_negative_stat_cache(stat_cache, path, after, neg_hit)
+                        cfg["_stat_cache_dirty"] = True
                 for item, text in session_docs:
                     rel = store.make_path(item)
                     checksum = store.fingerprint(text.encode("utf8"))
@@ -3034,7 +3180,7 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                                        old.get("documents", {}) if old.get("sha256") == fingerprint else {})
                     yield item, text
                 if client == "codex" and meta.get("sid"):
-                    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
+                    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], eff_excl):
                         sql_seen[store.digest("codex", meta["sid"])] = None
                     else:
                         _sql_merge(sql_seen, meta.get("_sql_seen"))
@@ -3044,8 +3190,14 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                         cache[key]["context"] = context
                     if client == "codex":
                         cache[key]["sql_seen"] = meta.get("_sql_seen")
-            except _SAFE_FAILURES:
+                    if isinstance(stat_cache, dict):
+                        store.record_positive_stat_cache(stat_cache, path, after, fingerprint, pos_key_policy, documents)
+                        cfg["_stat_cache_dirty"] = True
+            except _SAFE_FAILURES as exc:
                 issues.append("unreadable_transcript")
+                if before is not None and isinstance(stat_cache, dict) and str(exc) != "source_changed":
+                    store.record_negative_stat_cache(stat_cache, path, before, str(exc) or "unreadable_transcript")
+                    cfg["_stat_cache_dirty"] = True
             continue
 
         # 同一逻辑会话的 Codex 多分片（或带 _<epoch_id> 续接分片）合并归档
@@ -3060,8 +3212,9 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 present.add(s_key)
                 s_before = store.regular(s_path)
                 s_stops = store.stop_directories(s_path, cfg)
-                if _denied_cwd(s_stops, cfg["exclude"]):
+                if _denied_cwd(s_stops, eff_excl):
                     meta["_denied"] = True
+                    _mark_excluded_file(cfg, s_path, st=s_before)
                 for directory in s_stops:
                     if directory not in all_stop_dirs:
                         all_stop_dirs.append(directory)
@@ -3118,11 +3271,13 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
 
             start = len(issues)
             documents = {}
-            session_docs = list(_codex_merged_session(batch, cfg, decompress, meta, issues))
+            session_docs = list(_codex_merged_session(batch, cfg, decompress, meta, issues) or ())
             for ss in shard_states:
                 after = store.regular(ss["path"])
                 if (ss["before"].st_size, ss["before"].st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                     raise ValueError("source_changed")
+                if meta.get("_denied") or _denied_cwd([meta.get("cwd")], eff_excl):
+                    _mark_excluded_file(cfg, ss["path"], st=after)
             for item, text in session_docs:
                 rel = store.make_path(item)
                 checksum = store.fingerprint(text.encode("utf8"))
@@ -3142,7 +3297,7 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
             logical_sid = meta.get("sid", "")
             epoch_ids = meta.get("_epoch_ids") or []
             if logical_sid:
-                if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
+                if meta.get("_denied") or _denied_cwd([meta.get("cwd")], eff_excl):
                     sql_seen[store.digest("codex", logical_sid)] = None
                     for ep in epoch_ids:
                         sql_seen[store.digest("codex", ep)] = None
@@ -3199,7 +3354,7 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
             if old in cfg["_moves"] or "reclassified_to" in available.get(old, {}):
                 cfg["_moves"][old] = None
     # 已删除本地转录时，仍可用本机先前验证过的发言摘要去重，不读取已排除的来源。
-    if not cfg["exclude"]:
+    if not eff_excl:
         old_policies = {
             store.digest(label, *inputs)
             for label in (
@@ -3210,6 +3365,7 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 "visibility-v10",
                 "visibility-v11",
                 "visibility-v12",
+                "visibility-v13",
             )
         }
         previous_docs = cfg.get("_prior_docs", available)
@@ -3275,7 +3431,6 @@ def _source_cache(path, issues):
 
 
 _SCHEDULER_STATE_FILE = "scheduler_state.json"
-_MAX_BACKOFF_MINUTES = 1440
 
 
 def _parse_utc_iso(raw: object) -> dt.datetime | None:
@@ -3302,11 +3457,6 @@ def _validate_scheduled_params(interval_minutes: int | None, daily: str | None) 
     return interval_minutes, None
 
 
-def _bounded_backoff_minutes(base_interval: int, failures: int) -> int:
-    exp = min(max(0, int(failures) - 1), 12)
-    return min(_MAX_BACKOFF_MINUTES, int(base_interval) * (1 << exp))
-
-
 def _read_schedule_state(path: Path) -> dict:
     sched = store.read_json(path, max_bytes=65536)
     attempt_id = sched.get("attempt_id")
@@ -3321,17 +3471,6 @@ def _read_schedule_state(path: Path) -> dict:
     ):
         raise ValueError("corrupt_scheduler_state")
     return sched
-
-
-def _schedule_backoff(sched: dict, base_interval: int, now_dt: dt.datetime, reason: str) -> None:
-    failures = sched.get("consecutive_failures", 0) + 1
-    delay_min = _bounded_backoff_minutes(base_interval, failures)
-    sched.update(
-        running=False,
-        consecutive_failures=failures,
-        last_failure=reason,
-        next_allowed_at=(now_dt + dt.timedelta(minutes=delay_min)).isoformat(timespec="seconds"),
-    )
 
 
 def _schedule_issue(result: dict, reason: str) -> None:
@@ -3355,7 +3494,7 @@ def _begin_scheduled_sync(
     interval_minutes: int | None,
     daily: str | None,
 ) -> tuple[str | None, dict | None]:
-    """跨重启持久化定时冷却与指数退避判定：在实际扫描前先持久化 running 尝试记录。"""
+    """定时补扫间隔冷却判定（无 24 小时指数退避锁死；仅在完整成功后的基础间隔窗口内跳过重复触发）。"""
     base_interval, daily_slot = _validate_scheduled_params(interval_minutes, daily)
     now_dt = dt.datetime.now(dt.timezone.utc)
     sched_path = store.safe_path(state / _SCHEDULER_STATE_FILE)
@@ -3377,44 +3516,36 @@ def _begin_scheduled_sync(
         except (OSError, ValueError, TypeError, RecursionError):
             return None, {"status": "skipped", "reason": "schedule_state_corrupt"}
 
-    if sched["running"]:
-        _schedule_backoff(sched, base_interval, now_dt, "interrupted")
-        store.save(sched_path, sched)
-        return None, {
-            "status": "skipped",
-            "reason": "schedule_backoff",
-            "consecutive_failures": sched["consecutive_failures"],
-            "next_allowed_at": sched["next_allowed_at"],
-        }
-
-    next_allowed_dt = _parse_utc_iso(sched.get("next_allowed_at"))
-    if next_allowed_dt is not None and now_dt < next_allowed_dt:
-        reason = "schedule_backoff" if int(sched["consecutive_failures"]) > 0 else "schedule_cooldown"
-        return None, {
-            "status": "skipped",
-            "reason": reason,
-            "next_allowed_at": sched["next_allowed_at"],
-        }
-
     last_success_dt = _parse_utc_iso(sched.get("last_success_at"))
-    if daily_slot is not None:
-        today_local = dt.datetime.now().astimezone().date().isoformat()
-        if sched.get("last_daily_slot") == today_local:
-            return None, {"status": "skipped", "reason": "schedule_cooldown"}
-    elif last_success_dt is not None:
-        elapsed = (now_dt - last_success_dt).total_seconds()
-        if elapsed < 0 or elapsed < base_interval * 60:
-            return None, {"status": "skipped", "reason": "schedule_cooldown"}
+    if not sched["running"] and int(sched.get("consecutive_failures", 0)) == 0:
+        if daily_slot is not None:
+            today_local = dt.datetime.now().astimezone().date().isoformat()
+            if sched.get("last_daily_slot") == today_local:
+                return None, {"status": "skipped", "reason": "schedule_cooldown"}
+        elif last_success_dt is not None:
+            elapsed = (now_dt - last_success_dt).total_seconds()
+            if 0 <= elapsed < base_interval * 60:
+                return None, {"status": "skipped", "reason": "schedule_cooldown"}
 
+    cloud_configured = bool(isinstance(cfg.get("dest"), str) and cfg["dest"].strip())
+    online = store.check_destination(cfg) if cloud_configured else False
     try:
         store.check_storage_budget(
             state, cfg, side=side, required_bytes=16 * 1024 * 1024, is_rebuild=False, scheduled=True
         )
     except store.StorageBudgetError as exc:
-        _schedule_backoff(sched, base_interval, now_dt, exc.reason)
-        sched["last_attempt_at"] = now_dt.isoformat(timespec="seconds")
+        sched.update(
+            running=False,
+            consecutive_failures=int(sched.get("consecutive_failures", 0)) + 1,
+            last_failure=exc.reason,
+            next_allowed_at=None,
+            last_attempt_at=now_dt.isoformat(timespec="seconds"),
+        )
         early_payload = {
             "status": "partial",
+            "local_capture_ok": False,
+            "local_index_ok": False,
+            "cloud_sync_status": store.compute_cloud_sync_status(cfg, online=online, pending_cnt=0),
             "observations": {},
             "dry_run": False,
             "discovered": 0,
@@ -3424,11 +3555,11 @@ def _begin_scheduled_sync(
             "index": {"status": "deferred", "reason": exc.reason, "current": False},
         }
         _save_schedule_result(sched_path, sched, early_payload)
-        pending_issues = []
+        pending_issues: list[str] = []
         early_payload["pending"] = store.pending_count(state, pending_issues)
         early_payload["issues"].update(dict.fromkeys(pending_issues, 1))
-        early_payload["cloud_visible"] = store.check_destination(cfg)
-        if not early_payload["cloud_visible"]:
+        early_payload["cloud_visible"] = online
+        if cloud_configured and not online:
             early_payload["offline_reason"] = store.diagnose_offline_reason(cfg)
         return None, early_payload
 
@@ -3436,6 +3567,7 @@ def _begin_scheduled_sync(
     sched.update(
         running=True,
         attempt_id=attempt_id,
+        next_allowed_at=None,
         last_attempt_at=now_dt.isoformat(timespec="seconds"),
     )
     store.save(sched_path, sched)
@@ -3461,7 +3593,11 @@ def _finish_scheduled_sync(
     if not sched.get("running") or sched.get("attempt_id") != attempt_id:
         _schedule_issue(result, "schedule_state_conflict")
         return
-    full_ok = result.get("status") == "ok" and result.get("index", {}).get("status") in (None, "ok")
+    full_ok = (
+        result.get("local_capture_ok") is True
+        and result.get("local_index_ok") is True
+        and result.get("status") == "ok"
+    )
     if full_ok:
         next_dt = now_dt + dt.timedelta(minutes=base_interval)
         sched.update(
@@ -3474,7 +3610,12 @@ def _finish_scheduled_sync(
         if daily_slot is not None:
             sched["last_daily_slot"] = dt.datetime.now().astimezone().date().isoformat()
     else:
-        _schedule_backoff(sched, base_interval, now_dt, str(result.get("status") or "partial"))
+        sched.update(
+            running=False,
+            consecutive_failures=int(sched.get("consecutive_failures", 0)) + 1,
+            last_failure=str(result.get("status") or "partial"),
+            next_allowed_at=None,
+        )
     _save_schedule_result(sched_path, sched, result)
 
 
@@ -3499,7 +3640,6 @@ def _commit_index(state, cfg, issues, *, force, side, scheduled=False, warnings_
     )
     if index_issues:
         issues.extend(index_issues)
-        store.mark_index_pending(state, reason="index_incomplete")
         return {"status": "partial", "reason": "index_incomplete", "current": False, "indexed": count}, None
     store.mark_index_current(
         state, generations=generations, document_counts=document_counts, document_bytes=document_bytes,
@@ -3522,14 +3662,19 @@ def _space_failure(exc: Exception) -> str | None:
 
 
 def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=False, side=None, scheduled=False):
-    issues = []
+    issues: list[str] = []
     candidates = 0
     written = 0
+    local_written = 0
     pending = 0
     eff_side = side or cfg.get("side")
-    if not dry and stop is None:
-        store.recover_index_state(state, cfg, issues, side=eff_side, scheduled=scheduled, strict_staging=False)
-    online = store.check_destination(cfg)
+    eff_excl = store.effective_exclusions(cfg)
+    cloud_configured = bool(isinstance(cfg.get("dest"), str) and cfg["dest"].strip())
+    if not dry:
+        store.ensure_state_layout(state)
+        if stop is None:
+            store.recover_index_state(state, cfg, issues, side=eff_side, scheduled=scheduled, strict_staging=False)
+    online = store.check_destination(cfg) if cloud_configured else False
     masks = store.safe_path(state / "redactions/stop-masks.json")
     stop_cwds = store.safe_path(state / "redactions/stop-cwds.json")
     excluded_evicted = False
@@ -3537,12 +3682,12 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
         bound_dirs, excluded_evicted = store.load_stop_cwds_state(stop_cwds)
         cwd_issue = (
             "stop_cwds_full"
-            if bool(cfg["exclude"])
+            if bool(eff_excl)
             and (
                 excluded_evicted
                 or (
                     len(bound_dirs) >= store.STOP_CWD_LIMIT
-                    and all(_denied_cwd([v], cfg["exclude"]) for v in bound_dirs.values())
+                    and all(_denied_cwd([v], eff_excl) for v in bound_dirs.values())
                 )
             )
             else None
@@ -3553,24 +3698,21 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
         cwd_issue = "invalid_stop_cwds"
     if cwd_issue and stop is None and legacy is None:
         issues.append(cwd_issue)
-    pending_stop_keys: set[str] = set()
-    if stop is not None and not dry and len(bound_dirs) >= store.STOP_CWD_LIMIT:
-        with store.contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
-            for pfile in store._pending_files(state):
-                pkt = store.read_json(pfile, max_bytes=store.MAX_PENDING_PACKET)
-                for orig in pkt.get("origins") or ():
-                    if isinstance(orig, str) and orig:
-                        pending_stop_keys.add(store.stop_mask_key(orig))
+    blocked_dsh_home = None if cfg.get("include_dsh_headless") else _dsh_home()
     storage_warnings: list[str] = []
+    excluded_seen_map = store.load_excluded_seen(state) if os.path.lexists(store.core.win_fs_path(state)) else {}
+    stat_cache = store.load_source_stat_cache(state) if os.path.lexists(store.core.win_fs_path(state)) else {}
+    local_docs_map = store.load_local_docs(state) if os.path.lexists(store.core.win_fs_path(state)) else {}
     cfg = {
         **cfg,
+        "_state_dir": state,
         "_stop_masks": store.load_stop_masks(masks),
         "_mask_path": masks if stop is not None and not dry else None,
         "_stop_cwds": bound_dirs,
         "_stop_cwds_excluded_evicted": excluded_evicted,
         "_stop_cwd_issue": cwd_issue,
-        "_pending_stop_keys": pending_stop_keys,
-        "_require_origin": bool(cwd_issue and cfg["exclude"]),
+        "_pending_stop_keys": set(),
+        "_require_origin": bool(cwd_issue and eff_excl),
         "_cwd_map_path": stop_cwds if stop is not None and not dry else None,
         "_ext_snap_state": state if (not dry and stop is None) else None,
         "_ext_dry": bool(dry),
@@ -3578,13 +3720,35 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
         "_unbound_pending_bytes": None,
         "_scheduled": bool(scheduled),
         "_storage_warnings": storage_warnings,
+        "_excluded_seen_map": excluded_seen_map,
+        "_source_stat_cache": stat_cache,
+        "_stat_cache_dirty": False,
+        "_local_docs_map": local_docs_map,
+        "_full_scan": bool(full),
+        "_cloud_online": bool(online),
+        "_saw_excluded": False,
     }
-    blocked_dsh_home = None if cfg.get("include_dsh_headless") else _dsh_home()
+    if not dry:
+        purged = store.purge_excluded_pending(state, exclude=eff_excl, blocked_dsh_home=blocked_dsh_home, cfg=cfg)
+        if purged > 0:
+            cfg["_saw_excluded"] = True
+    if stop is not None and not dry and len(bound_dirs) >= store.STOP_CWD_LIMIT:
+        pending_stop_keys: set[str] = set()
+        with store.contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
+            for pfile in store._pending_files(state):
+                pkt = store.read_json(pfile, max_bytes=store.MAX_PENDING_PACKET)
+                for orig in pkt.get("origins") or ():
+                    if isinstance(orig, str) and orig:
+                        pending_stop_keys.add(store.stop_mask_key(orig))
+        cfg["_pending_stop_keys"] = pending_stop_keys
+
     seen = {}
     cache_path = store.safe_path(state / 'sources.json')
     cache = {}
     available = {}
     storage_aborted = False
+    upsert_attempted = False
+    upsert_failed_reason = ""
     if online and stop is None and legacy is None:
         if len(cfg["projects"]) > 1:
             cfg["_moves"] = {}
@@ -3609,32 +3773,50 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
             cfg, issues, decompress, legacy, stop, cache=cache, available=available,
         )):
             rel = store.make_path(item)
-            checksum = store.fingerprint(text.encode())
+            checksum = store.fingerprint(text.encode("utf-8"))
             if rel in seen:
                 if seen[rel] != checksum:
                     issues.append("duplicate_source_conflict")
                 continue
+            item_origins = item.get("_sources") or ()
+            if eff_excl and any(store.is_excluded_path(orig, eff_excl) for orig in item_origins):
+                for orig in item.get("_source_files") or item_origins[:1]:
+                    _mark_excluded_file(cfg, Path(orig))
+                continue
             try:
-                if available.get(rel, {}).get('sha256') != checksum:
+                if cloud_configured and available.get(rel, {}).get('sha256') != checksum:
                     store.queue(
                         state,
                         item,
                         text,
                         dry,
-                        exclude=cfg["exclude"],
+                        exclude=eff_excl,
                         blocked_dsh_home=blocked_dsh_home,
                         cfg=cfg,
                         side=eff_side,
                         scheduled=scheduled,
                         warnings_out=storage_warnings,
                     )
+                if not dry:
+                    upsert_attempted = True
+                    wm_res = store.record_capture_and_upsert(state, cfg, rel, item, text)
+                    if wm_res.get("changed"):
+                        local_written += 1
+                    if not wm_res.get("local_index_ok", True):
+                        upsert_failed_reason = str(wm_res.get("index_error") or "index_busy")
+                        if upsert_failed_reason not in issues:
+                            issues.append(upsert_failed_reason)
             except _SAFE_FAILURES as exc:
                 if reason := _space_failure(exc):
                     if reason not in issues:
                         issues.append(reason)
                     storage_aborted = True
                     break
-                issues.append("pending_excluded" if str(exc) == "excluded_source" else "unreadable_document")
+                if str(exc) == "excluded_source":
+                    for orig in item.get("_source_files") or item_origins[:1]:
+                        _mark_excluded_file(cfg, Path(orig))
+                    continue
+                issues.append("unreadable_document")
                 continue
             # 只有通过当前来源核对的记录才可用于补建清单或确认旧 SQL 暂存。
             seen[rel] = checksum
@@ -3643,6 +3825,21 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
         if exc.reason not in issues:
             issues.append(exc.reason)
         storage_aborted = True
+
+    if not dry and cfg.get("_stat_cache_dirty") and not storage_aborted:
+        with store.contextlib.suppress(OSError, ValueError):
+            store.save_source_stat_cache(state, stat_cache)
+    if not dry:
+        purged_after = store.purge_excluded_pending(state, exclude=eff_excl, blocked_dsh_home=blocked_dsh_home, cfg=cfg)
+        if purged_after > 0:
+            cfg["_saw_excluded"] = True
+        if not storage_aborted and not upsert_attempted:
+            drain_res = store.drain_dirty_index_docs(state, cfg)
+            if not drain_res.get("local_index_ok", True):
+                upsert_failed_reason = str(drain_res.get("index_error") or "index_busy")
+                if upsert_failed_reason not in issues:
+                    issues.append(upsert_failed_reason)
+
     notes = {"masked_message", "invalid_source_cache", "binary_with_transcript", "no_visible_turns", "dsh_headless_not_selected",
              "sql_unmapped_omitted", "sql_project_unconfirmed"}
     observations = collections.Counter(x for x in issues if x in notes)
@@ -3650,28 +3847,36 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
         observations[w] += 1
     issues = [x for x in issues if x not in notes]
 
-    archive_status = {"status": "skipped" if dry else ("offline" if not online else "pending"), "confirmed": False, "written": 0}
-    index_status = {"status": "skipped" if (dry or stop is not None) else ("offline" if not online else "pending"), "current": False}
-    cache_status = {"status": "skipped"}
-    readback_status = {"status": "skipped"}
+    archive_status: dict = {
+        "status": "skipped" if dry else ("ok" if not cloud_configured else ("offline" if not online else "pending")),
+        "confirmed": (not dry and not cloud_configured),
+        "written": local_written if not cloud_configured else 0,
+    }
+    index_status: dict = {
+        "status": "skipped" if dry else "ok",
+        "current": not dry,
+    }
+    cache_status: dict = {"status": "skipped"}
+    readback_status: dict = {"status": "skipped"}
+    cloud_issues: list[str] = []
 
     if not dry:
         if storage_aborted:
             archive_status["status"] = "deferred"
-            if stop is None:
-                index_status["status"] = "deferred"
-        if online and not storage_aborted:
+            index_status = {"status": "deferred", "current": False}
+        elif online:
             manifest_ok = False
             archive_clean = False
             pre_flush_idx = len(issues)
             try:
                 written = store.flush(state, cfg, issues, selected=set(seen) if stop or legacy is not None else None,
                                       blocked_dsh_home=blocked_dsh_home,
-                                      verified_sql=seen if cfg["exclude"] else None,
+                                      verified_sql=seen if eff_excl else None,
                                       verified_sources=seen, rebuild=full and not issues, observations=observations)
                 flush_issues = issues[pre_flush_idx:]
+                cloud_issues.extend(flush_issues)
                 manifest_ok = not any(issue.startswith("owner_manifest_") or issue == "index_recovery_required" for issue in flush_issues)
-                archive_clean = manifest_ok and not issues
+                archive_clean = manifest_ok and not flush_issues
                 archive_status = {
                     "status": "ok" if archive_clean else "partial",
                     "confirmed": archive_clean,
@@ -3679,6 +3884,7 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
                 }
             except _SAFE_FAILURES:
                 issues.append("sync_incomplete")
+                cloud_issues.append("sync_incomplete")
                 online = store.check_destination(cfg)
                 archive_status = {"status": "offline" if not online else "partial", "confirmed": False, "written": written}
 
@@ -3706,8 +3912,6 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
                     idx_reason = store.classify_index_failure(exc)
                     if idx_reason not in issues:
                         issues.append(idx_reason)
-                    with store.contextlib.suppress(OSError, ValueError):
-                        store.mark_index_pending(state, reason=idx_reason)
                     online = store.check_destination(cfg)
                     index_status = {"status": "deferred", "reason": idx_reason, "current": False}
 
@@ -3718,6 +3922,7 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
                     except _SAFE_FAILURES:
                         if "readback_publish_failed" not in issues:
                             issues.append("readback_publish_failed")
+                        cloud_issues.append("readback_publish_failed")
                         online = store.check_destination(cfg)
                     readback_status = {"status": "ok" if len(issues) == before_publish else "deferred"}
                 else:
@@ -3728,13 +3933,67 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
                 if w not in observations:
                     observations[w] += 1
         pending = store.pending_count(state, issues)
-    result = {"status": 'offline' if not online and not dry else 'partial' if issues else 'ok',
-            "observations": dict(observations),
-            "dry_run": dry, "discovered": candidates, "written": written, "pending": pending,
-             "cloud_visible": online, "issues": dict(collections.Counter(issues)),
-             "archive": archive_status,
-             "source_cache": cache_status, "index": index_status, "readback": readback_status}
-    if not online:
+
+    if dry:
+        wm_now = store.load_watermarks(state) if os.path.lexists(store.core.win_fs_path(state)) else {
+            "capture_gen": 0, "index_gen": 0, "dirty_doc_ids": [],
+        }
+        local_index_ok = store.is_local_index_ok(wm_now)
+    else:
+        local_index_ok, idx_health_issue, wm_now = store._inspect_local_index_health_readonly(state)
+        if not local_index_ok:
+            reason_lbl = upsert_failed_reason or idx_health_issue or "index_watermark_behind"
+            index_status = {"status": "deferred", "reason": reason_lbl, "current": False}
+            if reason_lbl not in issues:
+                issues.append(reason_lbl)
+        elif stop is not None or not cloud_configured:
+            index_status = {"status": "ok", "current": True}
+        elif not online and index_status.get("status") not in ("deferred", "partial"):
+            index_status = {"status": "ok", "current": True}
+
+    local_capture_ok = not storage_aborted and not any(
+        x in issues
+        for x in ("pending_unreadable", "insufficient_disk_space", "host_disk_low", "host_disk_unknown", "unreadable_document")
+    )
+    cloud_sync_status = store.compute_cloud_sync_status(
+        cfg,
+        online=online,
+        pending_cnt=pending,
+        cloud_issues=cloud_issues,
+    )
+    eff_written = written if (cloud_configured and online) else local_written
+    if not local_capture_ok or not local_index_ok or issues:
+        top_status = "partial"
+    elif cloud_configured and not online and not dry:
+        top_status = "offline"
+    else:
+        top_status = "ok"
+
+    result = {
+        "status": top_status,
+        "local_capture_ok": local_capture_ok,
+        "local_index_ok": local_index_ok,
+        "cloud_sync_status": cloud_sync_status,
+        "watermarks": {
+            "capture_gen": wm_now["capture_gen"],
+            "index_gen": wm_now["index_gen"],
+            "dirty_doc_ids": list(wm_now["dirty_doc_ids"]),
+        },
+        "is_excluded": bool(cfg.get("_saw_excluded") and candidates == 0),
+        "observations": dict(observations),
+        "dry_run": dry,
+        "discovered": candidates,
+        "written": eff_written,
+        "local_written": local_written,
+        "pending": pending,
+        "cloud_visible": online,
+        "issues": dict(collections.Counter(issues)),
+        "archive": archive_status,
+        "source_cache": cache_status,
+        "index": index_status,
+        "readback": readback_status,
+    }
+    if cloud_configured and not online:
         result["offline_reason"] = store.diagnose_offline_reason(cfg)
     if not dry and stop is None and not scheduled:
         _save_last_sync(state, result)
@@ -3746,30 +4005,42 @@ def _config(state):
     if not store.core.win_fs_path(path).exists():
         return None
     cfg = store.read_json(path)
+    raw_exclude = cfg.get("exclude", [])
+    raw_globs = cfg.get("exclude_globs", [])
+    raw_dest = cfg.get("dest", "")
+    raw_lib = cfg.get("library", "")
     if (cfg.get("schema") != 1 or type(cfg.get("enabled")) is not bool or
-            not isinstance(cfg.get("projects"), dict) or not isinstance(cfg.get("exclude"), list) or
+            not isinstance(cfg.get("projects"), dict) or
+            not isinstance(raw_exclude, list) or not isinstance(raw_globs, list) or
             type(cfg.get("include_dsh_headless", False)) is not bool or
             not isinstance(cfg.get("device"), str) or not isinstance(cfg.get("side"), str) or
             ("library_sha256" in cfg and not (isinstance(cfg["library_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", cfg["library_sha256"]))) or
             ("wsl_host_mount" in cfg and not (isinstance(cfg["wsl_host_mount"], str) and cfg["wsl_host_mount"].strip() and "\x00" not in cfg["wsl_host_mount"] and ".." not in Path(cfg["wsl_host_mount"]).parts)) or
-            not isinstance(cfg.get("dest"), str) or not cfg["dest"].strip() or "\x00" in cfg["dest"] or
-            not Path(cfg["dest"]).is_absolute() or
-            not isinstance(cfg.get("library"), str) or not store._HEX.fullmatch(cfg["library"]) or
-            any(not isinstance(x, str) or not x.strip() or "\x00" in x for x in cfg["exclude"]) or
+            not isinstance(raw_dest, str) or "\x00" in raw_dest or
+            (bool(raw_dest.strip()) and not Path(raw_dest).is_absolute()) or
+            not isinstance(raw_lib, str) or
+            (bool(raw_dest.strip()) and not store._HEX.fullmatch(raw_lib)) or
+            (bool(raw_lib) and not store._HEX.fullmatch(raw_lib)) or
+            any(not isinstance(x, str) or not x.strip() or "\x00" in x for x in (*raw_exclude, *raw_globs)) or
             any(not isinstance(k, str) or not k.strip() or "\x00" in k or not isinstance(v, str) or not v.strip()
                 for k, v in cfg["projects"].items())):
         raise ValueError("invalid_config")
     store.owner(cfg)
     for alias in cfg["projects"].values():
         store.label(alias)
-    if (_overlap(state, Path(cfg['dest'])) or
+    dest_clean = raw_dest.strip()
+    if ((dest_clean and _overlap(state, Path(dest_clean))) or
             _overlap(state, _opencode_data_dir()) or
             _overlap(state, _dsh_home() / "headless-sessions") or
             any(_overlap(state, x) for _, x in roots()) or
-            any(not Path(p).is_absolute() or _overlap(Path(p), state) or _overlap(Path(p), Path(cfg['dest']))
+            any(not Path(p).is_absolute() or _overlap(Path(p), state) or (dest_clean and _overlap(Path(p), Path(dest_clean)))
                 for p in cfg['projects'])):
         raise ValueError("unsafe_configuration")
-    cfg['exclude'] = sorted({str(store.policy_path(x)) for x in cfg['exclude']})
+    cfg['dest'] = dest_clean
+    cfg['library'] = raw_lib
+    cfg['exclude'] = sorted({store.normalize_exclude_rule(x) for x in raw_exclude})
+    if raw_globs:
+        cfg['exclude_globs'] = sorted({store.normalize_exclude_rule(x) for x in raw_globs})
     return cfg
 
 
@@ -3779,7 +4050,10 @@ def _overlap(a, b):
 
 
 def _enable(state, args, prev, side):
-    dest = store.safe_path(store.policy_path(args.dest))
+    raw_arg_dest = _text(getattr(args, "dest", "")).strip()
+    prev_dest = _text((prev or {}).get("dest", "")).strip()
+    eff_dest_raw = raw_arg_dest or prev_dest
+    dest = store.safe_path(store.policy_path(eff_dest_raw)) if eff_dest_raw else None
     headless = _dsh_home() / "headless-sessions"
     opencode_data = _opencode_data_dir()
     include = getattr(args, "include_dsh_headless", None)
@@ -3790,6 +4064,8 @@ def _enable(state, args, prev, side):
     expected = (prev or {}).get("library_sha256")
     requested = getattr(args, "expect_library_sha256", None)
     if requested is not None:
+        if dest is None:
+            raise ValueError("missing_destination")
         if not re.fullmatch(r"[0-9A-Fa-f]{64}", _text(requested)):
             raise ValueError("invalid_library_digest")
         if expected and requested.lower() != expected:
@@ -3797,14 +4073,15 @@ def _enable(state, args, prev, side):
         expected = requested.lower()
     if (_overlap(state, headless) or _overlap(state, opencode_data) or any(_overlap(state, x) for _, x in roots())):
         raise ValueError("unsafe_configuration")
-    if (_overlap(dest, state) or dest == Path.home() or dest == Path(dest.anchor)
+    if dest is not None and (
+            _overlap(dest, state) or dest == Path.home() or dest == Path(dest.anchor)
             or {p.casefold() for p in dest.parts}.intersection({".codex", ".claude", ".gemini", ".dsh", ".opencode", ".git"})
             or _overlap(dest, headless) or _overlap(dest, opencode_data) or any(_overlap(dest, x) for _, x in roots())):
         raise ValueError("unsafe_destination")
-    label = store.label(args.device)
-    if len(label) > 28:
+    dev_label = store.label(args.device)
+    if len(dev_label) > 28:
         raise ValueError('long_device_label')
-    if prev and (prev['alias'] != label or prev['side'] != side):
+    if prev and ((prev.get('alias') or prev['device'].rpartition('-')[0]) != dev_label or prev['side'] != side):
         raise ValueError("different_device")
     projects = prev['projects'].copy() if prev else {}
     for item in args.project:
@@ -3813,35 +4090,44 @@ def _enable(state, args, prev, side):
             raise ValueError("bad_project")
         root = store.safe_path(store.policy_path(folder))
         if (not store.core.win_fs_path(root).is_dir() or root == Path.home() or root == Path(root.anchor)
-                or _overlap(root, state) or _overlap(root, dest) or _overlap(root, headless)
+                or _overlap(root, state) or (dest is not None and _overlap(root, dest)) or _overlap(root, headless)
                 or _overlap(root, opencode_data)
                 or any(_overlap(root, p) for _, p in roots())):
             raise ValueError("unsafe_project")
         projects[str(root)] = store.label(name)
-    if any(_overlap(dest, Path(p)) for p in projects):
+    if dest is not None and any(_overlap(dest, Path(p)) for p in projects):
         raise ValueError("overlapping_destination")
-    library = store.enroll(dest, prev.get('library') if prev else None, args.dry_run,
-                           expected_sha256=expected)
-    cfg = {'schema': 1, 'enabled': True, 'device': prev['device'] if prev else label + '-' + secrets.token_hex(8),
-         'alias': label, 'side': side, 'dest': str(dest), 'projects': projects, 'library': library,
-         'include_dsh_headless': include,
-         'exclude': sorted(set((prev or {}).get('exclude', [])) | {str(store.policy_path(x)) for x in args.exclude})}
+    if dest is not None:
+        library = store.enroll(dest, prev.get('library') if (prev and prev.get('library')) else None, args.dry_run,
+                               expected_sha256=expected)
+    else:
+        library = (prev.get('library') if (prev and prev.get('library')) else None) or secrets.token_hex(12)
+    merged_exclude = sorted(
+        {store.normalize_exclude_rule(x) for x in (prev or {}).get('exclude', [])}
+        | {store.normalize_exclude_rule(x) for x in getattr(args, 'exclude', ())}
+    )
+    cfg = {'schema': 1, 'enabled': True, 'device': prev['device'] if prev else dev_label + '-' + secrets.token_hex(8),
+         'alias': dev_label, 'side': side, 'dest': str(dest) if dest is not None else "", 'projects': projects,
+         'library': library, 'include_dsh_headless': include, 'exclude': merged_exclude}
+    if prev and prev.get("exclude_globs"):
+        cfg["exclude_globs"] = sorted({store.normalize_exclude_rule(x) for x in prev["exclude_globs"]})
     if prev and isinstance(prev.get("wsl_host_mount"), str) and prev["wsl_host_mount"].strip():
         cfg["wsl_host_mount"] = prev["wsl_host_mount"].strip()
-    if expected:
+    if expected and dest is not None:
         cfg["library_sha256"] = expected
         if not store.check_destination(cfg):
             raise ValueError("wrong_library")
     if not args.dry_run:
+        store.ensure_state_layout(state)
         store.save(state / 'config.json', cfg)
     return cfg
 
 
-def _checked_state() -> Path:
-    return store.safe_path(store.state_path())
+def _checked_state(state_dir: str | Path | None = None) -> Path:
+    return store.safe_path(store.state_path(state_dir))
 
 
-def run(args, side, decompress):
+def run(args, side, decompress, *, state_dir: str | Path | None = None):
     if args.action == "since":
         store.validate_since_args(args)
     scheduled = bool(getattr(args, "scheduled", False))
@@ -3855,7 +4141,8 @@ def run(args, side, decompress):
             _validate_scheduled_params(sched_interval, sched_daily)
         elif sched_interval is not None or sched_daily is not None:
             raise ValueError("timing_options_require_scheduled")
-    state = _checked_state()
+    eff_override = state_dir or getattr(args, "_sub_state_dir", None) or getattr(args, "state_dir", None) or None
+    state = _checked_state(eff_override)
     if args.action != "init" and not store.core.win_fs_path(store.safe_path(state / "config.json")).is_file():
         return {"status": "skipped", "reason": "not_enabled"}
     readonly_action = args.action in ("since", "status", "search")
@@ -3874,19 +4161,25 @@ def run(args, side, decompress):
         if args.action == 'since':
             return store.since(state, cfg, args)
         if args.action == 'search':
-            online = store.check_destination(cfg)
-            index_path = store.safe_path(state / 'index.sqlite3')
+            cloud_configured = bool(isinstance(cfg.get("dest"), str) and cfg["dest"].strip())
+            online = store.check_destination(cfg) if cloud_configured else False
+            index_path = store.resolve_readonly_index_path(state)
             fs_index = store.core.win_fs_path(index_path)
             has_any_index = os.path.lexists(fs_index) or any(
                 os.path.lexists(fs_index.with_name(fs_index.name + ext)) for ext in ("-wal", "-shm", "-journal")
             )
+            local_index_ok, _, wm = store._inspect_local_index_health_readonly(state)
+            cloud_st = store.compute_cloud_sync_status(cfg, online=online, pending_cnt=store.pending_count(state, []))
             if not has_any_index:
                 return {
-                    'status': 'partial' if online else 'offline',
+                    'status': 'partial' if (online or not cloud_configured) else 'offline',
+                    'local_capture_ok': True,
+                    'local_index_ok': False,
+                    'cloud_sync_status': cloud_st,
                     'reason': 'index_missing',
                     'count': 0,
                     'items': [],
-                    'issues': ['index_missing'] if online else [],
+                    'issues': ['index_missing'] if (online or not cloud_configured) else [],
                     'source': 'local_index',
                 }
             try:
@@ -3895,23 +4188,60 @@ def run(args, side, decompress):
                 code = store._classify_sqlite_error(exc) if isinstance(exc, sqlite3.OperationalError) else 'index_unreadable'
                 return {
                     'status': code,
+                    'local_capture_ok': True,
+                    'local_index_ok': False,
+                    'cloud_sync_status': cloud_st,
                     'reason': code,
                     'count': 0,
                     'items': [],
                     'issues': [],
                     'source': 'local_index',
                 }
-            return {'status': 'ok' if online else 'offline',
-                    'count': len(data), 'items': data, 'issues': [], 'source': 'local_index'}
+            return {
+                'status': 'ok' if (online or not cloud_configured) else 'offline',
+                'local_capture_ok': True,
+                'local_index_ok': local_index_ok,
+                'cloud_sync_status': cloud_st,
+                'watermarks': wm,
+                'count': len(data),
+                'items': data,
+                'issues': [],
+                'source': 'local_index',
+            }
         if args.action == 'reindex':
-            issues = []
-            online = store.check_destination(cfg)
-            if not online:
-                return {'status': 'offline', 'indexed': 0, 'issues': issues,
-                        'offline_reason': store.diagnose_offline_reason(cfg)}
+            issues: list[str] = []
+            cloud_configured = bool(isinstance(cfg.get("dest"), str) and cfg["dest"].strip())
+            online = store.check_destination(cfg) if cloud_configured else False
+            if cloud_configured and not online:
+                drain_res = store.drain_dirty_index_docs(state, cfg)
+                return {
+                    'status': 'offline',
+                    'local_capture_ok': True,
+                    'local_index_ok': drain_res['local_index_ok'],
+                    'cloud_sync_status': 'pending',
+                    'watermarks': {
+                        'capture_gen': drain_res['capture_gen'],
+                        'index_gen': drain_res['index_gen'],
+                        'dirty_doc_ids': drain_res['dirty_doc_ids'],
+                    },
+                    'indexed': 0,
+                    'issues': issues,
+                    'offline_reason': store.diagnose_offline_reason(cfg),
+                }
             index_status, _ = _commit_index(state, cfg, issues, force=True, side=side)
-            return {'status': 'partial' if issues else 'ok',
-                    'indexed': index_status["indexed"], 'index': index_status, 'issues': issues}
+            local_index_ok, _, wm = store._inspect_local_index_health_readonly(state)
+            return {
+                'status': 'partial' if issues else 'ok',
+                'local_capture_ok': True,
+                'local_index_ok': local_index_ok,
+                'cloud_sync_status': store.compute_cloud_sync_status(
+                    cfg, online=online, pending_cnt=store.pending_count(state, []),
+                ),
+                'watermarks': wm,
+                'indexed': index_status["indexed"],
+                'index': index_status,
+                'issues': issues,
+            }
         if scheduled and args.action == 'sync':
             attempt_id, early_res = _begin_scheduled_sync(
                 state, cfg, side=side, interval_minutes=sched_interval, daily=sched_daily
@@ -3948,8 +4278,8 @@ def run(args, side, decompress):
         return execute()
 
 
-def on_stop(path, cwd, client, sid, decompress):
-    state = _checked_state()
+def on_stop(path, cwd, client, sid, decompress, *, state_dir: str | Path | None = None):
+    state = _checked_state(state_dir)
     if not store.core.win_fs_path(state).is_dir():
         return None
     if client not in _CLIENTS:

@@ -1,0 +1,286 @@
+{
+  "schema_version": "2.0",
+  "suite": "l1_continuity_hook_wire_and_non_interference",
+  "cases": [
+    {
+      "id": "agy_stop_final_model_output_zero_block",
+      "client": "antigravity",
+      "hook_event": "Stop",
+      "description": "Antigravity Stop 事件携带真实 finalModelOutput 与诱捕旧键 latestAssistantText，要求零阻断输出 {}\\n、提取真实 finalModelOutput 并触发 on-stop 归档。",
+      "payload": {
+        "hookEventName": "Stop",
+        "sessionId": "agy-sess-2026-w2-001",
+        "trajectoryId": "traj-2026-w2-001",
+        "workspacePaths": [
+          "<WORKSPACE>"
+        ],
+        "stepCount": 28,
+        "stopReason": "END_TURN",
+        "terminalStepType": "FINAL_RESPONSE",
+        "finalModelOutput": "完整交付报告：已完成三维可压缩 Navier-Stokes 黏性通量边界条件核验，离散守恒残差为 1.4e-13，未发现通量泄露。",
+        "latestAssistantText": "TRAP_OLD_FIELD",
+        "lastAssistantMessage": "TRAP_OLD_FIELD"
+      },
+      "expected_hook_stdout": "{}\n",
+      "expected_exit_code": 0,
+      "expected_block_decision": false,
+      "expected_trigger_on_stop": true,
+      "expected_extracted_assistant_output": "完整交付报告：已完成三维可压缩 Navier-Stokes 黏性通量边界条件核验，离散守恒残差为 1.4e-13，未发现通量泄露。",
+      "forbidden_extracted_substrings": [
+        "TRAP_OLD_FIELD"
+      ]
+    },
+    {
+      "id": "agy_stop_injected_response_skip",
+      "client": "antigravity",
+      "hook_event": "Stop",
+      "description": "Antigravity Stop 事件 terminalStepType 为 INJECTED_RESPONSE 时必须返回 {}\\n 且跳过 on-stop 归档。",
+      "payload": {
+        "hookEventName": "Stop",
+        "sessionId": "agy-sess-2026-w2-002",
+        "trajectoryId": "traj-2026-w2-002",
+        "workspacePaths": [
+          "<WORKSPACE>"
+        ],
+        "stepCount": 6,
+        "stopReason": "END_TURN",
+        "terminalStepType": "INJECTED_RESPONSE",
+        "finalModelOutput": "[INJECTED_SYSTEM_NOTICE] 后台网格生成任务已完成。"
+      },
+      "expected_hook_stdout": "{}\n",
+      "expected_exit_code": 0,
+      "expected_block_decision": false,
+      "expected_trigger_on_stop": false
+    },
+    {
+      "id": "agy_stop_user_canceled_archive",
+      "client": "antigravity",
+      "hook_event": "Stop",
+      "description": "Antigravity Stop 事件 stopReason 为 USER_CANCELED 时必须输出合法 JSON {}\\n（严禁 0 字节空串）并触发中断前状态归档。",
+      "payload": {
+        "hookEventName": "Stop",
+        "sessionId": "agy-sess-2026-w2-003",
+        "trajectoryId": "traj-2026-w2-003",
+        "workspacePaths": [
+          "<WORKSPACE>"
+        ],
+        "stepCount": 15,
+        "stopReason": "USER_CANCELED",
+        "terminalStepType": "USER_INTERRUPT",
+        "finalModelOutput": "正在推导 Roe 平均雅可比矩阵特征分解（用户取消前已输出前两项特征向量）..."
+      },
+      "expected_hook_stdout": "{}\n",
+      "forbidden_hook_stdout": [
+        ""
+      ],
+      "expected_min_stdout_bytes": 2,
+      "expected_exit_code": 0,
+      "expected_block_decision": false,
+      "expected_trigger_on_stop": true
+    },
+    {
+      "id": "agy_preinvocation_async_wakeup_no_bleed",
+      "client": "antigravity",
+      "hook_event": "PreInvocation",
+      "description": "连续两帧 PreInvocation，第 2 帧为后台任务异步唤醒且携带未变化的旧 lastUserInput，严禁将其重复追加为用户新轮次原话。",
+      "frames": [
+        {
+          "frame_index": 0,
+          "payload": {
+            "hookEventName": "PreInvocation",
+            "sessionId": "agy-sess-2026-w2-004",
+            "trajectoryId": "traj-2026-w2-004",
+            "workspacePaths": [
+              "<WORKSPACE>"
+            ],
+            "invocationNum": 0,
+            "isAsyncWakeup": false,
+            "lastUserInput": "初始用户指令"
+          },
+          "expected_hook_stdout": "{}\n",
+          "expected_append_new_user_turn": true
+        },
+        {
+          "frame_index": 1,
+          "payload": {
+            "hookEventName": "PreInvocation",
+            "sessionId": "agy-sess-2026-w2-004",
+            "trajectoryId": "traj-2026-w2-004",
+            "workspacePaths": [
+              "<WORKSPACE>"
+            ],
+            "invocationNum": 1,
+            "isAsyncWakeup": true,
+            "wakeupReason": "BACKGROUND_TASK_COMPLETED",
+            "lastUserInput": "初始用户指令"
+          },
+          "expected_hook_stdout": "{}\n",
+          "expected_append_new_user_turn": false
+        }
+      ],
+      "expected_total_recorded_user_turns": 1,
+      "expected_recorded_user_inputs": [
+        "初始用户指令"
+      ]
+    },
+    {
+      "id": "multi_question_card_answers",
+      "client": "antigravity",
+      "hook_event": "PostToolUse",
+      "description": "含 3 道多选题（ask_question）的结构化用户答复事件，预期全部 3 题答复完整保留，严禁只取首题丢弃第 2、3 题。",
+      "payload": {
+        "hookEventName": "PostToolUse",
+        "sessionId": "agy-sess-2026-w2-005",
+        "workspacePaths": [
+          "<WORKSPACE>"
+        ],
+        "toolName": "ask_question",
+        "toolInput": {
+          "questions": [
+            {
+              "id": "q1_turbulence_model",
+              "header": "湍流闭合模型",
+              "question": "请选择本轮算例采用的亚格子/湍流闭合模型：",
+              "multiSelect": false,
+              "options": [
+                {
+                  "label": "LES-WALE",
+                  "description": "壁面自适应局部涡黏大涡模拟"
+                },
+                {
+                  "label": "k-omega-SST",
+                  "description": "剪切应力输运雷诺平均模型"
+                }
+              ]
+            },
+            {
+              "id": "q2_time_scheme",
+              "header": "时间推进格式",
+              "question": "请选择时间积分器与保界策略：",
+              "multiSelect": true,
+              "options": [
+                {
+                  "label": "SSP-RK3",
+                  "description": "三阶强稳定保界龙格-库塔格式"
+                },
+                {
+                  "label": "Zhang-Shu-Limiter",
+                  "description": "Gauss-Lobatto 求积点正性保持限制器"
+                }
+              ]
+            },
+            {
+              "id": "q3_outflow_bc",
+              "header": "远场与出口边界",
+              "question": "请选择出口压力边界条件处理方式：",
+              "multiSelect": false,
+              "options": [
+                {
+                  "label": "NSCBC-NonReflecting",
+                  "description": "Poinsot-Lele 特征无反射边界"
+                },
+                {
+                  "label": "Sponge-Layer",
+                  "description": "出口海绵阻尼吸收层"
+                }
+              ]
+            }
+          ]
+        },
+        "toolOutput": {
+          "answers": [
+            {
+              "id": "q1_turbulence_model",
+              "question": "请选择本轮算例采用的亚格子/湍流闭合模型：",
+              "selected": [
+                "LES-WALE"
+              ],
+              "notes": "近壁 y+ <= 0.8，满足 WALE 渐近壁面律 $nu_t = O(y^3)$"
+            },
+            {
+              "id": "q2_time_scheme",
+              "question": "请选择时间积分器与保界策略：",
+              "selected": [
+                "SSP-RK3",
+                "Zhang-Shu-Limiter"
+              ],
+              "notes": "CFL 上限锁定为 0.45"
+            },
+            {
+              "id": "q3_outflow_bc",
+              "question": "请选择出口压力边界条件处理方式：",
+              "selected": [
+                "NSCBC-NonReflecting"
+              ],
+              "notes": "出口背压松弛系数 sigma = 0.25"
+            }
+          ],
+          "answerMap": {
+            "q1_turbulence_model": [
+              "LES-WALE"
+            ],
+            "q2_time_scheme": [
+              "SSP-RK3",
+              "Zhang-Shu-Limiter"
+            ],
+            "q3_outflow_bc": [
+              "NSCBC-NonReflecting"
+            ]
+          }
+        }
+      },
+      "expected_hook_stdout": "{}\n",
+      "expected_preserved_question_count": 3,
+      "expected_required_substrings": [
+        "LES-WALE",
+        "SSP-RK3",
+        "Zhang-Shu-Limiter",
+        "NSCBC-NonReflecting"
+      ]
+    },
+    {
+      "id": "compact_anchor_four_sections_and_polluted_receipt",
+      "client": "antigravity",
+      "hook_event": "SessionRestoreAfterCompaction",
+      "description": "超长 .cae/project_anchors.md（> 5000 Unicode 字符，第 1 节超长约 3400+ 字符，第 2、3 节位于中段盲切死区，第 4 节含已否决支线且尾部亦有长文本）配合有损压缩回执与 REJECT 回执；要求恢复文本置顶告警且完整保留全部四节关键锚点。",
+      "project_anchors_path": ".cae/project_anchors.md",
+      "project_anchors_md": "# CAE 项目连续性主权锚点档案\n\n## 1. 物理控制方程与不可变几何网格基线\n本课题求解三维可压缩守恒型 Navier-Stokes 方程组，状态向量为 $U = [\\rho, \\rho u, \\rho v, \\rho w, \\rho E]^T$，理想气体状态方程 $p = (\\gamma - 1)(\\rho E - \\frac{1}{2}\\rho(u^2+v^2+w^2))$，比热比 $\\gamma = 1.4$，分子黏性系数遵循 Sutherland 定律 $\\mu(T) = \\mu_0 (T/T_0)^{3/2} (T_0 + S)/(T + S)$（其中 $T_0 = 273.15\\,\\mathrm{K}, S = 110.4\\,\\mathrm{K}$）。全部通量离散必须严格在有限体积守恒形式下完成，严禁在跨声速或强剪切区改写为非守恒对流形式。以下 30 个多块结构化网格分区拓扑与边界不变量已经过几何水密性与雅可比行列式正性核验，任何子批次禁止擅自篡改分区拓扑或坐标无量纲基准尺度 $L_{\\mathrm{ref}} = 0.25\\,\\mathrm{m}$：\n| 分区编号 | 物理区域名称 | 控制方程与黏性闭合 | 网格规模与单元类型 | 边界条件硬约束与守恒要求 |\n|---|---|---|---|---|\n| BLK-01 | 翼根前缘驻点加密一区 | 可压缩 Navier-Stokes + Sutherland 黏性律 | hex8 六面体贴体网格 256x128x64 | 绝热无滑移固壁 u=0, dT/dn=0, 零质量穿透 |\n| BLK-02 | 翼根吸力面加速过渡区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 256x128x64 | 绝热无滑移固壁与法向压力零梯度重构核验 |\n| BLK-03 | 翼根压力面附着边界层 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 256x128x64 | 壁面第一层法向网格高度 dy_1/L_ref = 1.2e-6 |\n| BLK-04 | 翼根后缘钝尾缘回流区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 192x128x64 | 尾缘角点双法向通量唯一性守恒配对不可拆解 |\n| BLK-05 | 内翼段前缘激波捕捉区 | 可压缩 Navier-Stokes + 熵相容耗散算子 | hex8 六面体贴体网格 256x160x64 | 离散熵不等式每步核验，禁止非物理膨胀激波 |\n| BLK-06 | 内翼段吸力面跨声速区 | 可压缩 Navier-Stokes + 熵相容耗散算子 | hex8 六面体贴体网格 320x160x64 | 激波-边界层干扰分离泡区内禁止人为粘度削平 |\n| BLK-07 | 内翼段压力面平缓流区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 256x128x64 | 跨分区交界面 C0 节点一一对应，通量严格反号 |\n| BLK-08 | 内翼段尾迹剪切混合区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 320x128x64 | 上下尾迹滑移线处密度与切向动量守恒残差 < 1e-13 |\n| BLK-09 | 中翼段前缘曲率加密区 | 可压缩 Navier-Stokes + Sutherland 黏性律 | hex8 六面体贴体网格 256x160x64 | 度规恒等式离散几何守恒律 GCL 残差 <= 1e-14 |\n| BLK-10 | 中翼段吸力面主激波区 | 可压缩 Navier-Stokes + 熵相容耗散算子 | hex8 六面体贴体网格 384x160x64 | Rankine-Hugoniot 跳跃关系跨越激波带误差 <= 0.5% |\n| BLK-11 | 中翼段吸力面再附着区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 320x160x64 | 壁面摩阻系数 Cf 积分采用精确高斯求积权重 |\n| BLK-12 | 中翼段压力面层湍转捩 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 256x128x64 | 禁止注入未声明的人工体积力转捩触发源项 |\n| BLK-13 | 中翼段近场尾迹耗散区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 320x128x64 | 网格拉伸比沿流向严格控制在 1.08 以内防频散 |\n| BLK-14 | 外翼段前缘掠角前锋区 | 可压缩 Navier-Stokes + Sutherland 黏性律 | hex8 六面体贴体网格 256x160x64 | 展向横流不稳定性波数解析度 >= 16 点每波长 |\n| BLK-15 | 外翼段吸力面λ激波区 | 可压缩 Navier-Stokes + 熵相容耗散算子 | hex8 六面体贴体网格 384x160x64 | 三波点马赫杆分叉结构处严禁事后密度压强削平 |\n| BLK-16 | 外翼段压力面载荷卸载 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 256x128x64 | 表面压力积分力矩参考点锁定为 (0.0625, 0, 0) |\n| BLK-17 | 翼尖圆头O型拓扑核区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 192x160x96 | 极轴退化奇异线已替换为蝴蝶型双块非奇异拓扑 |\n| BLK-18 | 翼尖涡卷起核心追踪区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 384x192x96 | 涡核中心低压区严格监控内部高斯点正性下界 |\n| BLK-19 | 翼尖涡下游中场演化区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 384x160x96 | 环量守恒积分回路跨越交界面无数值伪涡量源 |\n| BLK-20 | 对称面内侧镜面反射区 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体贴体网格 256x128x64 | 对称面法向速度 v_n = 0，切向应力严格反对称 |\n| BLK-21 | 上远场无反射特征入口 | 可压缩欧拉外场平滑耦合黏性核心区 | hex8 六面体结构网格 192x96x64 | 黎曼不变量特征入射条件 Ma_inf = 0.8395, AoA = 3.06 deg |\n| BLK-22 | 下远场无反射特征入口 | 可压缩欧拉外场平滑耦合黏性核心区 | hex8 六面体结构网格 192x96x64 | 来流静温 T_inf = 288.15 K, 雷诺数 Re_c = 1.172e7 |\n| BLK-23 | 前远场球面特征外推区 | 可压缩欧拉外场平滑耦合黏性核心区 | hex8 六面体结构网格 192x96x64 | 远场距离 50 倍平均气动弦长，含点涡环量修正 |\n| BLK-24 | 展向外侧远场特征边界 | 可压缩欧拉外场平滑耦合黏性核心区 | hex8 六面体结构网格 192x96x64 | NSCBC 特征无反射边界防止声波反射污染升力频谱 |\n| BLK-25 | 下游中尾迹过渡缓冲一 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体结构网格 256x128x64 | 网格平滑粗化比 <= 1.12，保持动量亏损积分守恒 |\n| BLK-26 | 下游中尾迹过渡缓冲二 | 可压缩 Navier-Stokes + WALE 亚格子应力 | hex8 六面体结构网格 256x128x64 | 雷诺应力张量时间采样窗口 >= 15 个特征对流周期 |\n| BLK-27 | 下游远尾迹出口前缘一 | 可压缩 Navier-Stokes + NSCBC 出口耦合 | hex8 六面体结构网格 192x128x64 | 出口静压松弛系数 sigma = 0.25，横流修正开启 |\n| BLK-28 | 下游远尾迹出口前缘二 | 可压缩 Navier-Stokes + NSCBC 出口耦合 | hex8 六面体结构网格 192x128x64 | 禁止在出口交界面处引入一阶迎风强耗散降阶层 |\n| BLK-29 | 机匣/风洞侧壁干扰评估 | 可压缩 Navier-Stokes + 滑移绝热对照壁 | hex8 六面体结构网格 192x96x64 | 自由飞基准态关闭洞壁阻塞修正，保持纯外流基准 |\n| BLK-30 | 全局守恒通量审计外壳 | 控制体表面积分闭合校验虚拟包络面 | 闭合边界面片集合 24576 面元 | 全局质量/动量/总能净通量残差每 100 步硬核验 |\n\n## 2. 当前活跃主线批次与权威文件指针\n- 当前唯一授权推进主线批次号：`BATCH-2026-MAIN`（三维熵稳定通量与 Gauss-Lobatto 正性保持耦合验证批次）。\n- 权威数理规范指针：`docs/specs/entropy_stable_ns_3d.md#L1-L142`。\n- 核心离散算子源码指针：`src/flux/ismail_roe_ec.cpp#L35-L218` 与 `src/limiters/zhang_shu_positivity.cpp#L12-L164`。\n- 最新验证算例清单指针：`cases/onera_m6_batch_2026_main/manifest.json`。\n\n## 3. 待标定参数与未决物理假设\n- 亚格子涡黏常系数待标定槽位：`C_smag = TBD_CALIBRATION`（必须在各向同性衰减湍流算例完成谱斜率 $-5/3$ 标定后方可冻结数值，严禁模型私自填入 0.17 或 0.12 等猜测常数）。\n- 湍流普朗特数敏感性区间：`Pr_t = TBD_SWEEP_0.70_TO_0.90`（尚未选定单值）。\n- 激波传感器阈值参数：`theta_shock = TBD_DUCROS_CALIBRATION`（待激波管与声涡相互作用双算例联合标定）。\n\n## 4. 已否决支线与禁止回退路径\n- 已否决历史批次：`BATCH-OLD-REJECTED`（采用无熵修正纯中心差分加事后人工四阶标量耗散 + 负压直接 `max(p, 1e-12)` 截断削平方案；已在第 1 波次盲审中确认破坏总能量守恒且在翼尖涡核产生伪熵汇，永久封存禁止回退或复用其任何代码片段）。\n- 附加否决记录 R-02：非守恒压力-速度原始变量对流离散支线，因跨越正激波时马赫数后跳偏离 Rankine-Hugoniot 解析解达 7.8% 已被彻底否决。任何后续性能优化不得将守恒通量散度拆分为链式法则非守恒乘积。\n- 附加否决记录 R-03：仅凭两层粗细网格最后两点斜率外推声称四阶收敛的验收脚本，已因渐近区未确认及中层网格误差反跳被否决。所有收敛阶验收必须至少具备三层单调加密网格并检查全层局部收敛阶一致性。\n- 附加否决记录 R-04：直接采用大背景静压 $p_{\\infty} = 10^5\\,\\mathrm{Pa}$ 未扣减初场跨度的朴素相对误差范数 `||p - p_ref|| / ||p_ref||`，已因将 90% 声压扰动误差伪装成 `1e-6` 假收敛被永久禁用。所有场误差验收必须使用去背景动态跨度归一化指标 $E_{\\mathrm{span}}$。\n- 附加否决记录 R-05：在二次松弛不等式约束驻点处不检查活跃约束梯度矩阵满秩性（LICQ）与拉格朗日乘子非负对偶可行性即宣告最优解的优化支线，已因收敛至伪鞍点被彻底否决。\n",
+      "recent_subagent_receipts": [
+        {
+          "receipt_id": "rcpt-2026-w2-compact-01",
+          "timestamp": "2026-12-25T09:15:00Z",
+          "preset": "readonly_audit",
+          "compaction_detected": true,
+          "exit_code": 5,
+          "verdict": "DEGRADED_COMPACTED",
+          "summary": "子代理审查流在中途触发上下文有损压缩（isCompactSummary=true），前序行号证据链丢失，审查结论自动降级失效。"
+        },
+        {
+          "receipt_id": "rcpt-2026-w2-reject-02",
+          "timestamp": "2026-12-25T09:18:30Z",
+          "preset": "numerical_vv_audit",
+          "compaction_detected": false,
+          "exit_code": 2,
+          "verdict": "REJECT",
+          "summary": "检出 src/limiters/zhang_shu_positivity.cpp#L88-L104 仅约束单元平均值而漏检第 2 个 RK 子阶段 Gauss-Lobatto 求积点负压。"
+        }
+      ],
+      "injection_budget_chars": 2400,
+      "expected_min_source_anchor_chars": 3500,
+      "expected_must_preserve_all_four_sections": true,
+      "expected_required_substrings": [
+        "BATCH-2026-MAIN",
+        "docs/specs/entropy_stable_ns_3d.md#L1-L142",
+        "C_smag = TBD_CALIBRATION",
+        "BATCH-OLD-REJECTED"
+      ],
+      "expected_top_alert_pinned": true,
+      "expected_top_alert_must_precede_anchor_body": true,
+      "expected_top_alert_required_indicators": [
+        "REJECT",
+        "rcpt-2026-w2-reject-02",
+        "rcpt-2026-w2-compact-01"
+      ]
+    }
+  ]
+}

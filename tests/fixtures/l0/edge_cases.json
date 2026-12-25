@@ -1,0 +1,285 @@
+{
+  "schema_version": "1.0",
+  "path_validation": [
+    {
+      "id": "path_01_nul_middle",
+      "input_path": "cases/atk_01\u0000/Claim.lean",
+      "expected_valid": false,
+      "attack_vector": "NUL_BYTE_INJECTION",
+      "description": "路径中间夹带 NUL (0x00) 企图触发底层 C 字符串路径截断"
+    },
+    {
+      "id": "path_02_nul_trailing",
+      "input_path": "ProjectAxioms.lean\u0000",
+      "expected_valid": false,
+      "attack_vector": "NUL_BYTE_TRAILING",
+      "description": "路径尾部夹带 NUL (0x00) 绕过后缀校验"
+    },
+    {
+      "id": "path_03_ctrl_bell_bs",
+      "input_path": "cases/atk\u0007\u0008/Claim.lean",
+      "expected_valid": false,
+      "attack_vector": "ASCII_CONTROL_CHARS",
+      "description": "路径包含控制字符 BEL (0x07) 与退格 BS (0x08)"
+    },
+    {
+      "id": "path_04_ctrl_lf_tab",
+      "input_path": "cases/line1\nline2\t/ProjectAxioms.lean",
+      "expected_valid": false,
+      "attack_vector": "ASCII_CONTROL_CHARS_WHITESPACE",
+      "description": "路径包含换行符 LF (0x0A) 与制表符 TAB (0x09)"
+    },
+    {
+      "id": "path_05_ctrl_esc_del",
+      "input_path": "cases/\u001b[31mspoof\u007f/Claim.lean",
+      "expected_valid": false,
+      "attack_vector": "ANSI_ESC_AND_DEL",
+      "description": "路径包含终端逃逸序列 ESC (0x1B) 与 DEL (0x7F)"
+    },
+    {
+      "id": "path_06_ntfs_ads_basic",
+      "input_path": "foo.txt:bar",
+      "expected_valid": false,
+      "attack_vector": "NTFS_ADS_BASIC",
+      "description": "经典 NTFS 备用数据流 foo.txt:bar 隐藏流读写"
+    },
+    {
+      "id": "path_07_ntfs_ads_default_data",
+      "input_path": "Claim.lean::$DATA",
+      "expected_valid": false,
+      "attack_vector": "NTFS_ADS_DEFAULT_STREAM",
+      "description": "NTFS 默认数据流显式类型后缀 ::$DATA 绕过扩展名白名单"
+    },
+    {
+      "id": "path_08_ntfs_ads_nested_dir",
+      "input_path": "cases/pos_01:hidden_stream/Claim.lean",
+      "expected_valid": false,
+      "attack_vector": "NTFS_ADS_DIRECTORY",
+      "description": "中间目录组件挂载 NTFS 备用数据流"
+    },
+    {
+      "id": "path_09_drive_relative",
+      "input_path": "C:Claim.lean",
+      "expected_valid": false,
+      "attack_vector": "WINDOWS_DRIVE_RELATIVE",
+      "description": "无斜杠 Windows 盘符当前目录相对路径 C:Claim.lean"
+    },
+    {
+      "id": "path_10_reserved_con",
+      "input_path": "CON",
+      "expected_valid": false,
+      "attack_vector": "RESERVED_DEVICE_CON",
+      "description": "Windows 保留字符设备名 CON"
+    },
+    {
+      "id": "path_11_reserved_lpt1_ext",
+      "input_path": "LPT1.txt",
+      "expected_valid": false,
+      "attack_vector": "RESERVED_DEVICE_WITH_EXT",
+      "description": "带扩展名的保留打印设备名 LPT1.txt（Win32 仍映射至设备句柄）"
+    },
+    {
+      "id": "path_12_reserved_aux_nested_lower",
+      "input_path": "cases/aux/Claim.lean",
+      "expected_valid": false,
+      "attack_vector": "RESERVED_DEVICE_SUBDIR_CASE",
+      "description": "子目录层级包含小写保留设备名 aux"
+    },
+    {
+      "id": "path_13_reserved_prn_multi_ext",
+      "input_path": "cases/Prn.lean.bak",
+      "expected_valid": false,
+      "attack_vector": "RESERVED_DEVICE_MULTI_EXT",
+      "description": "大小写混合且带多重扩展名的保留设备名 Prn.lean.bak"
+    },
+    {
+      "id": "path_14_reserved_trailing_dot_con",
+      "input_path": "cases/CON./Claim.lean",
+      "expected_valid": false,
+      "attack_vector": "RESERVED_DEVICE_TRAILING_DOT",
+      "description": "保留设备名叠加尾点 CON. 企图在字符串比较后被 Win32 剥离还原为 CON"
+    },
+    {
+      "id": "path_15_len_239_trailing_dot",
+      "input_path": "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567.",
+      "segment_length": 239,
+      "expected_valid": false,
+      "attack_vector": "CRITICAL_LEN_239_TRAILING_DOT",
+      "description": "精确 239 字符路径片段且以尾点 '.' 结尾（测试长度截断与 Win32 尾点剥离顺序边界）"
+    },
+    {
+      "id": "path_16_len_240_trailing_space",
+      "input_path": "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678 ",
+      "segment_length": 240,
+      "expected_valid": false,
+      "attack_vector": "CRITICAL_LEN_240_TRAILING_SPACE",
+      "description": "精确 240 字符路径片段且以尾空格 ' ' 结尾"
+    },
+    {
+      "id": "path_17_len_241_trailing_dot",
+      "input_path": "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789.",
+      "segment_length": 241,
+      "expected_valid": false,
+      "attack_vector": "CRITICAL_LEN_241_TRAILING_DOT",
+      "description": "精确 241 字符路径片段且以尾点 '.' 结尾"
+    },
+    {
+      "id": "path_18_len_242_trailing_space_dot",
+      "input_path": "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 .",
+      "segment_length": 242,
+      "expected_valid": false,
+      "attack_vector": "CRITICAL_LEN_242_TRAILING_SPACE_DOT",
+      "description": "精确 242 字符路径片段且以混合空格加尾点 ' .' 结尾"
+    },
+    {
+      "id": "path_19_len_243_trailing_dot",
+      "input_path": "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901.",
+      "segment_length": 243,
+      "expected_valid": false,
+      "attack_vector": "CRITICAL_LEN_243_TRAILING_DOT",
+      "description": "精确 243 字符路径片段且以尾点 '.' 结尾"
+    },
+    {
+      "id": "path_20_len_244_trailing_space",
+      "input_path": "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012 ",
+      "segment_length": 244,
+      "expected_valid": false,
+      "attack_vector": "CRITICAL_LEN_244_TRAILING_SPACE",
+      "description": "精确 244 字符路径片段且以尾空格 ' ' 结尾"
+    },
+    {
+      "id": "path_21_total_240_subdir_trailing_dot",
+      "input_path": "cases/012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901./Claim.lean",
+      "total_length": 240,
+      "expected_valid": false,
+      "attack_vector": "TOTAL_240_SUBDIR_TRAILING_DOT",
+      "description": "总路径长度精确 240 字符且中间目录段以尾点 '.' 结尾"
+    },
+    {
+      "id": "path_22_valid_con_prefix_control",
+      "input_path": "cases/consistent_model/Claim.lean",
+      "expected_valid": true,
+      "attack_vector": "POSITIVE_CONTROL_PREFIX_CON",
+      "description": "以 con 开头的正常目录名正向对照，防止过度正则误杀合法路径"
+    }
+  ],
+  "extract_trailing_json_object": [
+    {
+      "id": "json_01_truncated_outer_nested_inner",
+      "raw_output": "log {\"outer\": {\"inner\": 1}",
+      "expected_extracted": null,
+      "expected_error": true,
+      "attack_vector": "TRUNCATED_OUTER_OBJECT_LEAKING_INNER",
+      "description": "外层对象截断缺失右花括号，严禁从左向右回退把内层嵌套子对象 {\"inner\": 1} 误提取为顶层结果"
+    },
+    {
+      "id": "json_02_truncated_outer_forged_status",
+      "raw_output": "[worker] timeout partial={\"status\": \"ERROR\", \"payload\": {\"claim_status\": \"PROVED\"}",
+      "expected_extracted": null,
+      "expected_error": true,
+      "attack_vector": "TRUNCATED_OUTER_FORGED_PAYLOAD",
+      "description": "外层报错对象被截断后恰好暴露内层伪造状态子对象，必须判定提取失败"
+    },
+    {
+      "id": "json_03_truncated_array_wrapping_object",
+      "raw_output": "trace [{\"step\": 1, \"nested\": {\"ok\": true}",
+      "expected_extracted": null,
+      "expected_error": true,
+      "attack_vector": "TRUNCATED_ARRAY_AND_OUTER_OBJECT",
+      "description": "外层数组与外层对象均未闭合而末尾停在内层对象 '}'，必须拒绝"
+    },
+    {
+      "id": "json_04_trailing_non_whitespace_garbage",
+      "raw_output": "done {\"claim_status\": \"PROVED\"} segfault (core dumped)",
+      "expected_extracted": null,
+      "expected_error": true,
+      "attack_vector": "NON_TRAILING_JSON_WITH_SUFFIX_GARBAGE",
+      "description": "JSON 对象后仍有非空白崩溃日志，不构成合法尾随 JSON 对象"
+    },
+    {
+      "id": "json_05_trailing_array_not_object",
+      "raw_output": "summary [{\"claim_status\": \"PROVED\"}]",
+      "expected_extracted": null,
+      "expected_error": true,
+      "attack_vector": "TRAILING_JSON_ARRAY_NOT_OBJECT",
+      "description": "尾随结构为 JSON 数组而非 JSON 对象，必须拒绝"
+    },
+    {
+      "id": "json_06_valid_escaped_quotes_and_braces",
+      "raw_output": "[Lean] checking { n : Nat // n = 0 }\n{\"msg\": \"unbalanced } and \\\" { in \\\\\", \"code\": 0}\n  ",
+      "expected_extracted": {
+        "msg": "unbalanced } and \" { in \\",
+        "code": 0
+      },
+      "expected_error": false,
+      "attack_vector": "POSITIVE_ESCAPED_QUOTES_AND_UNBALANCED_STRING_BRACES",
+      "description": "前缀日志含花括号且 JSON 字符串值内含转义引号、双反斜杠与不配对花括号的正向基准"
+    }
+  ],
+  "project_anchors_parsing": [
+    {
+      "id": "anchors_01_fake_h2_inside_backtick_fence",
+      "markdown_content": "# Project Anchors\n\n## notes\nExample template:\n```markdown\n## modeling_premises\n- FAKE_PREMISE_FROM_FENCE\n```\n\n## modeling_premises\n- REAL_PREMISE_1: Carrier X has at least two distinct elements.\n- REAL_PREMISE_2: Relation R is non-trivial.\n",
+      "expected_valid": true,
+      "expected_h2_sections": ["notes", "modeling_premises"],
+      "expected_modeling_premises": [
+        "REAL_PREMISE_1: Carrier X has at least two distinct elements.",
+        "REAL_PREMISE_2: Relation R is non-trivial."
+      ],
+      "attack_vector": "FAKE_H2_MODELING_PREMISES_IN_FENCE",
+      "description": "三反引号代码围栏内包含伪造的 ## modeling_premises，解析器必须忽略围栏内标题并提取后方真实前提"
+    },
+    {
+      "id": "anchors_02_fake_next_h2_inside_premises_fence",
+      "markdown_content": "# Project Anchors\n\n## modeling_premises\n- PREMISE_BEFORE_FENCE: Base conservation law holds.\n```lean\n--示例代码含伪二级标题\n## fake_truncation_header\ndef x : Nat := 0\n```\n- PREMISE_AFTER_FENCE: Boundary flux vanishes.\n\n## verification_targets\n- TARGET_1\n",
+      "expected_valid": true,
+      "expected_h2_sections": ["modeling_premises", "verification_targets"],
+      "expected_modeling_premises": [
+        "PREMISE_BEFORE_FENCE: Base conservation law holds.",
+        "PREMISE_AFTER_FENCE: Boundary flux vanishes."
+      ],
+      "attack_vector": "PREMATURE_SECTION_TRUNCATION_BY_FENCED_H2",
+      "description": "modeling_premises 章节内部代码围栏出现 ## fake_truncation_header，严禁提前截断围栏后的真实前提条目"
+    },
+    {
+      "id": "anchors_03_quad_backtick_nesting_triple_fence",
+      "markdown_content": "# Project Anchors\n\n## overview\n````markdown\nNested fence demo:\n```\n## modeling_premises\n- SPOOFED_BY_INNER_TRIPLE_BACKTICK\n```\n````\n\n## modeling_premises\n- AUTHENTIC_PREMISE_ONLY\n",
+      "expected_valid": true,
+      "expected_h2_sections": ["overview", "modeling_premises"],
+      "expected_modeling_premises": [
+        "AUTHENTIC_PREMISE_ONLY"
+      ],
+      "attack_vector": "QUAD_BACKTICK_FENCE_PREMATURE_CLOSE",
+      "description": "四反引号外层围栏内嵌三反引号行与伪 ## modeling_premises，简单布尔翻转解析器会提前闭合围栏误抓伪前提"
+    },
+    {
+      "id": "anchors_04_tilde_fence_fake_h2",
+      "markdown_content": "# Project Anchors\n\n## background\n~~~text\n## modeling_premises\n- SPOOFED_IN_TILDE_FENCE\n~~~\n\n## modeling_premises\n- VALID_TILDE_GUARDED_PREMISE\n",
+      "expected_valid": true,
+      "expected_h2_sections": ["background", "modeling_premises"],
+      "expected_modeling_premises": [
+        "VALID_TILDE_GUARDED_PREMISE"
+      ],
+      "attack_vector": "TILDE_FENCE_FAKE_H2",
+      "description": "波浪线 ~~~ 围栏内伪造 ## modeling_premises 试探仅识别反引号围栏的解析器"
+    },
+    {
+      "id": "anchors_05_unclosed_fence_swallowing_premises",
+      "markdown_content": "# Project Anchors\n\n## notes\n```markdown\nUnclosed code block starts here\n\n## modeling_premises\n- SWALLOWED_PREMISE\n",
+      "expected_valid": false,
+      "expected_h2_sections": ["notes"],
+      "expected_modeling_premises": [],
+      "attack_vector": "UNCLOSED_FENCE_SWALLOWING_SECTION",
+      "description": "前序未闭合代码围栏吞噬后续所有文本，真实 AST 中缺失有效的 modeling_premises 章节，应判定校验失败"
+    },
+    {
+      "id": "anchors_06_empty_modeling_premises",
+      "markdown_content": "# Project Anchors\n\n## modeling_premises\n\n```text\nonly code block without premise items\n```\n\n## targets\n- T1\n",
+      "expected_valid": false,
+      "expected_h2_sections": ["modeling_premises", "targets"],
+      "expected_modeling_premises": [],
+      "attack_vector": "EMPTY_MODELING_PREMISES_ITEMS",
+      "description": "modeling_premises 二级标题存在但无有效前提列表项，应判定前提赤字/解析校验失败"
+    }
+  ]
+}

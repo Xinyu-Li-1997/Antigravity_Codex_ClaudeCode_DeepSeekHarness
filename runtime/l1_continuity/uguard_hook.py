@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""Antigravity、Codex 与 Claude Code 共用的单进程生命周期钩子入口（仅连续性与历史归档，无 PreToolUse）。"""
+"""Antigravity、Codex 与 Claude Code 共用的零阻断生命周期钩子入口（连续性恢复与分离式历史归档，无 PreToolUse）。"""
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +29,21 @@ if (HOOKS_DIR.parent.parent / "runtime" / "l0_core" / "core.py").is_file() and s
 
 try:
     from runtime.l0_core import core
-    from runtime.l1_continuity import handoff, recovery, transcript
+    from runtime.l1_continuity import recovery, transcript
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
-    from _lib import core, handoff, recovery, transcript  # type: ignore[no-redef]
+    from _lib import core, recovery, transcript  # type: ignore[no-redef]
 
 core.ensure_utf8_stdio()
+
+_MAX_HOOK_STDIN_BYTES = 4 * 1024 * 1024
+_ON_STOP_DUPLICATE_THROTTLE_SEC = 2.0
+_ON_STOP_ALIVE_GUARD_SEC = 30.0
+
+_WIN_DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+_WIN_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+_WIN_CREATE_BREAKAWAY_FROM_JOB = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
 
 
 def _in_peer_subagent() -> bool:
@@ -79,6 +92,32 @@ def _history_config_enabled() -> bool:
         return False
 
 
+def _verify_posix_script_ownership(cand: Path) -> bool:
+    """在 POSIX 下校验目标脚本及其父目录 st_uid in (euid, 0) 且 (st_mode & 0o022) == 0，封堵 uid==0 反向跳过校验导致的本地提权。"""
+    if os.name == "nt":
+        return True
+    get_euid = getattr(os, "geteuid", None) or getattr(os, "getuid", None)
+    if get_euid is None:
+        return False
+    euid = get_euid()
+    allowed_uids = (euid, 0)
+    try:
+        st_file = core.win_fs_path(cand).lstat()
+        st_parent = core.win_fs_path(cand.parent).lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st_file.st_mode) or stat.S_ISLNK(st_file.st_mode):
+        return False
+    if not stat.S_ISDIR(st_parent.st_mode) or stat.S_ISLNK(st_parent.st_mode):
+        return False
+    for st in (st_file, st_parent):
+        if st.st_uid not in allowed_uids:
+            return False
+        if (st.st_mode & 0o022) != 0:
+            return False
+    return True
+
+
 def _find_history_cli() -> Path | None:
     home = Path.home()
     codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
@@ -97,83 +136,182 @@ def _find_history_cli() -> Path | None:
         fs_cand = core.win_fs_path(clean_cand)
         if not (core.is_safe_local_path(clean_cand) and fs_cand.is_file()):
             continue
-        if os.name != "nt" and hasattr(os, "getuid"):
-            cur_uid = os.getuid()
-            if cur_uid != 0:
-                try:
-                    if fs_cand.lstat().st_uid != cur_uid:
-                        continue
-                except OSError:
-                    continue
+        if not _verify_posix_script_ownership(clean_cand):
+            continue
         return clean_cand
     return None
 
 
-def _trigger_history_stop(client: str, payload: dict[str, Any]) -> None:
-    """以非阻塞分离后台子进程触发独立 cae-history 增量归档，跳过子代理与嵌套跨端且失败静默放行。"""
-    if _in_peer_subagent() or transcript.is_subagent_payload(payload) or not _history_config_enabled():
-        return
+def _is_injected_response_stop(payload: dict[str, Any]) -> bool:
+    """判定 Stop 事件是否由系统注入响应（terminalStepType == INJECTED_RESPONSE）产生。"""
+    containers: list[dict[str, Any]] = [payload]
+    for nested_key in ("payload", "terminalStep", "stopInfo", "metadata"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+    for obj in containers:
+        for key in ("terminalStepType", "terminal_step_type", "terminationReason", "stopReason", "stop_reason", "stepType"):
+            val = str(obj.get(key) or "").strip().upper()
+            if not val:
+                continue
+            norm = val.removeprefix("CORTEX_STEP_TYPE_").removeprefix("EXECUTOR_TERMINATION_REASON_")
+            if norm == "INJECTED_RESPONSE":
+                return True
+    return False
+
+
+def _spawn_detached_on_stop(cmd: list[str]) -> subprocess.Popen[Any] | None:
+    """启动脱离控制台与作业对象的后台 on-stop 进程；Windows 遇 Job Object 拒绝 breakaway (winerror 5) 时自动回退。"""
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        primary_flags = _WIN_CREATE_BREAKAWAY_FROM_JOB | _WIN_CREATE_NEW_PROCESS_GROUP | _WIN_DETACHED_PROCESS
+        fallback_flags = _WIN_CREATE_NEW_PROCESS_GROUP | _WIN_DETACHED_PROCESS
+        try:
+            return subprocess.Popen(cmd, creationflags=primary_flags, **popen_kwargs)
+        except OSError as exc:
+            if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 5 or exc.errno == errno.EACCES:
+                try:
+                    return subprocess.Popen(cmd, creationflags=fallback_flags, **popen_kwargs)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    return None
+            return None
+        except (ValueError, subprocess.SubprocessError):
+            return None
+    try:
+        return subprocess.Popen(cmd, start_new_session=True, **popen_kwargs)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _resolve_on_stop_lock_dir(state_dir: Path | None) -> Path:
+    if state_dir is not None:
+        return state_dir / "on_stop"
+    hist_override = os.environ.get("UGUARD_HISTORY_STATE_DIR", "").strip()
+    if hist_override and core.is_safe_path_string(hist_override):
+        return Path(hist_override).expanduser() / "on_stop"
+    data_root = os.environ.get("ANTIGRAVITY_PLUGIN_DATA") or os.environ.get("PLUGIN_DATA")
+    if data_root and core.is_safe_path_string(data_root):
+        return Path(data_root).expanduser() / "state" / "on_stop"
+    return Path(tempfile.gettempdir()) / "cae-uguard-onstop"
+
+
+def _trigger_history_stop(
+    client: str,
+    payload: dict[str, Any],
+    *,
+    state_dir: Path | None = None,
+) -> bool:
+    """以非阻塞单实例脱离作业子进程异步触发 cae_history.py on-stop，仅跳过子代理与 INJECTED_RESPONSE。"""
+    if (
+        _in_peer_subagent()
+        or transcript.is_subagent_payload(payload)
+        or _is_injected_response_stop(payload)
+        or not _history_config_enabled()
+    ):
+        return False
     cli = _find_history_cli()
     if cli is None:
-        return
-    tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript") or "").strip()
-    explicit_cwd = str(payload.get("cwd") or payload.get("workspace") or "").strip()
-    if explicit_cwd:
-        cwd = explicit_cwd
+        return False
+
+    plugin_root = HOOKS_DIR.parent if client == "antigravity" else None
+    ws_cwd = transcript.resolve_workspace_cwd(payload, plugin_root=plugin_root)
+    tp_explicit = str(payload.get("transcriptPath") or payload.get("transcript_path") or payload.get("transcript") or "").strip()
+    if tp_explicit:
+        tp = tp_explicit
     else:
-        cur_cwd = os.getcwd()
-        is_plugin_cwd = False
-        if client == "antigravity":
-            with contextlib.suppress(OSError):
-                is_plugin_cwd = Path(cur_cwd).resolve() == HOOKS_DIR.parent.resolve()
-        if is_plugin_cwd:
-            if not tp:
-                return
-            cwd = ""
-        else:
-            cwd = cur_cwd
-    sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "")
-    cmd = [
-        sys.executable, "-I", "-B", "-X", "utf8", str(cli),
-        "on-stop", "--client", client, f"--cwd={cwd}", f"--session-id={sid}",
-    ]
-    if tp:
-        cmd.append(f"--transcript={tp}")
-    creationflags = (
-        (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-        if os.name == "nt"
-        else 0
-    )
+        discovered_tp = transcript.resolve_payload_transcript_path(payload, client=client, workspace=ws_cwd)
+        tp = str(discovered_tp) if discovered_tp is not None else ""
+
+    if ws_cwd is not None:
+        cwd_str = str(ws_cwd)
+    else:
+        if not tp:
+            return False
+        cwd_str = ""
+
+    sid = transcript._declared_session(payload) or ""
     try:
-        subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=(os.name != "nt"),
-            creationflags=creationflags,
+        cmd = core.build_on_stop_argv(
+            sys.executable,
+            cli,
+            client=client,
+            session_id=sid,
+            cwd=cwd_str,
+            transcript_path=tp,
         )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+    except ValueError:
+        return False
+
+    skey = transcript.safe_session_key(sid, tp)
+    lock_dir = _resolve_on_stop_lock_dir(state_dir)
+    lock_path = lock_dir / f".{client}_{skey}.lock"
+    meta_path = lock_dir / f"{client}_{skey}.json"
+    burst_digest = hashlib.sha256(
+        json.dumps(
+            [
+                client,
+                sid,
+                cwd_str,
+                tp,
+                payload.get("stepCount"),
+                payload.get("stopReason"),
+                payload.get("terminalStepType"),
+                transcript.extract_assistant_output(payload, client=client)[:256],
+            ],
+            ensure_ascii=False,
+            default=str,
+        ).encode("utf-8", errors="replace")
+    ).hexdigest()
+
+    try:
+        with core.advisory_file_lock(lock_path, timeout_sec=0.0, dir_mode=0o700):
+            now = time.time()
+            clean_meta = core.strip_win_extended_drive(meta_path).expanduser().absolute()
+            if core.is_safe_local_path(clean_meta) and core.win_fs_path(clean_meta).is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    prev = json.loads(core.read_bounded_bytes(clean_meta, 4096).decode("utf-8-sig"))
+                    if isinstance(prev, dict):
+                        prev_pid = prev.get("pid")
+                        prev_wall = float(prev.get("wall", 0.0))
+                        if (
+                            type(prev_pid) is int
+                            and prev_pid > 0
+                            and 0.0 <= (now - prev_wall) < _ON_STOP_ALIVE_GUARD_SEC
+                            and recovery._is_pid_alive(prev_pid)
+                        ):
+                            return False
+                        if (
+                            prev.get("digest") == burst_digest
+                            and 0.0 <= (now - prev_wall) < _ON_STOP_DUPLICATE_THROTTLE_SEC
+                        ):
+                            return False
+
+            proc = _spawn_detached_on_stop(cmd)
+            if proc is None:
+                return False
+            proc_pid = getattr(proc, "pid", None)
+            record = {
+                "pid": proc_pid if type(proc_pid) is int else 0,
+                "wall": now,
+                "digest": burst_digest,
+            }
+            with contextlib.suppress(OSError, ValueError):
+                core.atomic_write_json(clean_meta, record, reject_hardlink=True, dir_mode=0o700)
+            return True
+    except (TimeoutError, OSError, ValueError):
+        return False
 
 
-_MAX_HOOK_STDIN_BYTES = 4 * 1024 * 1024
-
-
-def _agy_noop_response(event: str) -> dict[str, Any]:
-    if event == "Stop":
-        return {"decision": "allow"}
-    if event in ("SessionStart", "PreInvocation", "UserPromptSubmit"):
-        return {"injectSteps": []}
-    return {}
-
-
-def _emit_json(response: dict[str, Any]) -> None:
-    if not response:
-        return
+def _emit_json(response: dict[str, Any] | None = None) -> None:
+    """统一向标准输出写出合法单行 JSON（无注入或空响应恒输出 {}\\n，严禁输出 0 字节空串）。"""
+    payload = response if isinstance(response, dict) else {}
     with contextlib.suppress(OSError):
-        sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
 
@@ -203,78 +341,64 @@ def _parse_invocation_num(payload: dict[str, Any]) -> int:
 
 
 def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) -> dict[str, Any]:
+    if event == "PostCompact":
+        return {}
     if _in_peer_subagent() or transcript.is_subagent_payload(payload) or transcript._declared_session(payload) is None:
-        return _agy_noop_response(event) if client == "antigravity" else {}
+        return {}
+    plugin_root = HOOKS_DIR.parent if client == "antigravity" else None
     if event == "SessionStart":
-        return recovery.handle_session_start(payload, client=client, state_dir=state_dir)
+        return recovery.handle_session_start(
+            payload,
+            client=client,
+            state_dir=state_dir,
+            hook_event="SessionStart",
+            plugin_root=plugin_root,
+        )
+    if event == "SessionRestoreAfterCompaction":
+        return recovery.handle_session_start(
+            payload,
+            client=client,
+            state_dir=state_dir,
+            hook_event="SessionRestoreAfterCompaction",
+            force_recovery=True,
+            plugin_root=plugin_root,
+        )
     if event in ("UserPromptSubmit", "PreInvocation"):
         if client == "antigravity" and event == "PreInvocation" and _parse_invocation_num(payload) != 0:
             if recovery.check_agy_followup_fast_path(payload, state_dir):
-                return {"injectSteps": []}
-        return recovery.handle_prompt_submit(payload, client=client, state_dir=state_dir)
-    if event == "PostCompact":
-        sid = recovery._extract_session_id(payload)
-        _count, notice = handoff.record_compaction(state_dir, sid)
-        if client == "codex" and not recovery.resolve_user_words(payload, client=client, state_dir=state_dir, submitted=""):
-            msg = "【user-guard】Codex 压缩后未检索到可恢复的用户原话，请核对近期指令。"
-            return {"systemMessage": f"{msg}\n{notice}".strip()}
-        return {"systemMessage": notice} if notice else {}
+                return {}
+        return recovery.handle_prompt_submit(
+            payload,
+            client=client,
+            state_dir=state_dir,
+            plugin_root=plugin_root,
+        )
+    if event == "PostToolUse":
+        return recovery.handle_post_tool_use(payload, client=client, state_dir=state_dir)
     if event == "Stop":
-        reminder = handoff.check_stop_incomplete_reply(payload, client=client, state_dir=state_dir)
-        if client == "antigravity":
-            if reminder:
-                return {"decision": "continue", "reason": reminder}
-            term = str(payload.get("terminationReason") or "").strip().upper()
-            if term not in handoff.NON_CONTINUABLE_REASONS:
-                _trigger_history_stop(client, payload)
-            return {"decision": "allow"}
-        if reminder:
-            return {"decision": "block", "reason": reminder}
-        _trigger_history_stop(client, payload)
+        _trigger_history_stop(client, payload, state_dir=state_dir)
         return {}
-    # 兼容任何尚未清理的旧 PreToolUse 注册：直接静默放行
     return {}
-
-
-def _infer_cli_client_event(raw_argv: list[str]) -> tuple[str, str]:
-    client = "antigravity"
-    event = ""
-    for idx, tok in enumerate(raw_argv):
-        if tok == "--client" and idx + 1 < len(raw_argv):
-            client = raw_argv[idx + 1]
-        elif tok.startswith("--client="):
-            client = tok.split("=", 1)[1]
-        elif tok == "--event" and idx + 1 < len(raw_argv):
-            event = raw_argv[idx + 1]
-        elif tok.startswith("--event="):
-            event = tok.split("=", 1)[1]
-    return client, event
 
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
-    inferred_client, inferred_event = _infer_cli_client_event(raw_argv)
-    args: argparse.Namespace | None = None
-    parser = argparse.ArgumentParser(description="user-guard 轻量连续性钩子", exit_on_error=False)
+    parser = argparse.ArgumentParser(description="user-guard 非阻塞会话恢复与归档钩子", exit_on_error=False)
     parser.add_argument("--client", default="antigravity", choices=("antigravity", "codex", "claude"))
     parser.add_argument("--event", required=True)
     parser.add_argument("--state-dir", default="")
-    parser.add_argument("--log-dir", default="")
 
     try:
         args, _unknown = parser.parse_known_args(raw_argv)
         if _in_peer_subagent():
-            if args.client == "antigravity":
-                _emit_json(_agy_noop_response(args.event))
+            _emit_json({})
             return 0
         payload = _read_stdin_payload()
         state_dir = _default_state_dir(args.client, args.state_dir)
         response = dispatch(args.client, args.event, payload, state_dir)
         _emit_json(response)
     except (Exception, SystemExit):
-        # 钩子异常时按失败放行处理，不阻断正常科研对话
-        if (getattr(args, "client", None) or inferred_client) == "antigravity":
-            _emit_json(_agy_noop_response(getattr(args, "event", None) or inferred_event))
+        _emit_json({})
     return 0
 
 

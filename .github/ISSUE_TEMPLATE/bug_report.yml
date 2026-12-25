@@ -14,7 +14,7 @@ body:
       label: 反馈类型
       options:
         - 软件缺陷
-        - 数值或推导核验结果偏差
+        - 形式化核验或配置运行偏差
         - 文档勘误
         - 功能建议
     validations:
@@ -35,7 +35,7 @@ body:
     id: description
     attributes:
       label: 复现步骤或使用场景
-      description: 请提供最小示例、预期结果和实际行为。安装问题可附脱敏命令、退出码及差异计数。科研核验问题请注明案例编号、适用前提、判定等级及依据。
+      description: 请提供最小示例、预期结果和实际行为。安装问题可附脱敏命令、退出码及差异计数。形式化核验或验证规范问题请注明输入前提、诊断状态及原文依据。
     validations:
       required: true
   - type: checkboxes

@@ -19,9 +19,11 @@ function Test-Python314 {
         )) -join ' '
         $process.StartInfo.UseShellExecute = $false
         $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardInput = $true
         $process.StartInfo.RedirectStandardOutput = $true
         $process.StartInfo.RedirectStandardError = $true
         $null = $process.Start()
+        $process.StandardInput.Close()
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(5000)) {
@@ -40,19 +42,78 @@ function Test-Python314 {
     }
 }
 
+function Sort-UvPythonDirectories {
+    param([object[]]$Items)
+    if (-not $Items) { return @() }
+    return @(
+        $Items | Sort-Object `
+            @{ Expression = {
+                $n = if ($_ -is [System.IO.FileSystemInfo]) { $_.Name } else { [string]$_ }
+                if ($n -match '^cpython-(\d+)\.(\d+)(?:\.(\d+))?(?:(alpha|beta|rc|a|b)(\d+))?(?=-|$)') { [int]$Matches[1] } else { 0 }
+            }; Descending = $true }, `
+            @{ Expression = {
+                $n = if ($_ -is [System.IO.FileSystemInfo]) { $_.Name } else { [string]$_ }
+                if ($n -match '^cpython-(\d+)\.(\d+)(?:\.(\d+))?(?:(alpha|beta|rc|a|b)(\d+))?(?=-|$)') { [int]$Matches[2] } else { 0 }
+            }; Descending = $true }, `
+            @{ Expression = {
+                $n = if ($_ -is [System.IO.FileSystemInfo]) { $_.Name } else { [string]$_ }
+                if ($n -match '^cpython-(\d+)\.(\d+)(?:\.(\d+))?(?:(alpha|beta|rc|a|b)(\d+))?(?=-|$)') { if ($Matches[3]) { [int]$Matches[3] } else { 0 } } else { 0 }
+            }; Descending = $true }, `
+            @{ Expression = {
+                $n = if ($_ -is [System.IO.FileSystemInfo]) { $_.Name } else { [string]$_ }
+                if ($n -match '^cpython-(\d+)\.(\d+)(?:\.(\d+))?(?:(alpha|beta|rc|a|b)(\d+))?(?=-|$)') {
+                    switch ($Matches[4]) {
+                        'rc'    { 3 }
+                        'beta'  { 2 }
+                        'b'     { 2 }
+                        'alpha' { 1 }
+                        'a'     { 1 }
+                        default { 4 }
+                    }
+                } else { 0 }
+            }; Descending = $true }, `
+            @{ Expression = {
+                $n = if ($_ -is [System.IO.FileSystemInfo]) { $_.Name } else { [string]$_ }
+                if ($n -match '^cpython-(\d+)\.(\d+)(?:\.(\d+))?(?:(alpha|beta|rc|a|b)(\d+))?(?=-|$)') { if ($Matches[5]) { [int]$Matches[5] } else { 0 } } else { 0 }
+            }; Descending = $true }, `
+            @{ Expression = { if ($_ -is [System.IO.FileSystemInfo]) { $_.Name } else { [string]$_ } }; Descending = $true }
+    )
+}
+
+function ConvertTo-NormalizedCliArgs {
+    param([object[]]$RawArgs)
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $RawArgs) { return ,$out.ToArray() }
+    foreach ($item in $RawArgs) {
+        if ($item -is [System.Array]) {
+            $joined = ($item | ForEach-Object { [string]$_ }) -join ','
+            $out.Add($joined)
+        } else {
+            $out.Add([string]$item)
+        }
+    }
+    return ,$out.ToArray()
+}
+
+function Quote-WindowsArg {
+    param([AllowEmptyString()][string]$Value)
+    if ($Value.Length -eq 0) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
 $exePath = $null
 $launcherArgs = @()
 
-# 1. 优先探测用户态独立 uv Python 3.14 与常见官方安装位置
+# 1. 优先探测用户态独立 uv Python 3.14（正式版严格优先于 rc/beta/alpha 预发布版）与常见官方安装位置
 $directCandidates = @()
 if ($env:APPDATA) {
     $uvRoot = Join-Path $env:APPDATA "uv\python"
     if (Test-Path -LiteralPath $uvRoot -PathType Container) {
-        $directCandidates += Get-ChildItem -LiteralPath $uvRoot -Directory -Filter "cpython-3.14*" -ErrorAction SilentlyContinue |
-            Sort-Object `
-                @{ Expression = { if ($_.Name -match '^cpython-(\d+\.\d+(?:\.\d+)?)') { [version]$Matches[1] } else { [version]'0.0' } }; Descending = $true }, `
-                @{ Expression = 'Name'; Descending = $true } |
-            ForEach-Object { Join-Path $_.FullName "python.exe" }
+        $uvDirs = Get-ChildItem -LiteralPath $uvRoot -Directory -Filter "cpython-3.14*" -ErrorAction SilentlyContinue
+        $directCandidates += (Sort-UvPythonDirectories $uvDirs) | ForEach-Object { Join-Path $_.FullName "python.exe" }
     }
 }
 if ($env:LOCALAPPDATA) {
@@ -70,11 +131,16 @@ foreach ($cand in $directCandidates) {
     }
 }
 
-# 2. 检查 PATH 中的 python.exe / python3.14.exe（跳过 WindowsApps 商店存根）
+# 2. 检查 PATH 中的 python3.14.exe / python.exe（跳过 WindowsApps 商店存根与当前工作目录 CWD 防二进制劫持）
+$cwdNorm = ([System.IO.Path]::GetFullPath((Get-Location).ProviderPath)).TrimEnd('\', '/').ToLowerInvariant()
 if (-not $exePath) {
     foreach ($name in @("python3.14.exe", "python.exe")) {
         $cmds = Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notlike "*\Microsoft\WindowsApps\*" }
+            Where-Object {
+                if ($_.Source -like "*\Microsoft\WindowsApps\*") { return $false }
+                $srcDir = ([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($_.Source))).TrimEnd('\', '/').ToLowerInvariant()
+                return ($srcDir -ne $cwdNorm)
+            }
         foreach ($cmdInfo in $cmds) {
             if (Test-Python314 $cmdInfo.Source) {
                 $exePath = $cmdInfo.Source
@@ -85,9 +151,14 @@ if (-not $exePath) {
     }
 }
 
-# 3. 备选检查 py.exe -3.14
+# 3. 备选检查 py.exe -3.14（同样跳过当前工作目录 CWD）
 if (-not $exePath) {
-    $pyCmd = Get-Command "py.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $pyCmd = Get-Command "py.exe" -CommandType Application -All -ErrorAction SilentlyContinue |
+        Where-Object {
+            $srcDir = ([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($_.Source))).TrimEnd('\', '/').ToLowerInvariant()
+            return ($srcDir -ne $cwdNorm)
+        } |
+        Select-Object -First 1
     if ($pyCmd -and (Test-Python314 $pyCmd.Source @("-3.14"))) {
         $exePath = $pyCmd.Source
         $launcherArgs = @("-3.14")
@@ -100,28 +171,21 @@ if (-not $exePath) {
     exit 1
 }
 
-function Quote-WindowsArg {
-    param([AllowEmptyString()][string]$Value)
-    if ($Value.Length -eq 0) { return '""' }
-    if ($Value -notmatch '[\s"]') { return $Value }
-    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
-    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
-    return '"' + $escaped + '"'
-}
-
-$fullArgs = @($launcherArgs) + @('-B', '-X', 'utf8', "$PSScriptRoot\install.py") + @($args)
-$jsonOutputFlags = @(
+$normalizedArgs = ConvertTo-NormalizedCliArgs $args
+$fullArgs = @($launcherArgs) + @('-B', '-X', 'utf8', "$PSScriptRoot\install.py") + @($normalizedArgs)
+$nonInteractiveFlags = @(
+    '--yes', '--dry-run', '--help', '-h',
     '--probe-apps', '--audit-upgrade', '--full-scan', '--verify-charter', '--export-panorama'
 )
-$capturesJsonOutput = $false
-foreach ($a in $args) {
-    if ($jsonOutputFlags -contains ([string]$a)) {
-        $capturesJsonOutput = $true
+$isNonInteractiveCall = $false
+foreach ($a in $normalizedArgs) {
+    if ($nonInteractiveFlags -contains ([string]$a)) {
+        $isNonInteractiveCall = $true
         break
     }
 }
-# 仅输出 JSON 的子命令截获标准输出；安装与预演在交互终端中直接继承控制台，实时显示进度。
-$inheritConsole = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) -and (-not $capturesJsonOutput)
+# 仅在未重定向且需等待人工输入 y/N 确认时继承控制台；其余调用一律重定向并立即关闭 StandardInput 防止子进程挂起。
+$inheritConsole = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) -and (-not $isNonInteractiveCall)
 $installerExitCode = 1
 $proc = [System.Diagnostics.Process]::new()
 try {

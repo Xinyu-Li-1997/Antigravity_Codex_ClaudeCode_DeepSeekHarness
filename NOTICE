@@ -3,6 +3,6 @@ Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 
 Xinyu Li (https://github.com/Xinyu-Li-1997) developed the original
 engineering rules and client integrations (user-guard), the cross-client
-and history tools (cae-interop, cae-history), the formal reasoning and
-proof checks (cae-axioms), and the scientific writing guidance
-(cae-writing) in this project.
+and history tools (cae-interop, cae-history), the formal premise
+auditing tool (cae-axioms), and the constructive verification and
+technical writing specifications (cae-numerical, cae-writing) in this project.

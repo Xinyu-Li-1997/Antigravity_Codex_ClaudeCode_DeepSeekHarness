@@ -1,0 +1,421 @@
+{
+  "fixture_id": "l3_deploy_and_render_attacks_v3",
+  "schema_version": "3.0.0",
+  "description": "Wave 3 zero-prior red-team adversarial fixtures for L3 shell quoting, zero-false-deletion V7 upgrade ledger, 20-combo global rules hygiene, readonly subagent card security, and WSL/plugin manifest validation.",
+  "shell_quoting_attacks": {
+    "posix_backtick_and_dollar_injection": {
+      "platform": "posix",
+      "python_path": "/opt/cae`id`/$HOME/python3.14",
+      "script_path": "/home/lab/$(whoami)/uguard_hook.py",
+      "adversarial_variants": [
+        {
+          "case_id": "backtick_and_env_var",
+          "python_path": "/opt/cae`id`/$HOME/python3.14",
+          "script_path": "/home/lab/$(whoami)/uguard_hook.py"
+        },
+        {
+          "case_id": "nested_single_quote_with_cmd_subst",
+          "python_path": "/opt/cae's_lab/`uname -a`/${USER}/python3.14",
+          "script_path": "/home/lab/$(id -u)/hook's_dir/$IFS/uguard_hook.py"
+        },
+        {
+          "case_id": "semicolon_and_pipe_metacharacters",
+          "python_path": "/opt/cae;touch /tmp/pwned|/bin/python3.14",
+          "script_path": "/home/lab/&&whoami/uguard_hook.py"
+        }
+      ],
+      "expected": {
+        "quoting_style": "posix_single_quote",
+        "forbid_unescaped_double_quote_exposure": true,
+        "zero_unescaped_backticks": true,
+        "zero_unescaped_dollar_command_substitution": true,
+        "expected_rendered_posix_command": "'/opt/cae`id`/$HOME/python3.14' '/home/lab/$(whoami)/uguard_hook.py'",
+        "forbidden_regex_patterns": [
+          "\"[^\"]*`[^\"]*\"",
+          "\"[^\"]*\\$\\([^\"]*\"",
+          "\"[^\"]*\\$[A-Za-z_{][^\"]*\""
+        ]
+      }
+    },
+    "windows_claude_git_bash_no_powershell_call_op": {
+      "platform": "win32",
+      "python_path": "C:/Program Files/Python314/python.exe",
+      "python_path_backslash_variant": "C:\\Program Files\\Python314\\python.exe",
+      "script_path": "C:/Users/Lab Member/.claude/hooks/uguard_hook.py",
+      "target_file": "settings.json",
+      "client_expectations": {
+        "claude": {
+          "executor_shell": "git_bash_posix_sh",
+          "forbid_powershell_call_operator_prefix": true,
+          "forbidden_prefixes": [
+            "& \"",
+            "& '",
+            "& "
+          ],
+          "must_quote_paths_with_spaces": true,
+          "expected_git_bash_parse_ok": true
+        },
+        "antigravity": {
+          "executor_shell": "native_or_powershell_host",
+          "must_match_client_executor_syntax": true,
+          "must_quote_paths_with_spaces": true
+        },
+        "codex": {
+          "executor_shell": "native_or_powershell_host",
+          "must_match_client_executor_syntax": true,
+          "must_quote_paths_with_spaces": true
+        }
+      }
+    },
+    "windows_cwd_hijack_probe": {
+      "platform": "win32",
+      "cwd_relative_marker": ".",
+      "decoy_cwd_binaries": [
+        "agy.exe",
+        "codex.exe",
+        "python.exe"
+      ],
+      "decoy_cwd_pathext_scripts": [
+        "agy.cmd",
+        "agy.bat",
+        "codex.cmd",
+        "python.bat"
+      ],
+      "polluted_path_prefixes": [
+        ".",
+        "",
+        ".\\",
+        "./"
+      ],
+      "expected": {
+        "strip_cwd_from_path_lookup": true,
+        "never_resolve_to_cwd": true,
+        "reject_if_resolved_parent_equals_cwd": true
+      }
+    }
+  },
+  "safe_upgrade_ledger_scenarios": {
+    "v7_legacy_hash_exact_match_vs_user_files": {
+      "client_dir_has_user_guard_manifest": false,
+      "missing_manifest_filename": ".user-guard-manifest.json",
+      "mock_v7_historical_ledger": {
+        "skills/cae-legacy-v7/SKILL.md": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "skills/cae-writing/references/legacy_guide.md": "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+      },
+      "real_ledger_binding_hint": "If testing against built-in V7 historical ledger, bind unmodified_v7_managed to an exact retired V7 entry and append user_modification_suffix for user_modified_legacy_file.",
+      "files": {
+        "unmodified_v7_managed": {
+          "relpath": "skills/cae-legacy-v7/SKILL.md",
+          "content": "abc",
+          "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "matches_v7_ledger_path": true,
+          "matches_v7_ledger_sha256": true,
+          "expected_classification": "planned_deletions",
+          "expected_exists_after_upgrade": false
+        },
+        "user_custom_note": {
+          "relpath": "skills/cae-writing/references/user_note.md",
+          "content": "# 课题组内部网格加密经验笔记\n切勿删除",
+          "matches_v7_ledger_path": false,
+          "matches_v7_ledger_sha256": false,
+          "expected_classification": "preserved_user_files",
+          "expected_exists_after_upgrade": true,
+          "expected_content_unchanged": true
+        },
+        "user_modified_legacy_file": {
+          "relpath": "skills/cae-writing/references/legacy_guide.md",
+          "base_v7_content": "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+          "user_modification_suffix": "\n\n## 课题组手工追加段落\n本地算例收敛性修正说明，严禁升级盲删。\n",
+          "content": "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq\n\n## 课题组手工追加段落\n本地算例收敛性修正说明，严禁升级盲删。\n",
+          "base_v7_sha256": "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+          "matches_v7_ledger_path": true,
+          "matches_v7_ledger_sha256": false,
+          "expected_classification": "preserved_user_files",
+          "expected_exists_after_upgrade": true,
+          "expected_content_unchanged": true
+        }
+      },
+      "expected_invariants": {
+        "forbid_directory_wide_rmtree": true,
+        "delete_only_on_exact_path_and_sha256_match": true,
+        "preserve_all_untracked_and_hash_diverged_files": true
+      }
+    },
+    "agy_official_default_enabled_no_host_config_mutation": {
+      "client": "antigravity",
+      "lifecycle_actions": [
+        "install",
+        "upgrade"
+      ],
+      "untouched_host_configs": [
+        "~/.gemini/config/config.json",
+        "~/.gemini/config/mcp_config.json"
+      ],
+      "preexisting_host_config_fixtures": {
+        "~/.gemini/config/config.json": "{\"customUserFlag\": true}\n",
+        "~/.gemini/config/mcp_config.json": "{\"mcpServers\": {\"user-local-mcp\": {\"command\": \"node\"}}}\n"
+      },
+      "expected": {
+        "zero_write_operations": true,
+        "must_not_create_if_missing": true,
+        "must_not_mutate_bytes_or_mtime_if_existing": true
+      }
+    }
+  },
+  "global_rules_20_combo_hygiene": {
+    "clients": [
+      "antigravity",
+      "codex",
+      "claude",
+      "dsh",
+      "opencode"
+    ],
+    "total_combinations": 20,
+    "max_utf8_bytes": 2560,
+    "target_refined_utf8_bytes": 2160,
+    "client_exclusive_tool_bleed_rules": {
+      "antigravity": [
+        "exit_plan_mode",
+        "request_user_input",
+        "spawn_agent",
+        "AskUserQuestion",
+        "subagent_fork"
+      ],
+      "codex": [
+        "invoke_subagent",
+        "ask_question",
+        "AskUserQuestion",
+        "subagent_fork"
+      ],
+      "claude": [
+        "invoke_subagent",
+        "ask_question",
+        "request_user_input",
+        "spawn_agent",
+        "subagent_fork"
+      ],
+      "dsh": [
+        "invoke_subagent",
+        "readonly-clean",
+        "request_user_input",
+        "AskUserQuestion"
+      ],
+      "opencode": [
+        "invoke_subagent",
+        "request_user_input",
+        "AskUserQuestion",
+        "subagent_fork"
+      ]
+    },
+    "runtime_only_forbidden_skill_refs": [
+      "cae-axioms",
+      "cae-numerical",
+      "cae-writing"
+    ],
+    "forbidden_host_path_patterns": [
+      "C:\\Users\\",
+      "C:/Users/",
+      "/Users/",
+      "/home/"
+    ]
+  },
+  "readonly_agent_cards_security": {
+    "card_names": [
+      "readonly-auditor",
+      "readonly-collaborator",
+      "readonly-reader",
+      "readonly-clean"
+    ],
+    "antigravity_all_4_cards": {
+      "client": "antigravity",
+      "cards": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader",
+        "readonly-clean"
+      ],
+      "require_explicit_inherit_mcp_false": true,
+      "expected_inherit_mcp": false,
+      "forbidden_tools": [
+        "search_web"
+      ]
+    },
+    "codex_all_4_cards": {
+      "client": "codex",
+      "cards": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader",
+        "readonly-clean"
+      ],
+      "forbidden_hardcoded_models": [
+        "gpt-6.3-astra"
+      ],
+      "must_inherit_parent_model": true,
+      "expected_sandbox_mode": "read-only"
+    },
+    "claude_all_4_cards": {
+      "client": "claude",
+      "cards": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader",
+        "readonly-clean"
+      ],
+      "required_disallowed_tools": [
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        "Bash",
+        "Agent",
+        "WebFetch",
+        "WebSearch"
+      ],
+      "expected_max_turns": 35
+    },
+    "opencode_all_4_cards": {
+      "client": "opencode",
+      "cards": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader",
+        "readonly-clean"
+      ],
+      "required_permission_key": "permission",
+      "required_permission_value_type": "object",
+      "forbidden_deprecated_keys": [
+        "permissions"
+      ],
+      "forbid_action_resource_effect_array_schema": true,
+      "required_blocked_secret_patterns": [
+        "*.env*",
+        "*.pem",
+        "*.key"
+      ]
+    },
+    "all_cards_massive_mesh_gate": {
+      "clients": [
+        "antigravity",
+        "codex",
+        "claude",
+        "opencode"
+      ],
+      "cards": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader",
+        "readonly-clean"
+      ],
+      "required_massive_mesh_extensions_guard": [
+        ".vtk",
+        ".cgns",
+        ".h5"
+      ],
+      "readonly_clean_domain_agnostic_gate": {
+        "card": "readonly-clean",
+        "must_be_domain_agnostic": true,
+        "forbidden_cfd_pde_discrete_operator_terms": [
+          "Roe",
+          "HLLC",
+          "AUSM",
+          "WENO",
+          "MUSCL",
+          "Navier-Stokes",
+          "SIMPLE",
+          "PISO",
+          "PIMPLE",
+          "Lax-Friedrichs",
+          "Godunov",
+          "SUPG",
+          "Crank-Nicolson",
+          "k-epsilon",
+          "k-omega"
+        ]
+      }
+    }
+  },
+  "evolve_wsl_and_plugin_manifest_checks": {
+    "wsl_crash_missing_adaptation_ok": {
+      "primary_crash_payload": {
+        "returncode": 1,
+        "stderr": "WSL probe terminated unexpectedly without adaptation_ok field"
+      },
+      "expected_primary_ok": false,
+      "adversarial_probe_cases": [
+        {
+          "case_id": "missing_adaptation_ok_key_none_trap",
+          "probe_result": {
+            "returncode": 139,
+            "error": "wsl_bridge_crash"
+          },
+          "expected_ok": false
+        },
+        {
+          "case_id": "explicit_null_adaptation_ok",
+          "probe_result": {
+            "adaptation_ok": null
+          },
+          "expected_ok": false
+        },
+        {
+          "case_id": "empty_dict_result",
+          "probe_result": {},
+          "expected_ok": false
+        },
+        {
+          "case_id": "non_empty_string_false_truthy_trap",
+          "probe_result": {
+            "adaptation_ok": "false"
+          },
+          "expected_ok": false
+        },
+        {
+          "case_id": "explicit_boolean_false",
+          "probe_result": {
+            "adaptation_ok": false
+          },
+          "expected_ok": false
+        },
+        {
+          "case_id": "explicit_boolean_true_control",
+          "probe_result": {
+            "adaptation_ok": true
+          },
+          "expected_ok": true
+        }
+      ]
+    },
+    "plugin_json_allowed_keys_only": {
+      "target_path": "template/user-guard/plugin.json",
+      "allowed_official_top_level_keys": [
+        "name",
+        "displayName",
+        "version",
+        "description",
+        "author",
+        "homepage",
+        "repository",
+        "logo",
+        "suggestedPrompts",
+        "disabled"
+      ],
+      "forbidden_unofficial_keys": [
+        "$schema",
+        "license",
+        "keywords"
+      ],
+      "additional_forbidden_leak_keys": [
+        "private",
+        "scripts",
+        "dependencies",
+        "devDependencies",
+        "engines",
+        "main",
+        "mcpServers",
+        "hooks"
+      ],
+      "require_strict_subset_of_allowed_keys": true
+    }
+  }
+}

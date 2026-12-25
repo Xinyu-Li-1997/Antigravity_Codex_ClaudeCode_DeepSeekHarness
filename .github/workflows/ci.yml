@@ -139,7 +139,26 @@ jobs:
           test -x ./install.sh
           bash ./install.sh --probe-apps | python3 -B -X utf8 -c 'import json, sys; p = json.load(sys.stdin); assert all(k in p for k in ("antigravity", "codex", "claude", "dsh", "opencode", "cc_switch")), p'
 
-      - name: Check PowerShell entrypoint on Windows
+      - name: Check Windows PowerShell 5.1 UTF-8 BOM and static AST parse on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ps1Path = (Resolve-Path .\install.ps1).Path
+          $rawBytes = [System.IO.File]::ReadAllBytes($ps1Path)
+          if ($rawBytes.Length -lt 3 -or $rawBytes[0] -ne 0xEF -or $rawBytes[1] -ne 0xBB -or $rawBytes[2] -ne 0xBF) {
+            throw "install.ps1 must carry a UTF-8 BOM (0xEF 0xBB 0xBF) for Windows PowerShell 5.1 compatibility"
+          }
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($ps1Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+          $probeJson = & powershell -NoProfile -ExecutionPolicy Bypass -File $ps1Path --probe-apps
+          if ($LASTEXITCODE -ne 0) { throw "powershell install.ps1 --probe-apps exited with $LASTEXITCODE" }
+          $parsed = ($probeJson -join "`n") | ConvertFrom-Json
+          foreach ($key in @('antigravity', 'codex', 'claude', 'dsh', 'opencode', 'cc_switch')) {
+            if ($null -eq $parsed.$key) { throw "Missing key $key in install.ps1 --probe-apps output" }
+          }
+
+      - name: Check PowerShell 7 entrypoint on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -147,28 +166,13 @@ jobs:
           [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\install.ps1), [ref]$tokens, [ref]$errors)
           if ($errors.Count -gt 0) { throw ($errors | Out-String) }
           $probeJson = & pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --probe-apps
-          if ($LASTEXITCODE -ne 0) { throw "install.ps1 --probe-apps exited with $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "pwsh install.ps1 --probe-apps exited with $LASTEXITCODE" }
           $parsed = $probeJson | ConvertFrom-Json
           foreach ($key in @('antigravity', 'codex', 'claude', 'dsh', 'opencode', 'cc_switch')) {
             if ($null -eq $parsed.$key) { throw "Missing key $key in install.ps1 --probe-apps output" }
           }
 
-      - name: 核验项目总纲
-        shell: bash
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: |
-          python -B -X utf8 - <<'PY'
-          import pathlib
-          import subprocess
-          import sys
-
-          repo = pathlib.Path.cwd()
-          py = [sys.executable, "-B", "-X", "utf8"]
-          subprocess.run([*py, "install.py", "--verify-charter"], cwd=repo, check=True)
-          PY
-
-      - name: 核验公理、案例、专栏及双域全貌
+      - name: 核验静态架构流程图、分片体积上限与引用行号核验自检
         shell: bash
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -181,17 +185,12 @@ jobs:
           repo = pathlib.Path.cwd()
           py = [sys.executable, "-B", "-X", "utf8"]
           subprocess.run([*py, "install.py", "--export-panorama", "--check"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-cases"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-references"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-lean", "--check"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-cases", "--check"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-column"], cwd=repo, check=True)
-          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "check-ir", "--self-test"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-panorama", "--check"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/l2_interop/slice_budget.py", "--self-test"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/l2_interop/r6_verify.py", "--self-test"], cwd=repo, check=True)
           PY
 
-      - name: 重放 Lean 4.36.0 内核证明
+      - name: 核验形式化推导前提核验器与 Lean 4.36.0 内核重放
         shell: bash
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -203,7 +202,23 @@ jobs:
 
           repo = pathlib.Path.cwd()
           py = [sys.executable, "-B", "-X", "utf8"]
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "audit-lean", "--run-lean"], cwd=repo, check=True)
+          PY
+
+      - name: 核验项目总纲八项规范
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python -B -X utf8 - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          repo = pathlib.Path.cwd()
+          py = [sys.executable, "-B", "-X", "utf8"]
+          subprocess.run([*py, "install.py", "--verify-charter"], cwd=repo, check=True)
           PY
 
       - name: 核验五客户端隔离安装、升级审计、重复安装及卸载
@@ -221,7 +236,6 @@ jobs:
 
           repo = pathlib.Path.cwd()
           py = [sys.executable, "-B", "-X", "utf8"]
-          # 卸载后保留原目录，供下一步精简复装并清理。中断时由运行器回收临时目录。
           with tempfile.TemporaryDirectory(prefix="user-guard-ci-", dir=os.environ["RUNNER_TEMP"], delete=False) as tmp:
               base = pathlib.Path(tmp).resolve()
               all_args = [
@@ -235,6 +249,18 @@ jobs:
                   [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--skip-test", "--yes"],
                   cwd=repo, check=True,
               )
+              for home in map(pathlib.Path, all_args[1::2]):
+                  assert (home / "skills" / "cae-numerical" / "references" / "verification-baseline.md").is_file(), (
+                      f"Fresh install missing verification-baseline.md: {home}"
+                  )
+                  assert not (home / "skills" / "cae-numerical" / "scripts").exists(), (
+                      f"Fresh install must not create skills/cae-numerical/scripts: {home}"
+                  )
+                  assert not (home / "commands").exists(), f"Fresh install must not create commands/: {home}"
+                  assert not (home / "skills" / "self-check").exists(), f"Fresh install must not create skills/self-check: {home}"
+                  assert not (home / "skills" / "cae-interop" / "references" / "author-inquiry-checklist.md").exists(), (
+                      f"Fresh install must not copy author-inquiry-checklist.md: {home}"
+                  )
 
               def snapshot():
                   return {
@@ -265,10 +291,11 @@ jobs:
                   [*py, "install.py", "--uninstall", "--app", "all", "--yes", *all_args],
                   cwd=repo, check=True,
               )
-              assert not (base / "all_agy" / "plugins" / "user-guard").exists()
+              assert not (base / "all_agy" / "plugins" / "user-guard" / "plugin.json").exists()
               assert not (base / "all_codex" / "skills" / "cae-interop").exists()
               assert not (base / "all_claude" / "skills" / "cae-history").exists()
               assert not (base / "all_dsh" / "skills" / "cae-writing").exists()
+              assert not (base / "all_dsh" / "skills" / "cae-numerical").exists()
               assert not (base / "all_dsh" / "skills" / "cae-axioms").exists()
               assert not (base / "all_opencode" / "skills" / "cae-interop").exists()
               assert not (base / "all_opencode" / "agents").exists()
@@ -334,13 +361,18 @@ jobs:
                       assert summary["runtime_only"] and summary["all_aligned"], summary
               for home in map(pathlib.Path, all_args[1::2]):
                   assert (home / "skills/cae-interop/SKILL.md").is_file()
+                  assert (home / "skills/cae-history/SKILL.md").is_file()
                   assert not (home / "skills/cae-axioms").exists()
+                  assert not (home / "skills/cae-numerical").exists()
                   assert not (home / "skills/cae-writing").exists()
+                  assert not (home / "commands").exists()
+                  assert not (home / "skills/self-check").exists()
+                  assert not (home / "skills/cae-interop/references/author-inquiry-checklist.md").exists()
           finally:
               _shutil.rmtree(base)
           PY
 
-      - name: 运行八套单元测试
+      - name: 运行全套单元测试
         shell: bash
         env:
           PYTHONDONTWRITEBYTECODE: '1'

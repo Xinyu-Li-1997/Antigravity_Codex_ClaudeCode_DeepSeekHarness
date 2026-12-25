@@ -25,6 +25,11 @@ except ModuleNotFoundError as _exc:
         raise
     from _lib import core  # type: ignore[no-redef]
 
+ANTIGRAVITY_PRODUCTS: tuple[str, ...] = ("antigravity", "antigravity-ide", "antigravity-cli")
+_AGY_PRODUCT_LOG_RE = re.compile(
+    r"(?:^|/)\.gemini/(?:antigravity|antigravity-cli|antigravity-ide)/(?:brain|sessions|logs|transcript)",
+    re.I,
+)
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _WIN_RESERVED_SESSION_STEMS = frozenset({
     "CON",
@@ -61,7 +66,6 @@ _CODEX_QUESTION_REPLY_RE = re.compile(
     re.I,
 )
 _USER_REQ_ENVELOPE_RE = re.compile(r"\A\s*<USER_REQUEST>([\s\S]*)</USER_REQUEST>\s*\Z", re.I)
-_USER_REQ_SPLIT_RE = re.compile(r"\A([\s\S]*?)<USER_REQUEST>([\s\S]*)</USER_REQUEST>([\s\S]*)\Z", re.I)
 _USER_REQ_TAG_RE = re.compile(r"<(/?)USER_REQUEST\b[^>]*>", re.I)
 _LOW_SIGNAL_PING_RE = re.compile(
     r"^(?:继续|好|好的|可以|行|收到|没卡死吧|在吗|嗯|ok|yes|go|continue)[!！?？。，,\s]*$",
@@ -75,20 +79,11 @@ _INTERRUPTED_STATUSES = frozenset({
     "interrupted", "failed", "error", "max_tokens", "max_token_budget_exceeded",
     "length", "running", "in_progress", "streaming", "tool_use", "tool_calls",
 })
-_GRILL_ME_END_RE = re.compile(
-    r"(?:(?<!不要)(?<!别)(?<!勿)结束访谈"
-    r"|不用再问|无需提问|无需再问|不用问了"
-    r"|(?<!不要)(?<!别)(?<!勿)(?:直接出方案|直接执行|开始执行|开始实施"
-    r"|(?:启动|开启)\s*(?:swarm|工作流|执行)"
-    r"|按(?:此|上述|照)?(?:方案|计划)(?:执行|推进|启动|实施)))",
-    re.I,
-)
 _DELEGATED_AGY_MSG_RE = re.compile(
     r"\[Message\]\s+timestamp=\S+\s+sender=[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b"
 )
 _REACTIVE_WAKEUP_RE = re.compile(r"\[Message\]\s+timestamp=\S+")
 _AGENT_RECEIPT_RE = re.compile(r"\A\s*\[Message\][^\n]*?\bsender=\S+[^\n]*?\bcontent=", re.I)
-_AGY_OBLIGATION_TAIL_BYTES = 524288
 _SQLITE_MAX_BYTES = 256 * 1024 * 1024
 _ZSTD_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _CODEX_THREAD_SCOPED_TAGS = frozenset({
@@ -488,7 +483,176 @@ _QUESTION_CARD_NAMES = frozenset({
 })
 _CARD_CANCEL_TOKENS = frozenset({"cancelled", "canceled", "user_canceled", "user_cancelled", "skipped"})
 _CARD_INCOMPLETE_TOKENS = _CARD_CANCEL_TOKENS | {"failed", "error", "aborted", "interrupted"}
-_CARD_LABEL_RE = re.compile(r"(?mi)^[ \t]*([QA][0-9]+)[ \t]*[:：][ \t]*")
+_CARD_LABEL_RE = re.compile(r"(?mi)^[ \t]*([QA])([1-9][0-9]*)[ \t]*[:：][ \t]*")
+
+
+def is_antigravity_session_log_path(raw_path: Path | str) -> bool:
+    """识别 Antigravity 三种产品目录（antigravity/、antigravity-cli/、antigravity-ide/）下的会话转录与日志路径。"""
+    norm = str(raw_path or "").strip().replace("\\", "/")
+    if not norm or ".." in norm.split("/"):
+        return False
+    if _AGY_PRODUCT_LOG_RE.search(norm):
+        return True
+    low = norm.casefold()
+    return any(
+        f"/{prod}/" in low and low.endswith(("/transcript.jsonl", "/transcript_full.jsonl"))
+        for prod in ANTIGRAVITY_PRODUCTS
+    )
+
+
+def resolve_workspace_cwd(payload: dict[str, Any], *, plugin_root: Path | None = None) -> Path | None:
+    """优先从 workspacePaths 解析首个有效安全本地目录，回退 cwd/workspace_roots，避免退化至插件安装目录。"""
+    excluded: set[str] = set()
+    if plugin_root is not None:
+        for p in (plugin_root, plugin_root / "hooks"):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                clean_p = core.strip_win_extended_drive(Path(p)).expanduser().resolve()
+                excluded.add(os.path.normcase(str(clean_p)))
+
+    def _is_plugin_dir(cand: Path) -> bool:
+        if not excluded:
+            return False
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            resolved = core.strip_win_extended_drive(cand).resolve()
+            return os.path.normcase(str(resolved)) in excluded
+        return os.path.normcase(str(cand)) in excluded
+
+    for list_key in ("workspacePaths", "workspace_paths", "workspaceRoots", "workspace_roots"):
+        raw_list = payload.get(list_key)
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            if not isinstance(item, str) or not item.strip() or not core.is_safe_path_string(item.strip()):
+                continue
+            cand = core.strip_win_extended_drive(Path(item.strip())).expanduser().absolute()
+            if core.is_safe_local_path(cand) and core.win_fs_path(cand).is_dir() and not _is_plugin_dir(cand):
+                return cand
+
+    fallback_nonexistent: Path | None = None
+    for scalar_key in ("cwd", "workspace", "projectDir"):
+        raw_val = payload.get(scalar_key)
+        if not isinstance(raw_val, str) or not raw_val.strip() or not core.is_safe_path_string(raw_val.strip()):
+            continue
+        cand = core.strip_win_extended_drive(Path(raw_val.strip())).expanduser().absolute()
+        if not core.is_safe_local_path(cand) or _is_plugin_dir(cand):
+            continue
+        if core.win_fs_path(cand).is_dir():
+            return cand
+        if fallback_nonexistent is None:
+            fallback_nonexistent = cand
+    if fallback_nonexistent is not None:
+        return fallback_nonexistent
+
+    with contextlib.suppress(OSError, RuntimeError, ValueError):
+        cur = core.strip_win_extended_drive(Path(os.getcwd())).expanduser().absolute()
+        if core.is_safe_local_path(cur) and not _is_plugin_dir(cur):
+            return cur
+    return None
+
+
+def discover_antigravity_transcript(
+    session_id: str,
+    *,
+    artifact_dir: str = "",
+    workspace: Path | None = None,
+    gemini_home: Path | None = None,
+) -> Path | None:
+    """按 antigravity/、antigravity-ide/、antigravity-cli/ 产品目录定位会话转录文件。"""
+    candidates: list[Path] = []
+    if artifact_dir and core.is_safe_path_string(artifact_dir):
+        adir = core.strip_win_extended_drive(Path(artifact_dir)).expanduser().absolute()
+        if core.is_safe_local_path(adir):
+            candidates.extend([
+                adir / ".system_generated" / "logs" / "transcript_full.jsonl",
+                adir / ".system_generated" / "logs" / "transcript.jsonl",
+                adir / ".system_generated" / "transcript_full.jsonl",
+                adir / ".system_generated" / "transcript.jsonl",
+                adir / "transcript_full.jsonl",
+                adir / "transcript.jsonl",
+                adir.parent / "transcript.jsonl",
+            ])
+
+    if valid_session_id(session_id):
+        roots: list[Path] = []
+        if workspace is not None and core.is_safe_local_path(workspace):
+            roots.append(workspace / ".gemini")
+        if gemini_home is not None:
+            clean_gh = core.strip_win_extended_drive(Path(gemini_home)).expanduser().absolute()
+            if core.is_safe_local_path(clean_gh):
+                roots.append(clean_gh)
+        else:
+            env_gh = os.environ.get("GEMINI_HOME", "").strip()
+            if env_gh and core.is_safe_path_string(env_gh):
+                clean_env = core.strip_win_extended_drive(Path(env_gh)).expanduser().absolute()
+                if core.is_safe_local_path(clean_env):
+                    roots.append(clean_env)
+            else:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    def_gh = core.strip_win_extended_drive(Path.home() / ".gemini").expanduser().absolute()
+                    if core.is_safe_local_path(def_gh):
+                        roots.append(def_gh)
+        for g_root in roots:
+            for prod in ANTIGRAVITY_PRODUCTS:
+                p_base = g_root / prod
+                candidates.extend([
+                    p_base / "brain" / session_id / ".system_generated" / "logs" / "transcript_full.jsonl",
+                    p_base / "brain" / session_id / ".system_generated" / "logs" / "transcript.jsonl",
+                    p_base / "brain" / session_id / "transcript.jsonl",
+                    p_base / "sessions" / f"{session_id}.jsonl",
+                    p_base / "logs" / f"{session_id}.jsonl",
+                    p_base / session_id / "transcript.jsonl",
+                ])
+
+    for cand in candidates:
+        resolved = resolve_transcript_target(cand)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def resolve_payload_transcript_path(
+    payload: dict[str, Any],
+    *,
+    client: str = "",
+    workspace: Path | None = None,
+    gemini_home: Path | None = None,
+) -> Path | None:
+    """解析钩子载荷显式转录路径；缺省时对 Antigravity 自动探测 antigravity{,-ide,-cli} 会话日志目录。"""
+    tp_raw = payload.get("transcriptPath") or payload.get("transcript_path") or payload.get("transcript")
+    if isinstance(tp_raw, str) and tp_raw.strip():
+        return resolve_transcript_target(Path(tp_raw.strip()))
+    is_agy = client == "antigravity" or bool(payload.get("hookEventName") or payload.get("workspacePaths"))
+    if not is_agy:
+        return None
+    sid = _declared_session(payload) or ""
+    adir = str(payload.get("artifactDirectoryPath") or payload.get("artifact_directory_path") or "").strip()
+    if not sid and not adir:
+        return None
+    return discover_antigravity_transcript(sid, artifact_dir=adir, workspace=workspace, gemini_home=gemini_home)
+
+
+def extract_assistant_output(payload: dict[str, Any], *, client: str = "antigravity") -> str:
+    """提取 Stop 载荷中的真实助手最终输出（优先读取 finalModelOutput，拒绝已废弃的旧字段名）。"""
+    raw_final = payload.get("finalModelOutput")
+    if isinstance(raw_final, str) and raw_final.strip():
+        return raw_final.strip()
+    if isinstance(raw_final, list) and raw_final:
+        txt = _blocks_to_text(raw_final).strip()
+        if txt:
+            return txt
+    if client in ("codex", "claude"):
+        raw_snake = payload.get("last_assistant_message")
+        if isinstance(raw_snake, str) and raw_snake.strip():
+            return raw_snake.strip()
+        if isinstance(raw_snake, list) and raw_snake:
+            txt = _blocks_to_text(raw_snake).strip()
+            if txt:
+                return txt
+    tp = resolve_payload_transcript_path(payload, client=client)
+    if tp is not None:
+        sid = _declared_session(payload) or ""
+        return inspect_last_assistant_turn(tp, sid, _path_verified=True)[0]
+    return ""
 
 
 def _extract_row_step_index(row: dict[str, Any]) -> int | None:
@@ -536,19 +700,249 @@ def _card_entry_names(obj: dict[str, Any]) -> list[str]:
     return out
 
 
-def _card_fields(row: dict[str, Any]) -> tuple[str, str]:
-    val = row.get("content")
-    if not isinstance(val, str):
-        return "", ""
-    body = clean_user_text(val)
+def _parse_text_card_items(raw_content: Any) -> list[dict[str, Any]]:
+    """解析文本形态的 Q1/A1..QN/AN 提问卡答复，支持单题与多题且校验严格递增题号与非空有效答案。"""
+    if not isinstance(raw_content, str):
+        return []
+    body = clean_user_text(raw_content)
     labels = list(_CARD_LABEL_RE.finditer(body))
-    if [m[1].upper() for m in labels] not in (["A1"], ["Q1", "A1"]) or labels[0].start() != 0:
+    if not labels or labels[0].start() != 0:
+        return []
+    items: list[dict[str, Any]] = []
+    idx = 0
+    expected_num = 1
+    n_labels = len(labels)
+    while idx < n_labels:
+        kind = labels[idx].group(1).upper()
+        num = int(labels[idx].group(2), 10)
+        if num != expected_num:
+            return []
+        question = ""
+        if kind == "Q":
+            if idx + 1 >= n_labels:
+                return []
+            next_kind = labels[idx + 1].group(1).upper()
+            next_num = int(labels[idx + 1].group(2), 10)
+            if next_kind != "A" or next_num != expected_num:
+                return []
+            question = body[labels[idx].end() : labels[idx + 1].start()].strip()
+            if not question:
+                return []
+            idx += 1
+        elif kind != "A":
+            return []
+        ans_end = labels[idx + 1].start() if (idx + 1 < n_labels) else len(body)
+        answer = body[labels[idx].end() : ans_end].rstrip()
+        if not answer or answer[0].isspace() or answer.casefold() in _CARD_INCOMPLETE_TOKENS:
+            return []
+        items.append({
+            "id": f"q{expected_num}",
+            "header": "",
+            "question": question,
+            "selected": [answer],
+            "notes": "",
+        })
+        expected_num += 1
+        idx += 1
+    return items
+
+
+def _normalize_selected_list(raw_sel: Any) -> list[str]:
+    if isinstance(raw_sel, list):
+        return [str(x).strip() for x in raw_sel if x is not None and str(x).strip()]
+    if isinstance(raw_sel, str) and raw_sel.strip():
+        return [raw_sel.strip()]
+    return []
+
+
+def extract_question_card_answers(obj: dict[str, Any]) -> list[dict[str, Any]]:
+    """提取 PostToolUse 或会话流中的结构化与多题 ask_question 用户答复（完整保留全部 >=1 道题的问题、选项与备注）。"""
+    if not isinstance(obj, dict) or _card_row_failed(obj):
+        return []
+
+    q_meta_by_id: dict[str, dict[str, str]] = {}
+    q_meta_by_idx: list[dict[str, str]] = []
+    input_sources: list[Any] = [
+        obj.get("toolInput"),
+        obj.get("tool_input"),
+        obj.get("input"),
+        obj.get("askQuestion"),
+    ]
+    tc = obj.get("toolCall")
+    if isinstance(tc, dict):
+        input_sources.append(_tool_call_entry_args(tc))
+    for src in input_sources:
+        if not isinstance(src, dict):
+            continue
+        q_list = src.get("questions")
+        if isinstance(q_list, list) and not q_meta_by_idx:
+            for pos, q_item in enumerate(q_list, start=1):
+                if not isinstance(q_item, dict):
+                    continue
+                qid = str(q_item.get("id") or f"q{pos}").strip()
+                meta = {
+                    "id": qid,
+                    "header": str(q_item.get("header") or "").strip(),
+                    "question": str(q_item.get("question") or q_item.get("prompt") or "").strip(),
+                }
+                q_meta_by_idx.append(meta)
+                if qid:
+                    q_meta_by_id[qid] = meta
+
+    output_sources: list[Any] = [
+        obj.get("toolOutput"),
+        obj.get("tool_output"),
+        obj.get("toolResult"),
+        obj.get("tool_result"),
+        obj.get("toolResponse"),
+        obj.get("tool_response"),
+        obj.get("output"),
+        obj.get("result"),
+        obj,
+    ]
+    for out_src in output_sources:
+        if isinstance(out_src, str) and out_src.strip():
+            parsed_txt = _parse_text_card_items(out_src)
+            if parsed_txt:
+                return parsed_txt
+            continue
+        if not isinstance(out_src, dict):
+            continue
+        if out_src is not obj and _card_row_failed(out_src):
+            return []
+        ans_map = out_src.get("answerMap") if isinstance(out_src.get("answerMap"), dict) else {}
+        raw_answers = out_src.get("answers")
+        if isinstance(raw_answers, list) and raw_answers:
+            extracted: list[dict[str, Any]] = []
+            for idx, entry in enumerate(raw_answers):
+                if not isinstance(entry, dict) or _card_row_failed(entry):
+                    continue
+                qid = str(entry.get("id") or "").strip()
+                meta = q_meta_by_id.get(qid) or (q_meta_by_idx[idx] if idx < len(q_meta_by_idx) else {})
+                if not qid:
+                    qid = str(meta.get("id") or f"q{idx + 1}")
+                question = str(entry.get("question") or meta.get("question") or entry.get("prompt") or "").strip()
+                header = str(entry.get("header") or meta.get("header") or "").strip()
+                raw_sel = (
+                    entry.get("selected")
+                    if "selected" in entry
+                    else (entry.get("answer") if "answer" in entry else entry.get("answers"))
+                )
+                selected = _normalize_selected_list(raw_sel)
+                if not selected and qid in ans_map:
+                    selected = _normalize_selected_list(ans_map.get(qid))
+                notes = str(entry.get("notes") or entry.get("note") or entry.get("comment") or "").strip()
+                if any(s.casefold() in _CARD_INCOMPLETE_TOKENS for s in selected):
+                    continue
+                if not selected and not notes:
+                    continue
+                extracted.append({
+                    "id": qid,
+                    "header": header,
+                    "question": question,
+                    "selected": selected,
+                    "notes": notes,
+                })
+            if extracted:
+                return extracted
+
+        dict_map = raw_answers if isinstance(raw_answers, dict) else (ans_map if ans_map else None)
+        if isinstance(dict_map, dict) and dict_map:
+            extracted_map: list[dict[str, Any]] = []
+            consumed_keys: set[str] = set()
+            for idx, meta in enumerate(q_meta_by_idx):
+                match_key = next(
+                    (k for k in (meta["id"], meta["question"], meta["header"]) if k and k in dict_map),
+                    "",
+                )
+                if not match_key:
+                    continue
+                consumed_keys.add(match_key)
+                val = dict_map[match_key]
+                notes = ""
+                if isinstance(val, dict):
+                    selected = _normalize_selected_list(
+                        val.get("selected") if "selected" in val else val.get("answer")
+                    )
+                    notes = str(val.get("notes") or val.get("note") or "").strip()
+                else:
+                    selected = _normalize_selected_list(val)
+                if any(s.casefold() in _CARD_INCOMPLETE_TOKENS for s in selected) or (not selected and not notes):
+                    continue
+                extracted_map.append({
+                    "id": meta["id"] or f"q{idx + 1}",
+                    "header": meta["header"],
+                    "question": meta["question"],
+                    "selected": selected,
+                    "notes": notes,
+                })
+            for k, val in dict_map.items():
+                if not isinstance(k, str) or k in consumed_keys:
+                    continue
+                meta = q_meta_by_id.get(k, {})
+                notes = ""
+                if isinstance(val, dict):
+                    selected = _normalize_selected_list(
+                        val.get("selected") if "selected" in val else val.get("answer")
+                    )
+                    notes = str(val.get("notes") or val.get("note") or "").strip()
+                else:
+                    selected = _normalize_selected_list(val)
+                if any(s.casefold() in _CARD_INCOMPLETE_TOKENS for s in selected) or (not selected and not notes):
+                    continue
+                extracted_map.append({
+                    "id": meta.get("id") or k,
+                    "header": meta.get("header", ""),
+                    "question": meta.get("question") or k,
+                    "selected": selected,
+                    "notes": notes,
+                })
+            if extracted_map:
+                return extracted_map
+
+    return _parse_text_card_items(obj.get("content"))
+
+
+def format_question_card_answers(
+    items: list[dict[str, Any]],
+    *,
+    include_single_question: bool = True,
+) -> str:
+    """将结构化提问卡答复列表格式化为可持久化的完整多题记录文本。"""
+    if not items:
+        return ""
+    if len(items) == 1 and not include_single_question and not items[0].get("notes"):
+        sel = "；".join(s for s in items[0].get("selected", []) if s)
+        return f"【提问卡选择】\nA1: {sel}" if sel else ""
+    lines = ["【提问卡选择】"]
+    for idx, item in enumerate(items, start=1):
+        hdr = str(item.get("header") or "").strip()
+        q_txt = str(item.get("question") or "").strip()
+        if hdr and q_txt and hdr not in q_txt:
+            lines.append(f"Q{idx} [{hdr}]: {q_txt}")
+        elif q_txt or hdr:
+            lines.append(f"Q{idx}: {q_txt or hdr}")
+        sel_txt = "；".join(s for s in item.get("selected", []) if s)
+        notes_txt = str(item.get("notes") or "").strip()
+        if sel_txt and notes_txt:
+            lines.append(f"A{idx}: {sel_txt}（备注：{notes_txt}）")
+        elif sel_txt:
+            lines.append(f"A{idx}: {sel_txt}")
+        elif notes_txt:
+            lines.append(f"A{idx}: 备注：{notes_txt}")
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def _card_fields(row: dict[str, Any]) -> tuple[str, str]:
+    items = extract_question_card_answers(row)
+    if not items:
         return "", ""
-    answer = body[labels[-1].end():].rstrip()
-    if not answer or answer[0].isspace() or answer.casefold() in _CARD_INCOMPLETE_TOKENS:
-        return "", ""
-    question = body[labels[0].end():labels[-1].start()].strip() if len(labels) == 2 else ""
-    return ("", "") if len(labels) == 2 and not question else (answer, question)
+    if len(items) == 1 and not items[0].get("notes"):
+        sel = "；".join(s for s in items[0].get("selected", []) if s)
+        return sel, str(items[0].get("question") or "")
+    formatted = format_question_card_answers(items, include_single_question=True)
+    body = formatted.removeprefix("【提问卡选择】\n")
+    return body, ""
 
 
 def _observe_question_card(
@@ -564,6 +958,15 @@ def _observe_question_card(
     tag = raw_kind.removeprefix("cortex_step_type_")
     if tag == "system_message":
         return "", pending if pending and pending[1] else None
+    entry_names = [n for n in _card_entry_names(row) if n]
+    if (
+        entry_names
+        and all(n in _QUESTION_CARD_NAMES for n in entry_names)
+        and any(k in row for k in ("toolOutput", "tool_output", "toolResponse", "tool_response", "toolResult", "tool_result"))
+    ):
+        direct_items = extract_question_card_answers(row)
+        if direct_items:
+            return format_question_card_answers(direct_items, include_single_question=True), None
     prev_pending = pending
     if tag != "generic":
         if (
@@ -638,8 +1041,10 @@ def _observe_question_card(
     states = {str(r[k]).casefold() for r in parts_g for k in ("status", "state") if k in r}
     if states != {"done"} or any(_card_row_failed(r) for r in parts_g):
         return "", None
-    ans, _ = _card_fields(row)
-    return (f"【提问卡选择】\nA1: {ans}" if ans else ""), None
+    items = extract_question_card_answers(row)
+    if not items:
+        return "", None
+    return format_question_card_answers(items, include_single_question=False), None
 
 
 def _agy_user_body(row: dict[str, Any], session_id: str | frozenset[str] = "") -> str:
@@ -732,6 +1137,10 @@ def _declared_session(row: dict[str, Any]) -> str | None:
             if not isinstance(meta_id, str) or meta_id.strip() != meta_id or (sid and meta_id != sid):
                 return None
             sid = meta_id
+    if not sid:
+        traj = row.get("trajectoryId")
+        if isinstance(traj, str) and traj and traj.strip() == traj:
+            sid = traj
     return sid
 
 
@@ -1633,40 +2042,6 @@ def _row_dispatches_tool(row: dict[str, Any]) -> bool:
     return False
 
 
-def _extract_checklist_statuses(row: dict[str, Any]) -> list[str] | None:
-    """提取单条转录记录中 update_steps 清单工具调用的最新条目状态列表（复用单源 _row_tool_calls）。"""
-    latest_statuses: list[str] | None = None
-    for tn, raw_args in _row_tool_calls(row):
-        if tn != "update_steps" or not isinstance(raw_args, dict):
-            continue
-        steps = raw_args.get("steps")
-        if not isinstance(steps, list) or not steps:
-            continue
-        statuses = [
-            str(item.get("status") or "").strip().lower()
-            for item in steps
-            if isinstance(item, dict) and str(item.get("status") or "").strip()
-        ]
-        if statuses:
-            latest_statuses = statuses
-    return latest_statuses
-
-
-_PLAN_ENTER_TOOLS = frozenset({"enter_plan_mode", "enterplanmode"})
-_PLAN_EXIT_TOOLS = frozenset({"exit_plan_mode", "exitplanmode"})
-_WORKSPACE_WRITE_TOOLS = frozenset({
-    "write_file",
-    "edit_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "apply_patch",
-    "patch",
-    "write",
-    "edit",
-    "multiedit",
-})
-
-
 def _tool_call_entry_args(tc: Any) -> Any:
     """提取工具调用条目的参数负载（兼容 dict 与 JSON 字符串）。"""
     if not isinstance(tc, dict):
@@ -1684,104 +2059,6 @@ def _tool_call_entry_args(tc: Any) -> Any:
         except ValueError:
             return None
     return raw_args
-
-
-def _is_ephemeral_plan_file_target(raw_args: Any) -> bool:
-    """判定文件写入调用目标是否为 Antigravity 侧边栏、会话草稿或 Claude Code 会话级临时计划文件。"""
-    if not isinstance(raw_args, dict):
-        return False
-    for key in ("Path", "path", "file_path", "target_file", "TargetFile"):
-        val = raw_args.get(key)
-        if not isinstance(val, str) or not val.strip():
-            continue
-        norm = val.strip().replace("\\", "/").lower()
-        if ".." in norm.split("/"):
-            continue
-        base = norm.rsplit("/", 1)[-1]
-        is_plan_basename = (
-            base in ("implementation_plan.md", "plan.md")
-            or base.startswith("plan_")
-            or base.endswith("_plan.md")
-        )
-        if "/.gemini/antigravity/brain/" in norm or norm.startswith(".gemini/antigravity/brain/"):
-            if is_plan_basename or base == "task.md":
-                return True
-            after_brain = norm.split(".gemini/antigravity/brain/", 1)[1]
-            brain_parts = [p for p in after_brain.split("/") if p]
-            if len(brain_parts) >= 3 and brain_parts[1] == "scratch":
-                return True
-        if ("/.claude/plans/" in norm or norm.startswith(".claude/plans/")) and base.endswith(".md"):
-            return True
-    return False
-
-
-def _row_tool_calls(row: dict[str, Any]) -> list[tuple[str, Any]]:
-    """提取单条转录记录中所有工具调用的 (归一化名称, 参数对象) 列表。"""
-    kind = str(row.get("type") or "").casefold()
-    if kind.startswith("api-request"):
-        return []
-    candidates: list[Any] = []
-    for key in ("tool_calls", "toolCalls"):
-        val = row.get(key)
-        if isinstance(val, list):
-            candidates.extend(val)
-    pr = row.get("plannerResponse")
-    if isinstance(pr, dict):
-        for key in ("tool_calls", "toolCalls"):
-            val = pr.get(key)
-            if isinstance(val, list):
-                candidates.extend(val)
-        if isinstance(pr.get("toolCall"), dict):
-            candidates.append(pr["toolCall"])
-    if isinstance(row.get("toolCall"), dict):
-        candidates.append(row["toolCall"])
-    if kind in ("tool_call", "cortex_step_type_tool_call"):
-        candidates.append(row)
-    elif kind == "response_item":
-        pay = row.get("payload")
-        if isinstance(pay, dict) and str(pay.get("type") or "").lower() in (
-            "function_call",
-            "custom_tool_call",
-            "local_shell_call",
-            "web_search_call",
-        ):
-            candidates.append(pay)
-    msg = row.get("message")
-    if isinstance(msg, dict):
-        for key in ("tool_calls", "toolCalls"):
-            val = msg.get(key)
-            if isinstance(val, list):
-                candidates.extend(val)
-        if isinstance(msg.get("toolCall"), dict):
-            candidates.append(msg["toolCall"])
-        content = msg.get("content")
-        if isinstance(content, list):
-            for blk in content:
-                if isinstance(blk, dict) and str(blk.get("type") or "").lower() in ("tool_use", "server_tool_use"):
-                    candidates.append(blk)
-    calls: list[tuple[str, Any]] = []
-    for tc in candidates:
-        nm = _tool_call_entry_name(tc).casefold()
-        if nm:
-            calls.append((nm.rsplit(":", 1)[-1].rsplit(".", 1)[-1], _tool_call_entry_args(tc)))
-    return calls
-
-
-def _row_has_plan_marker(row: dict[str, Any]) -> bool:
-    """判定转录行是否处于原生规划模式（含 /plan、<PLAN> 与 Claude permissionMode==plan）。"""
-    if str(row.get("permissionMode") or "").strip().casefold() == "plan":
-        return True
-    ui = row.get("userInput") if isinstance(row.get("userInput"), dict) else row
-    raw_source = ui.get("items") or ui.get("content") or ui.get("text")
-    if not raw_source and ui is not row:
-        raw_source = row.get("items") or row.get("content") or row.get("text")
-    if not raw_source and isinstance(row.get("message"), dict):
-        raw_source = row["message"].get("content") or row["message"].get("text")
-    if not raw_source and isinstance(row.get("payload"), dict):
-        raw_source = row["payload"].get("content") or row["payload"].get("message")
-    raw_text = _all_raw_text(raw_source)
-    low = raw_text.casefold()
-    return "<plan>" in low or bool(re.search(r"(?:^|[\s>])/plan(?:\s|$|<)", low))
 
 
 def _boundary_digest(fp: Any, end: int) -> str:
@@ -1839,7 +2116,7 @@ def inspect_turn_activity(
     *,
     _path_verified: bool = False,
 ) -> dict[str, Any]:
-    """单遍增量统计本会话用户轮次、工具步数、单步上下文 token、清单状态、规划只读态、CHECKPOINT 与 [plan review] 步号。"""
+    """单遍增量统计本会话用户轮次、工具步数、单步上下文 token 与最新 CHECKPOINT 压缩步号。"""
     empty: dict[str, Any] = {
         "user_turn_count": 0,
         "substantive_user_turns": 0,
@@ -1847,15 +2124,7 @@ def inspect_turn_activity(
         "total_tool_steps": 0,
         "checkpoint_count": 0,
         "latest_context_tokens": 0,
-        "latest_plan_review_step": -1,
         "latest_checkpoint_step": -1,
-        "checklist_seen_in_turn": False,
-        "checklist_in_progress": False,
-        "checklist_completed_seq": -1,
-        "plan_mode_requested": False,
-        "turn_has_write_or_exit": False,
-        "turn_is_readonly_plan": False,
-        "turn_launched_async_orchestration": False,
         "file_size": 0,
         "scan_offset": 0,
         "last_user_digest": "",
@@ -1881,14 +2150,7 @@ def inspect_turn_activity(
     total_tool_steps = 0
     checkpoint_count = 0
     latest_context_tokens = 0
-    latest_plan_review_step = -1
     latest_checkpoint_step = -1
-    checklist_seen_in_turn = False
-    checklist_in_progress = False
-    checklist_completed_seq = -1
-    plan_mode_requested = False
-    turn_has_write_or_exit = False
-    turn_launched_async_orchestration = False
     frames = _UserFrames(session_id)
     file_id = hashlib.sha256(
         os.fsencode(os.path.normcase(str(target)))
@@ -1900,7 +2162,7 @@ def inspect_turn_activity(
 
     if isinstance(prev_cursor, dict):
         prev_off = prev_cursor.get("scan_offset")
-        has_v652_keys = all(
+        has_cursor_keys = all(
             k in prev_cursor
             for k in ("total_tool_steps", "checkpoint_count", "latest_context_tokens", "seen_user_step_keys")
         )
@@ -1928,7 +2190,7 @@ def inspect_turn_activity(
                     return empty
             reset = bool(prev_off and not valid)
         if valid and (
-            not has_v652_keys
+            not has_cursor_keys
             or (prev_cursor.get("pending_card") and not isinstance(prev_cursor.get("pending_card_session"), str))
         ):
             valid = False
@@ -1940,14 +2202,7 @@ def inspect_turn_activity(
             total_tool_steps = int(prev_cursor.get("total_tool_steps", 0))
             checkpoint_count = int(prev_cursor.get("checkpoint_count", 0))
             latest_context_tokens = int(prev_cursor.get("latest_context_tokens", 0))
-            latest_plan_review_step = int(prev_cursor.get("latest_plan_review_step", -1))
             latest_checkpoint_step = int(prev_cursor.get("latest_checkpoint_step", -1))
-            checklist_seen_in_turn = bool(prev_cursor.get("checklist_seen_in_turn", False))
-            checklist_in_progress = bool(prev_cursor.get("checklist_in_progress", False))
-            checklist_completed_seq = int(prev_cursor.get("checklist_completed_seq", -1))
-            plan_mode_requested = bool(prev_cursor.get("plan_mode_requested", False))
-            turn_has_write_or_exit = bool(prev_cursor.get("turn_has_write_or_exit", False))
-            turn_launched_async_orchestration = bool(prev_cursor.get("turn_launched_async_orchestration", False))
             frames.last_digest = str(prev_cursor.get("last_user_digest") or "")
             raw_seen = prev_cursor.get("seen_user_step_keys")
             if isinstance(raw_seen, list):
@@ -1972,15 +2227,7 @@ def inspect_turn_activity(
                     "total_tool_steps": total_tool_steps,
                     "checkpoint_count": checkpoint_count,
                     "latest_context_tokens": latest_context_tokens,
-                    "latest_plan_review_step": latest_plan_review_step,
                     "latest_checkpoint_step": latest_checkpoint_step,
-                    "checklist_seen_in_turn": checklist_seen_in_turn,
-                    "checklist_in_progress": checklist_in_progress,
-                    "checklist_completed_seq": checklist_completed_seq,
-                    "plan_mode_requested": plan_mode_requested,
-                    "turn_has_write_or_exit": turn_has_write_or_exit,
-                    "turn_is_readonly_plan": bool(plan_mode_requested and not turn_has_write_or_exit),
-                    "turn_launched_async_orchestration": turn_launched_async_orchestration,
                     "file_size": file_size,
                     "scan_offset": start_offset,
                     "last_user_digest": frames.last_digest,
@@ -2010,8 +2257,7 @@ def inspect_turn_activity(
                 row, raw_utext, card_ans = frames.consume(raw_line)
                 if row is None:
                     continue
-                kind_raw = str(row.get("type") or "").strip()
-                kind_u = kind_raw.upper()
+                kind_u = str(row.get("type") or "").strip().upper()
                 if kind_u in ("CHECKPOINT", "CORTEX_STEP_TYPE_CHECKPOINT"):
                     try:
                         cp_step = int(row.get("step_index", -1))
@@ -2030,75 +2276,13 @@ def inspect_turn_activity(
                     user_turn_count += 1
                     if card_ans or not is_low_signal_ping(utext):
                         substantive_user_turns += 1
-                    perm_u = str(row.get("permissionMode") or "").strip().casefold()
-                    if not card_ans and _row_has_plan_marker(row):
-                        plan_mode_requested = True
-                    elif perm_u in ("default", "acceptedits", "bypasspermissions", "dontask"):
-                        plan_mode_requested = False
                     turn_tool_steps = 0
-                    turn_has_write_or_exit = False
-                    turn_launched_async_orchestration = False
-                    latest_plan_review_step = -1
-                    checklist_seen_in_turn = False
-                    checklist_in_progress = False
-                    checklist_completed_seq = -1
                     continue
                 if kind_u in ("SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"):
-                    if _is_reactive_wakeup_row(row):
-                        continue
-                    sys_content = str(row.get("content") or "")
-                    sys_low = sys_content.casefold()
-                    if "plan mode is off" in sys_low:
-                        plan_mode_requested = False
-                    elif "plan mode is on" in sys_low or "<plan_execute_protocol>" in sys_low:
-                        plan_mode_requested = True
-                    if "[plan review]" in sys_content:
-                        try:
-                            step = int(row.get("step_index", line_end))
-                        except (TypeError, ValueError):
-                            step = line_end
-                        if step > latest_plan_review_step:
-                            latest_plan_review_step = step
                     continue
-                perm_mode = str(row.get("permissionMode") or "").strip().casefold()
-                if perm_mode == "plan":
-                    plan_mode_requested = True
-                elif perm_mode in ("default", "acceptedits", "bypasspermissions", "dontask"):
-                    plan_mode_requested = False
-                dispatches_tool = _row_dispatches_tool(row)
-                if dispatches_tool:
+                if _row_dispatches_tool(row):
                     turn_tool_steps += 1
                     total_tool_steps += 1
-                tool_calls = _row_tool_calls(row)
-                if tool_calls:
-                    for tn, targs in tool_calls:
-                        if tn in _PLAN_EXIT_TOOLS:
-                            turn_has_write_or_exit = True
-                            plan_mode_requested = False
-                        elif tn in _WORKSPACE_WRITE_TOOLS:
-                            if not _is_ephemeral_plan_file_target(targs):
-                                turn_has_write_or_exit = True
-                                plan_mode_requested = False
-                        elif tn in _PLAN_ENTER_TOOLS:
-                            plan_mode_requested = True
-                            turn_has_write_or_exit = False
-                        elif tn in ("swarm_wait", "run_workflow", "schedule", "invoke_subagent", "send_message"):
-                            turn_launched_async_orchestration = True
-                        elif tn == "swarm":
-                            action = str(targs.get("action") or "").strip().casefold() if isinstance(targs, dict) else ""
-                            if action == "add":
-                                turn_launched_async_orchestration = True
-                            elif action == "kill":
-                                turn_launched_async_orchestration = False
-                statuses = _extract_checklist_statuses(row)
-                if statuses is not None:
-                    checklist_seen_in_turn = True
-                    if any(s in ("pending", "in_progress") for s in statuses):
-                        checklist_in_progress = True
-                        checklist_completed_seq = -1
-                    elif all(s in ("done", "skipped", "failed") for s in statuses):
-                        checklist_in_progress = False
-                        checklist_completed_seq = line_end
             if not is_zst:
                 boundary = _boundary_digest(ctx_mgr, scan_offset)
     except OSError:
@@ -2110,15 +2294,7 @@ def inspect_turn_activity(
         "total_tool_steps": total_tool_steps,
         "checkpoint_count": checkpoint_count,
         "latest_context_tokens": latest_context_tokens,
-        "latest_plan_review_step": latest_plan_review_step,
         "latest_checkpoint_step": latest_checkpoint_step,
-        "checklist_seen_in_turn": checklist_seen_in_turn,
-        "checklist_in_progress": checklist_in_progress,
-        "checklist_completed_seq": checklist_completed_seq,
-        "plan_mode_requested": plan_mode_requested,
-        "turn_has_write_or_exit": turn_has_write_or_exit,
-        "turn_is_readonly_plan": bool(plan_mode_requested and not turn_has_write_or_exit),
-        "turn_launched_async_orchestration": turn_launched_async_orchestration,
         "file_size": file_size,
         "scan_offset": scan_offset,
         "last_user_digest": frames.last_digest,
@@ -2129,49 +2305,6 @@ def inspect_turn_activity(
         "cursor_reset": reset,
         **identity,
     }
-
-
-def latest_user_turn_offset(path: Path, session_id: str = "", *, _path_verified: bool = False) -> int:
-    """扫描转录尾部最近一条非旁路用户输入或异步唤醒记录的字节偏移（未命中返回 -1）。"""
-    target = resolve_transcript_target(Path(path) if path else None, verified=_path_verified)
-    if target is None:
-        return -1
-    fs_target = core.win_fs_path(target)
-    latest_offset = -1
-    seen: dict[str, None] = {}
-    try:
-        if _is_zstd_transcript(target):
-            line_iter: Iterator[tuple[int, int, bytes, bool]] = _iter_zstd_lf_lines(
-                target, tail_bytes=_AGY_OBLIGATION_TAIL_BYTES
-            )
-            ctx_mgr: Any = contextlib.nullcontext()
-        else:
-            size = fs_target.stat().st_size
-            start = max(0, size - _AGY_OBLIGATION_TAIL_BYTES)
-            fp = fs_target.open("rb")
-            ctx_mgr = fp
-            if start > 0:
-                fp.seek(start - 1)
-                fp.readline()
-            line_iter = core.iter_jsonl_lf_lines(fp, start_offset=fp.tell())
-        with ctx_mgr:
-            for line_start, _line_end, raw_line, _complete in line_iter:
-                if not raw_line.strip():
-                    continue
-                try:
-                    row = json.loads(raw_line.decode("utf-8", errors="replace"))
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(row, dict) or not _same_session(row, session_id) or _is_auxiliary_row(row, include_host_steps=False):
-                    continue
-                text = _record_user_text(row, session_id)
-                if text and _repeated_step(row, _turn_digest(row, text), seen):
-                    continue
-                if text or _is_reactive_wakeup_row(row):
-                    latest_offset = line_start
-    except OSError:
-        return -1
-    return latest_offset
 
 
 def inspect_last_assistant_turn(path: Path, session_id: str = "", *, _path_verified: bool = False) -> tuple[str, bool, bool, bool]:
@@ -2347,161 +2480,3 @@ def _all_raw_text(content: Any) -> str:
                     break
     return "\n".join(parts)
 
-
-def _tool_call_entry_name(entry: Any) -> str:
-    if not isinstance(entry, dict):
-        return ""
-    for key in ("name", "tool_name", "toolName", "tool"):
-        val = entry.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    fn = entry.get("function")
-    if isinstance(fn, dict):
-        val = fn.get("name")
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return ""
-
-
-_GRILL_ME_META_RE = re.compile(
-    r"<ADDITIONAL_METADATA\b[^>]*>(?:(?!</ADDITIONAL_METADATA>)[\s\S])*?"
-    r"<GRILL_ME\b[^>]*>(?:\s*(?!(?:off|false|0|no|disabled)\s*</GRILL_ME\b)[\s\S]*?</GRILL_ME\s*>)?",
-    re.I,
-)
-_GRILL_ME_OFF_META_RE = re.compile(
-    r"<GRILL_ME\b[^>]*>\s*(?:off|false|0|no|disabled)\s*</GRILL_ME\s*>",
-    re.I,
-)
-_GRILL_ME_FIRST_LINE_RE = re.compile(r"^[ \t]*(?:/[A-Za-z0-9_.-]+[ \t]+)*/grill-me(?:[ \t]|$)", re.I)
-_DELEGATED_MODE_META_RE = re.compile(
-    r"(?:<ADDITIONAL_METADATA\b[^>]*>(?:(?!</ADDITIONAL_METADATA>)[\s\S])*?<(?:TEAMWORK|BOOST|SWARM)\b[^>]*>"
-    r"|native_swarm[\\/]SKILL\.md)",
-    re.I,
-)
-_DELEGATED_MODE_FIRST_LINE_RE = re.compile(
-    r"^[ \t]*(?:/[A-Za-z0-9_.-]+[ \t]+)*/(?:teamwork|boost|swarm)(?:[ \t]|$)",
-    re.I,
-)
-_ORCHESTRATION_OR_HANDOFF_TOOLS = frozenset({
-    "swarm",
-    "swarm_wait",
-    "post_message",
-    "run_workflow",
-    "exit_plan_mode",
-    "exitplanmode",
-})
-
-
-def _detect_agy_grill_and_delegated(raw_text: str) -> tuple[bool, bool]:
-    """仅识别宿主在 <USER_REQUEST> 外层注入的激活态 <GRILL_ME> 或用户输入首行显式 /grill-me 命令。"""
-    norm = _AGY_SYSTEM_WRAPPER_RE.sub("", raw_text.replace("\r\n", "\n").replace("\r", "\n")).strip()
-    m_req = _USER_REQ_SPLIT_RE.match(norm)
-    if m_req and _is_single_user_request_envelope(m_req.group(2)):
-        host_meta = m_req.group(1) + "\n" + m_req.group(3)
-        user_body = m_req.group(2)
-        if user_body.startswith("\n"):
-            user_body = user_body[1:]
-    else:
-        host_meta = "\n".join(
-            m.group(0)
-            for m in re.finditer(
-                r"(?m)^[ \t]*<ADDITIONAL_METADATA\b[^>]*>[\s\S]*?</ADDITIONAL_METADATA\s*>",
-                norm,
-                re.I,
-            )
-        )
-        user_body = norm
-    first_line = user_body.split("\n", 1)[0]
-    has_meta_grill = bool(_GRILL_ME_META_RE.search(host_meta) and not _GRILL_ME_OFF_META_RE.search(host_meta))
-    has_slash_grill = bool(_GRILL_ME_FIRST_LINE_RE.match(first_line))
-    has_delegated = bool(
-        _DELEGATED_MODE_META_RE.search(host_meta)
-        or "native_swarm/skill.md" in norm.replace("\\", "/").casefold()
-        or _DELEGATED_MODE_FIRST_LINE_RE.match(first_line)
-    )
-    return (has_meta_grill or has_slash_grill), has_delegated
-
-
-def inspect_agy_question_obligation(path: Path, session_id: str = "", *, _path_verified: bool = False) -> tuple[bool, bool, int]:
-    """扫描 Antigravity 转录尾部，返回 (turn_has_grill_me, turn_called_ask_question, latest_user_offset)。"""
-    target = resolve_transcript_target(Path(path) if path else None, verified=_path_verified)
-    if target is None:
-        return False, False, -1
-    fs_target = core.win_fs_path(target)
-    turn_has_grill_me = False
-    turn_has_delegated_mode = False
-    turn_called_ask_question = False
-    latest_user_offset = -1
-    seen: dict[str, None] = {}
-    try:
-        if _is_zstd_transcript(target):
-            line_iter: Iterator[tuple[int, int, bytes, bool]] = _iter_zstd_lf_lines(
-                target, tail_bytes=_AGY_OBLIGATION_TAIL_BYTES
-            )
-            ctx_mgr: Any = contextlib.nullcontext()
-        else:
-            size = fs_target.stat().st_size
-            start = max(0, size - _AGY_OBLIGATION_TAIL_BYTES)
-            fp = fs_target.open("rb")
-            ctx_mgr = fp
-            if start > 0:
-                fp.seek(start - 1)
-                fp.readline()
-            line_iter = core.iter_jsonl_lf_lines(fp, start_offset=fp.tell())
-        with ctx_mgr:
-            for line_start, _line_end, raw_line, _complete in line_iter:
-                if not raw_line.strip():
-                    continue
-                try:
-                    row = json.loads(raw_line.decode("utf-8", errors="replace"))
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(row, dict) or not _same_session(row, session_id):
-                    continue
-                if _is_auxiliary_row(row, include_host_steps=False):
-                    continue
-                if _is_reactive_wakeup_row(row):
-                    latest_user_offset = line_start
-                    turn_has_grill_me = False
-                    turn_has_delegated_mode = False
-                    turn_called_ask_question = False
-                    continue
-                kind = str(row.get("type") or "").casefold()
-                if kind in ("cortex_step_type_user_input", "user_input"):
-                    raw_text = _agy_user_body(row, session_id)
-                    if not raw_text or _AGENT_RECEIPT_RE.match(raw_text):
-                        continue
-                    cleaned = clean_user_text(raw_text)
-                    has_grill_tag, has_delegated_tag = _detect_agy_grill_and_delegated(raw_text)
-                    if cleaned or has_grill_tag:
-                        if _repeated_step(row, _turn_digest(row, cleaned or raw_text), seen):
-                            continue
-                        latest_user_offset = line_start
-                        turn_has_grill_me = has_grill_tag and not bool(_GRILL_ME_END_RE.search(cleaned))
-                        turn_has_delegated_mode = has_delegated_tag
-                        turn_called_ask_question = False
-                        continue
-                if _is_auxiliary_row(row, include_host_steps=True):
-                    continue
-                row_calls = _row_tool_calls(row)
-                if any(tn == "ask_question" for tn, _args in row_calls) or (
-                    kind in ("ask_question", "cortex_step_type_ask_question") or isinstance(row.get("askQuestion"), dict)
-                ):
-                    turn_called_ask_question = True
-                if turn_has_grill_me and row_calls:
-                    for tn, targs in row_calls:
-                        if tn in _ORCHESTRATION_OR_HANDOFF_TOOLS:
-                            turn_has_grill_me = False
-                            break
-                        if tn == "invoke_subagent":
-                            sub_type = (
-                                str(targs.get("TypeName") or "").strip().casefold()
-                                if isinstance(targs, dict)
-                                else ""
-                            )
-                            if turn_has_delegated_mode or sub_type in ("teamwork", "project_orchestrator"):
-                                turn_has_grill_me = False
-                                break
-    except OSError:
-        return False, False, -1
-    return turn_has_grill_me, turn_called_ask_question, latest_user_offset

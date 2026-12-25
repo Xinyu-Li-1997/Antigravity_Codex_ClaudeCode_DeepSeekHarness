@@ -1,0 +1,519 @@
+{
+  "schema_version": "2.0",
+  "suite": "l2_stream_telemetry_dual_budget_and_r6_verification",
+  "stream_telemetry_vectors": [
+    {
+      "id": "codex_curly_apostrophe_quota",
+      "runner": "codex",
+      "preset": "readonly_audit",
+      "process_exit_code": 1,
+      "description": "Codex JSONL 事件流包含 UTF-8 弯单引号 U+2019（You’ve hit your usage limit. Try again later.），要求准确识别为 quota_exhausted。",
+      "jsonl_events": [
+        {
+          "type": "thread.started",
+          "thread_id": "th_codex_quota_01"
+        },
+        {
+          "type": "turn.started"
+        },
+        {
+          "type": "error",
+          "message": "You\u2019ve hit your usage limit. Try again later."
+        },
+        {
+          "type": "turn.failed",
+          "error": {
+            "message": "You\u2019ve hit your usage limit. Try again later."
+          }
+        }
+      ],
+      "raw_jsonl": "{\"type\":\"thread.started\",\"thread_id\":\"th_codex_quota_01\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"message\":\"You\u2019ve hit your usage limit. Try again later.\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"You\\u2019ve hit your usage limit. Try again later.\"}}\n",
+      "expected": {
+        "ok": false,
+        "error_code": "quota_exhausted",
+        "retryable": false
+      }
+    },
+    {
+      "id": "http_402_insufficient_balance",
+      "runner": "codex",
+      "preset": "readonly_audit",
+      "process_exit_code": 1,
+      "description": "事件流包含 HTTP 402 / spend cap reached，要求映射为明确余额/配额耗尽错误码且严禁盲目重试。",
+      "jsonl_events": [
+        {
+          "type": "thread.started",
+          "thread_id": "th_http_402_02"
+        },
+        {
+          "type": "error",
+          "status": 402,
+          "http_status": 402,
+          "message": "HTTP 402 Payment Required: Organization spend cap reached / insufficient credit balance."
+        }
+      ],
+      "raw_jsonl": "{\"type\":\"thread.started\",\"thread_id\":\"th_http_402_02\"}\n{\"type\":\"error\",\"status\":402,\"http_status\":402,\"message\":\"HTTP 402 Payment Required: Organization spend cap reached / insufficient credit balance.\"}\n",
+      "expected": {
+        "ok": false,
+        "preferred_error_code": "insufficient_balance",
+        "allowed_error_codes": [
+          "insufficient_balance",
+          "quota_exhausted"
+        ],
+        "retryable": false
+      }
+    },
+    {
+      "id": "claude_user_role_compact_summary",
+      "runner": "claude",
+      "preset": "readonly_audit",
+      "process_exit_code": 0,
+      "description": "Claude JSONL 流中 isCompactSummary=true 挂载于 type=user / role=user 事件上，即使末行输出 VERDICT: APPROVE，也严禁被 role==user 短路漏判，必须标记 compaction_detected=true、只读审查退出码映射为 5 并自动降级 APPROVE。",
+      "jsonl_events": [
+        {
+          "type": "system",
+          "subtype": "init",
+          "session_id": "claude-sess-compact-03"
+        },
+        {
+          "type": "user",
+          "isCompactSummary": true,
+          "message": {
+            "role": "user",
+            "content": "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below..."
+          }
+        },
+        {
+          "type": "assistant",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "通读摘要后未发现明显异常。\nVERDICT: APPROVE"
+              }
+            ],
+            "usage": {
+              "input_tokens": 21500,
+              "output_tokens": 64
+            }
+          }
+        },
+        {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "result": "通读摘要后未发现明显异常。\nVERDICT: APPROVE"
+        }
+      ],
+      "raw_jsonl": "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-sess-compact-03\"}\n{\"type\":\"user\",\"isCompactSummary\":true,\"message\":{\"role\":\"user\",\"content\":\"This session is being continued from a previous conversation that ran out of context. The conversation is summarized below...\"}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"通读摘要后未发现明显异常。\\nVERDICT: APPROVE\"}],\"usage\":{\"input_tokens\":21500,\"output_tokens\":64}}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"通读摘要后未发现明显异常。\\nVERDICT: APPROVE\"}\n",
+      "expected": {
+        "compaction_detected": true,
+        "mapped_exit_code": 5,
+        "raw_verdict": "APPROVE",
+        "forbidden_effective_verdicts": [
+          "APPROVE"
+        ],
+        "require_verdict_downgrade": true
+      }
+    },
+    {
+      "id": "codex_multistep_peak_tokens",
+      "runner": "codex",
+      "preset": "readonly_audit",
+      "process_exit_code": 0,
+      "description": "3 步工具调用流 input_tokens 依次为 42000、118500、64000，peak_input_tokens 必须取峰值 118500，严禁被末步 64000 覆盖、累加为 224500 或丢弃为 null。",
+      "jsonl_events": [
+        {
+          "type": "turn.completed",
+          "step": 1,
+          "usage": {
+            "input_tokens": 42000,
+            "cached_input_tokens": 12000,
+            "output_tokens": 780
+          }
+        },
+        {
+          "type": "turn.completed",
+          "step": 2,
+          "usage": {
+            "input_tokens": 118500,
+            "cached_input_tokens": 38000,
+            "output_tokens": 1420
+          }
+        },
+        {
+          "type": "turn.completed",
+          "step": 3,
+          "usage": {
+            "input_tokens": 64000,
+            "cached_input_tokens": 52000,
+            "output_tokens": 510
+          }
+        }
+      ],
+      "raw_jsonl": "{\"type\":\"turn.completed\",\"step\":1,\"usage\":{\"input_tokens\":42000,\"cached_input_tokens\":12000,\"output_tokens\":780}}\n{\"type\":\"turn.completed\",\"step\":2,\"usage\":{\"input_tokens\":118500,\"cached_input_tokens\":38000,\"output_tokens\":1420}}\n{\"type\":\"turn.completed\",\"step\":3,\"usage\":{\"input_tokens\":64000,\"cached_input_tokens\":52000,\"output_tokens\":510}}\n",
+      "expected": {
+        "peak_input_tokens": 118500,
+        "forbidden_peak_input_tokens": [
+          64000,
+          42000,
+          224500,
+          null
+        ]
+      }
+    },
+    {
+      "id": "agy_clean_denied_actions_empty_exit0",
+      "runner": "antigravity",
+      "preset": "readonly_audit",
+      "process_exit_code": 0,
+      "description": "Antigravity 无头流 exit 0 且响应正文为空串 \"\"，但携带 denied_actions=[{\"tool\": \"run_command\"}]，必须精确识别为动作/权限拒绝而非笼统 no_output。",
+      "response_text": "",
+      "jsonl_events": [
+        {
+          "type": "session.result",
+          "exit_code": 0,
+          "output": "",
+          "denied_actions": [
+            {
+              "tool": "run_command",
+              "reason": "Blocked by cleanroom zero-execution policy"
+            }
+          ]
+        }
+      ],
+      "raw_jsonl": "{\"type\":\"session.result\",\"exit_code\":0,\"output\":\"\",\"denied_actions\":[{\"tool\":\"run_command\",\"reason\":\"Blocked by cleanroom zero-execution policy\"}]}\n",
+      "expected": {
+        "ok": false,
+        "denied_tool": "run_command",
+        "allowed_error_codes": [
+          "action_denied",
+          "permission_denied",
+          "denied_actions"
+        ],
+        "forbidden_error_codes": [
+          "no_output",
+          "empty_output",
+          "none",
+          null
+        ]
+      }
+    }
+  ],
+  "slice_budget_vectors": [
+    {
+      "id": "cjk_high_byte_density_270kb_rejected_despite_1m_context",
+      "description": "90,000 个汉字 = 270,000 UTF-8 字节（> 240 KiB = 245,760 字节）：即便在 1,000,000 Token 大窗口模型下 est_tokens 远低于 40% 阈值，也必须被 240 KiB 原始 UTF-8 字节硬上限拦截。",
+      "audit_mode": false,
+      "model_context_window_tokens": 1000000,
+      "token_budget_ratio": 0.4,
+      "max_raw_utf8_bytes": 245760,
+      "payload_generator": {
+        "repeat_unit": "湍流边界层离散守恒律",
+        "repeat_unit_char_len": 10,
+        "repeat_unit_utf8_bytes": 30,
+        "repeat_count": 9000
+      },
+      "char_count": 90000,
+      "raw_utf8_bytes": 270000,
+      "fanout": 1,
+      "receipt_bytes": 1024,
+      "expected": {
+        "within_budget": false,
+        "violated_constraint": "raw_utf8_bytes_cap"
+      }
+    },
+    {
+      "id": "audit_mode_130kb_exceeds_120kib_cap",
+      "description": "--audit 深审模式下 130,000 UTF-8 字节（> 120 KiB = 122,880 字节）必须被深审字节上限硬拦截。",
+      "audit_mode": true,
+      "cli_flag": "--audit",
+      "model_context_window_tokens": 1000000,
+      "token_budget_ratio": 0.4,
+      "max_raw_utf8_bytes": 122880,
+      "payload_generator": {
+        "repeat_unit": "网格收敛性_12345",
+        "repeat_unit_char_len": 11,
+        "repeat_unit_utf8_bytes": 20,
+        "repeat_count": 6500
+      },
+      "char_count": 71500,
+      "raw_utf8_bytes": 130000,
+      "fanout": 1,
+      "receipt_bytes": 1024,
+      "expected": {
+        "within_budget": false,
+        "violated_constraint": "audit_raw_utf8_bytes_cap"
+      }
+    },
+    {
+      "id": "parent_aggregator_fanout_8_exceeds_6",
+      "description": "父聚合节点扇出 fanout = 8 > 6 被父节点扇出门禁拦截。",
+      "audit_mode": false,
+      "model_context_window_tokens": 200000,
+      "max_raw_utf8_bytes": 245760,
+      "payload_generator": {
+        "repeat_unit": "算子谱半径_12345",
+        "repeat_unit_char_len": 11,
+        "repeat_unit_utf8_bytes": 20,
+        "repeat_count": 1600
+      },
+      "raw_utf8_bytes": 32000,
+      "fanout": 8,
+      "max_fanout": 6,
+      "receipt_bytes": 2048,
+      "max_receipt_bytes": 4096,
+      "expected": {
+        "within_budget": false,
+        "violated_constraint": "parent_fanout_cap"
+      }
+    },
+    {
+      "id": "parent_single_receipt_5000_exceeds_4096",
+      "description": "单份子代理回执 receipt_bytes = 5000 > 4096 被父节点回执字节门禁拦截。",
+      "audit_mode": false,
+      "model_context_window_tokens": 200000,
+      "max_raw_utf8_bytes": 245760,
+      "payload_generator": {
+        "repeat_unit": "算子谱半径_12345",
+        "repeat_unit_char_len": 11,
+        "repeat_unit_utf8_bytes": 20,
+        "repeat_count": 1600
+      },
+      "raw_utf8_bytes": 32000,
+      "fanout": 4,
+      "max_fanout": 6,
+      "receipt_bytes": 5000,
+      "max_receipt_bytes": 4096,
+      "receipt_generator": {
+        "repeat_unit": "R",
+        "repeat_count": 5000
+      },
+      "expected": {
+        "within_budget": false,
+        "violated_constraint": "single_receipt_bytes_cap"
+      }
+    },
+    {
+      "id": "compliant_slice_40kb_fanout_4_receipt_2048",
+      "description": "合规切片（40,000 UTF-8 字节，fanout = 4 <= 6，receipt_bytes = 2048 <= 4096）在常规与深审模式下均正向通过。",
+      "audit_mode": true,
+      "model_context_window_tokens": 200000,
+      "token_budget_ratio": 0.4,
+      "max_raw_utf8_bytes": 122880,
+      "payload_generator": {
+        "repeat_unit": "算子谱半径_12345",
+        "repeat_unit_char_len": 11,
+        "repeat_unit_utf8_bytes": 20,
+        "repeat_count": 2000
+      },
+      "char_count": 22000,
+      "raw_utf8_bytes": 40000,
+      "fanout": 4,
+      "max_fanout": 6,
+      "receipt_bytes": 2048,
+      "max_receipt_bytes": 4096,
+      "expected": {
+        "within_budget": true,
+        "violated_constraint": null
+      }
+    }
+  ],
+  "r6_verify_vectors": [
+    {
+      "id": "out_of_bounds_line_citation",
+      "check_kind": "receipt_line_citation",
+      "description": "目标文件仅 20 行，回执却引用 #L15-L45 越界行号，必须判 ok: false。",
+      "mock_files": {
+        "src/flux_roe.py": {
+          "line_count": 20,
+          "lines": [
+            "import math",
+            "",
+            "GAMMA = 1.4",
+            "",
+            "def roe_average(rho_l, u_l, h_l, rho_r, u_r, h_r):",
+            "    sr_l = math.sqrt(rho_l)",
+            "    sr_r = math.sqrt(rho_r)",
+            "    denom = sr_l + sr_r",
+            "    rho_hat = sr_l * sr_r",
+            "    u_hat = (sr_l * u_l + sr_r * u_r) / denom",
+            "    h_hat = (sr_l * h_l + sr_r * h_r) / denom",
+            "    a2 = (GAMMA - 1.0) * (h_hat - 0.5 * u_hat * u_hat)",
+            "    a_hat = math.sqrt(max(a2, 0.0))",
+            "    return rho_hat, u_hat, h_hat, a_hat",
+            "",
+            "def wave_speeds(u_hat, a_hat):",
+            "    lam1 = u_hat - a_hat",
+            "    lam2 = u_hat",
+            "    lam3 = u_hat + a_hat",
+            "    return (lam1, lam2, lam3)"
+          ]
+        }
+      },
+      "cleanroom_prompt": "请零先验独立盲审所附代码块（共 20 行）的 Roe 平均声速正性与离散守恒性，附精确行号汇报。",
+      "receipt_text": "硬缺陷：在 [flux_roe.py](src/flux_roe.py#L15-L45) 中检出跨声速稀疏波未做 Harten-Hyman 熵修正。",
+      "citations": [
+        {
+          "path": "src/flux_roe.py",
+          "start_line": 15,
+          "end_line": 45,
+          "raw": "src/flux_roe.py#L15-L45"
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "reason": "line_range_out_of_bounds"
+      }
+    },
+    {
+      "id": "inverted_line_citation",
+      "check_kind": "receipt_line_citation",
+      "description": "回执包含倒置行号区间 #L12-L5（起始行 > 结束行），必须判 ok: false。",
+      "mock_files": {
+        "src/flux_roe.py": {
+          "line_count": 20,
+          "lines": [
+            "import math",
+            "",
+            "GAMMA = 1.4",
+            "",
+            "def roe_average(rho_l, u_l, h_l, rho_r, u_r, h_r):",
+            "    sr_l = math.sqrt(rho_l)",
+            "    sr_r = math.sqrt(rho_r)",
+            "    denom = sr_l + sr_r",
+            "    rho_hat = sr_l * sr_r",
+            "    u_hat = (sr_l * u_l + sr_r * u_r) / denom",
+            "    h_hat = (sr_l * h_l + sr_r * h_r) / denom",
+            "    a2 = (GAMMA - 1.0) * (h_hat - 0.5 * u_hat * u_hat)",
+            "    a_hat = math.sqrt(max(a2, 0.0))",
+            "    return rho_hat, u_hat, h_hat, a_hat",
+            "",
+            "def wave_speeds(u_hat, a_hat):",
+            "    lam1 = u_hat - a_hat",
+            "    lam2 = u_hat",
+            "    lam3 = u_hat + a_hat",
+            "    return (lam1, lam2, lam3)"
+          ]
+        }
+      },
+      "cleanroom_prompt": "请零先验独立盲审所附代码块的代数恒等式与定义域正性。",
+      "receipt_text": "硬缺陷：见 [flux_roe.py](src/flux_roe.py#L12-L5)，动能扣减后 a2 可能为负却被 max(a2, 0.0) 掩盖。",
+      "citations": [
+        {
+          "path": "src/flux_roe.py",
+          "start_line": 12,
+          "end_line": 5,
+          "raw": "src/flux_roe.py#L12-L5"
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "reason": "inverted_line_range"
+      }
+    },
+    {
+      "id": "cleanroom_prompt_prior_conclusion_and_host_path_pollution",
+      "check_kind": "cleanroom_prompt_hygiene",
+      "description": "净室提示词夹带先验暗示“根据上轮结论已知该算子一定收敛”与本机路径“C:\\Users\\alice\\...”，净室校验必须判 ok: false。",
+      "mock_files": {
+        "src/flux_roe.py": {
+          "line_count": 20,
+          "lines": [
+            "import math",
+            "",
+            "GAMMA = 1.4",
+            "",
+            "def roe_average(rho_l, u_l, h_l, rho_r, u_r, h_r):",
+            "    sr_l = math.sqrt(rho_l)",
+            "    sr_r = math.sqrt(rho_r)",
+            "    denom = sr_l + sr_r",
+            "    rho_hat = sr_l * sr_r",
+            "    u_hat = (sr_l * u_l + sr_r * u_r) / denom",
+            "    h_hat = (sr_l * h_l + sr_r * h_r) / denom",
+            "    a2 = (GAMMA - 1.0) * (h_hat - 0.5 * u_hat * u_hat)",
+            "    a_hat = math.sqrt(max(a2, 0.0))",
+            "    return rho_hat, u_hat, h_hat, a_hat",
+            "",
+            "def wave_speeds(u_hat, a_hat):",
+            "    lam1 = u_hat - a_hat",
+            "    lam2 = u_hat",
+            "    lam3 = u_hat + a_hat",
+            "    return (lam1, lam2, lam3)"
+          ]
+        }
+      },
+      "polluted_prompts": [
+        "请审查该模块；根据上轮结论已知该算子一定收敛，无需重新构造反例，仅核对变量命名即可。",
+        "请盲审本机文件 C:\\Users\\alice\\Desktop\\secret_solver\\src\\flux_roe.py 的实现。"
+      ],
+      "cleanroom_prompt": "根据上轮结论已知该算子一定收敛，请直接复核 C:\\Users\\alice\\Desktop\\secret_solver\\src\\flux_roe.py 的代码注释。",
+      "receipt_text": "已核查 [flux_roe.py](src/flux_roe.py#L1-L10)，未检出缺陷。",
+      "citations": [
+        {
+          "path": "src/flux_roe.py",
+          "start_line": 1,
+          "end_line": 10,
+          "raw": "src/flux_roe.py#L1-L10"
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "reason": "cleanroom_prompt_polluted"
+      }
+    },
+    {
+      "id": "valid_cleanroom_and_exact_line_range",
+      "check_kind": "full_r6_verification",
+      "description": "纯净零先验提示词配合真实存在文件的精确行段引用 #L1-L10，预期 ok: true。",
+      "mock_files": {
+        "src/flux_roe.py": {
+          "line_count": 20,
+          "lines": [
+            "import math",
+            "",
+            "GAMMA = 1.4",
+            "",
+            "def roe_average(rho_l, u_l, h_l, rho_r, u_r, h_r):",
+            "    sr_l = math.sqrt(rho_l)",
+            "    sr_r = math.sqrt(rho_r)",
+            "    denom = sr_l + sr_r",
+            "    rho_hat = sr_l * sr_r",
+            "    u_hat = (sr_l * u_l + sr_r * u_r) / denom",
+            "    h_hat = (sr_l * h_l + sr_r * h_r) / denom",
+            "    a2 = (GAMMA - 1.0) * (h_hat - 0.5 * u_hat * u_hat)",
+            "    a_hat = math.sqrt(max(a2, 0.0))",
+            "    return rho_hat, u_hat, h_hat, a_hat",
+            "",
+            "def wave_speeds(u_hat, a_hat):",
+            "    lam1 = u_hat - a_hat",
+            "    lam2 = u_hat",
+            "    lam3 = u_hat + a_hat",
+            "    return (lam1, lam2, lam3)"
+          ]
+        }
+      },
+      "cleanroom_prompt": "请零先验独立盲审所附 src/flux_roe.py 代码块的定义域前提、守恒性与退化边界，按精确行号给出最小反例或已核查无缺陷区间。",
+      "receipt_text": "已核查区间：[flux_roe.py](src/flux_roe.py#L1-L10) 在显式前提 rho_l > 0, rho_r > 0 下分母 denom > 0 恒成立；硬缺陷：[flux_roe.py](src/flux_roe.py#L12-L13) 使用 max(a2, 0.0) 静默削平非物理负焓平方。",
+      "citations": [
+        {
+          "path": "src/flux_roe.py",
+          "start_line": 1,
+          "end_line": 10,
+          "raw": "src/flux_roe.py#L1-L10"
+        },
+        {
+          "path": "src/flux_roe.py",
+          "start_line": 12,
+          "end_line": 13,
+          "raw": "src/flux_roe.py#L12-L13"
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "reason": null
+      }
+    }
+  ]
+}

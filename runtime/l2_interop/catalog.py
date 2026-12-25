@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""五端 CLI 发现、本机模型目录加载、纯只读 CC Switch 与 OpenCode 识别及凭据就绪预检。"""
+"""五端 CLI 发现、动态模型子集核对、纯只读 CC Switch 与 OpenCode 识别及凭据就绪预检。"""
 
 from __future__ import annotations
 
@@ -40,59 +40,120 @@ _OPENCODE_PROVIDER_ENV_MAP: dict[str, tuple[str, ...]] = {
     "google": ("GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"),
     "opencode": ("OPENCODE_API_KEY",),
 }
-_OPENCODE_DEFAULT_ALIASES: dict[str, str] = {
-    "gpt": "openai/gpt-6.3-astra",
-    "openai": "openai/gpt-6.3-astra",
-    "astra": "openai/gpt-6.3-astra",
-    "gpt-6.3-astra": "openai/gpt-6.3-astra",
-    "gpt-6.2-astra": "openai/gpt-6.2-astra",
-    "gpt-6.2-sol": "openai/gpt-6.2-sol",
-    "sol": "openai/gpt-6.1-sol",
-    "gpt-6.1-sol": "openai/gpt-6.1-sol",
-    "terra": "openai/gpt-6.1-terra",
-    "gpt-6.1-terra": "openai/gpt-6.1-terra",
-    "luna": "openai/gpt-6-luna",
-    "gpt-6-luna": "openai/gpt-6-luna",
-    "gemini": "google-ai-plan/gemini-4-neon",
-    "ultra": "google-ai-plan/gemini-4-neon",
-    "google": "google-ai-plan/gemini-4-neon",
-    "google-ai-plan": "google-ai-plan/gemini-4-neon",
-    "neon": "google-ai-plan/gemini-4-neon",
-    "gemini-4-neon": "google-ai-plan/gemini-4-neon",
-    "carbon": "google-ai-plan/gemini-4-carbon",
-    "gemini-4-carbon": "google-ai-plan/gemini-4-carbon",
-    "hydrogen": "google-ai-plan/gemini-4-hydrogen",
-    "gemini-4-hydrogen": "google-ai-plan/gemini-4-hydrogen",
-    "deepseek": "deepseek/deepseek-flash",
-    "flash": "deepseek/deepseek-flash",
-    "deepseek-flash": "deepseek/deepseek-flash",
-    "pro": "deepseek/deepseek-v4-pro",
-    "deepseek-v4-pro": "deepseek/deepseek-v4-pro",
-    "deepseek-free": "opencode/deepseek-v4.1-flash-free",
-    "free": "opencode/deepseek-v4.1-flash-free",
-}
-_OPENCODE_BUILTIN_PROVIDER_MODELS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
-    "openai": (
-        ("openai/gpt-6.3-astra", "GPT-6.3 Astra", ("low", "medium", "high", "xhigh", "max", "persistent")),
-        ("openai/gpt-6.2-astra", "GPT-6.2 Astra", ("low", "medium", "high", "xhigh", "max")),
-        ("openai/gpt-6.2-sol", "GPT-6.2 Sol", ("low", "medium", "high", "xhigh", "max")),
-        ("openai/gpt-6.1-sol", "GPT-6.1 Sol", ("low", "medium", "high", "xhigh", "max")),
-        ("openai/gpt-6.1-terra", "GPT-6.1 Terra", ("low", "medium", "high", "xhigh", "max")),
-        ("openai/gpt-6-luna", "GPT-6 Luna", ("low", "medium", "high", "xhigh", "max")),
-    ),
-    "google-ai-plan": (
-        ("google-ai-plan/gemini-4-neon", "Gemini 4 Neon", ("low", "medium", "high", "xhigh")),
-        ("google-ai-plan/gemini-4-carbon", "Gemini 4 Carbon", ("low", "medium", "high")),
-        ("google-ai-plan/gemini-4-hydrogen", "Gemini 4 Hydrogen", ("low", "medium", "high", "xhigh")),
-    ),
-    "deepseek": (
-        ("deepseek/deepseek-flash", "DeepSeek-V4.1-Flash", ("none", "low", "high", "max")),
-        ("deepseek/deepseek-v4-pro", "DeepSeek-V4-Pro", ("none", "low", "high", "max")),
-    ),
-    "opencode": (
-        ("opencode/deepseek-v4.1-flash-free", "DeepSeek-V4.1-Flash (Free)", ("low", "high", "max")),
-    ),
-}
+
+
+def _infer_opencode_provider_and_slug(model_key: str, meta: dict[str, Any]) -> tuple[str, str, str]:
+    """按模型族前缀规则将 fleet_profile.json 模型键映射为 (provider, bare_model, provider/model)。"""
+    raw = str(model_key or "").strip()
+    if not raw:
+        return "", "", ""
+    if "/" in raw:
+        prov, bare = raw.split("/", 1)
+        return prov.strip().lower(), bare.strip(), raw
+    low = raw.casefold()
+    explicit_prov = str(meta.get("provider") or "").strip().lower()
+    if explicit_prov:
+        return explicit_prov, raw, f"{explicit_prov}/{raw}"
+    if low.startswith("gpt-"):
+        return "openai", raw, f"openai/{raw}"
+    if low.startswith("gemini-"):
+        return "google-ai-plan", raw, f"google-ai-plan/{raw}"
+    if low.startswith("deepseek-"):
+        return "deepseek", raw, f"deepseek/{raw}"
+    return "", "", ""
+
+
+def _format_opencode_display_name(bare: str, meta: dict[str, Any]) -> str:
+    for key in ("display_name", "served_version"):
+        val = str(meta.get(key) or "").strip()
+        if val:
+            return val
+    parts = [p for p in bare.split("-") if p]
+    out: list[str] = []
+    for p in parts:
+        pl = p.lower()
+        if pl == "gpt":
+            out.append("GPT")
+        elif pl == "deepseek":
+            out.append("DeepSeek")
+        elif re.fullmatch(r"v?\d+(?:\.\d+)*", pl):
+            out.append(p.upper() if pl.startswith("v") else p)
+        else:
+            out.append(p.capitalize())
+    return " ".join(out) if out else bare
+
+
+def _derive_opencode_catalog_from_profile(
+    profile: dict[str, Any],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    """从 fleet_profile.json 动态派生 OpenCode 离线供应商模型表与标准简称映射。"""
+    matrix = _profile_models_map(profile)
+    rules = _client_selection_rules(profile, "opencode")
+    prov_priority = [
+        str(p).strip().lower()
+        for p in (rules.get("provider_priority") or ["openai", "google-ai-plan", "deepseek", "opencode"])
+        if str(p).strip()
+    ]
+    default_model = str(rules.get("default_model") or "").strip().casefold()
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for raw_key, meta in matrix.items():
+        if not isinstance(meta, dict) or not model_supports_client(meta, "opencode"):
+            continue
+        prov, bare, slug = _infer_opencode_provider_and_slug(raw_key, meta)
+        if not prov or not bare or not slug:
+            continue
+        effs = [
+            str(e).strip().lower()
+            for e in (meta.get("supported_efforts") or [])
+            if str(e).strip().lower() in ALL_EFFORTS
+        ]
+        auto_ok = (meta.get("enabled") is not False) and (meta.get("auto_selectable") is not False)
+        grouped.setdefault(prov, []).append({
+            "slug": slug,
+            "bare": bare,
+            "provider": prov,
+            "display": _format_opencode_display_name(bare, meta),
+            "efforts": effs,
+            "auto_selectable": auto_ok,
+        })
+
+    ordered_provs = [p for p in prov_priority if p in grouped] + [p for p in grouped if p not in prov_priority]
+    provider_models: dict[str, list[dict[str, Any]]] = {}
+    aliases: dict[str, str] = {}
+
+    for prov in ordered_provs:
+        entries = list(grouped[prov])
+        if default_model:
+            entries.sort(key=lambda item: (item["slug"].casefold() != default_model,))
+        provider_models[prov] = entries
+
+        for item in entries:
+            slug = item["slug"]
+            bare_l = item["bare"].casefold()
+            is_auto = bool(item["auto_selectable"])
+            aliases.setdefault(bare_l, slug)
+
+            tail = bare_l.rsplit("-", 1)[-1]
+            if tail and not tail.isdigit():
+                if tail == "free" or (prov == "opencode" and not is_auto):
+                    aliases.setdefault("free", slug)
+                    head = bare_l.split("-", 1)[0]
+                    if head and head != "free":
+                        aliases.setdefault(f"{head}-free", slug)
+                else:
+                    aliases.setdefault(tail, slug)
+
+            if is_auto:
+                aliases.setdefault(prov, slug)
+                prov_head = prov.split("-", 1)[0]
+                if prov_head:
+                    aliases.setdefault(prov_head, slug)
+                fam_head = bare_l.split("-", 1)[0]
+                if fam_head:
+                    aliases.setdefault(fam_head, slug)
+
+    return provider_models, aliases
 
 
 def split_model_and_variant(model: str, canon: str = "") -> tuple[str, str]:
@@ -396,6 +457,69 @@ def resolve_client_binary(canon: str) -> dict[str, Any]:
     }
 
 
+def probe_live_cli_models(
+    canon: str,
+    binary_path: str | None = None,
+    *,
+    timeout: float = 8.0,
+) -> tuple[bool, list[dict[str, str]]]:
+    """调用客户端原生 models 子命令枚举现役模型列表（超时有界保护，不支持或失败返回 (False, [])）。"""
+    c = canonical_target(canon)
+    if c not in ("agy", "opencode"):
+        return False, []
+    exe = binary_path
+    if not exe:
+        binfo = resolve_client_binary(c)
+        if not binfo["installed"] or not binfo["path"]:
+            return False, []
+        exe = str(binfo["path"])
+    try:
+        proc = subprocess.run(
+            [exe, "models"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.5, float(timeout)),
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, []
+    if proc.returncode != 0:
+        return False, []
+
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in (proc.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if c == "agy":
+            if "\t" in line:
+                slug_part, disp_part = line.split("\t", 1)
+                slug = slug_part.strip()
+                disp = disp_part.strip() or slug
+            else:
+                parts = line.split(None, 1)
+                slug = parts[0].strip()
+                disp = parts[1].strip() if len(parts) > 1 else slug
+            if not slug or not _MODEL_NAME_RE.fullmatch(slug):
+                continue
+        else:
+            slug = line.split(None, 1)[0].strip()
+            disp = slug
+            if "/" not in slug or not _MODEL_NAME_RE.fullmatch(slug):
+                continue
+        key = slug.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"slug": slug, "display": disp})
+    return (True, items) if items else (False, [])
+
+
 _CC_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _CC_SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
@@ -426,7 +550,6 @@ _CC_MIDDOT_SUFFIX_RE = re.compile(r"\s*[·•]\s*\S[^\r\n]*$")
 _CC_ACCT_TOKEN_RE = re.compile(r"(?i)(-acct-)[A-Za-z0-9._-]+")
 _CC_MANAGED_PREFIX_RE = re.compile(r"(?i)\b(managed|acct|oauth):[^\s,;)\]}>]+")
 _CC_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
-# 按长度降序匹配合法技术词素，剥离后若仍残留未知汉字（如中文个人姓名）一律脱敏为 <REDACTED>
 _CC_SAFE_CJK_WORDS: tuple[str, ...] = (
     "硅基流动", "月之暗面", "官方版", "子代理", "主路由",
     "官方", "默认", "代理", "路由", "中转", "测试", "备用", "本地", "直连", "高速",
@@ -962,7 +1085,7 @@ def read_ccswitch_readonly(
     if legacy_skills:
         info["warnings"].append({
             "code": "ccswitch_legacy_skill_enabled",
-            "detail": "CC Switch 技能表中仍启用已退役的 cae-harness 目录，建议在界面中关闭以免回写旧技能。",
+            "detail": "CC Switch 技能表中仍启用已退役的旧技能目录，建议在界面中关闭以免回写旧文件。",
             "items": legacy_skills,
         })
     if (
@@ -1061,8 +1184,7 @@ def resolve_dsh_auth_mode(requested: str = "auto", dsh_home: Path | None = None)
     if os.environ.get("DEEPSEEK_API_KEY"):
         return "native"
     cred = home / ".credentials.yaml"
-    has_cred = _nonempty_safe_file(cred, min_bytes=1)
-    if has_cred:
+    if _nonempty_safe_file(cred, min_bytes=1):
         return "saved"
     return "native"
 
@@ -1206,7 +1328,6 @@ def probe_agy_auth_dual_state_readonly(
         "api_override_sources": api_override_sources,
         "cli_settings_model": cli_settings_model,
         "cli_settings_provider": cli_settings_provider,
-        "baseline_model_tree_locked": True,
     }
 
 
@@ -1234,17 +1355,16 @@ def resolve_opencode_data_dir(
     *,
     home: Path | None = None,
 ) -> Path:
-    """解析 OpenCode 数据目录：优先 OPENCODE_DATA_DIR，POSIX 其次 $XDG_DATA_HOME/opencode，默认 ~/.local/share/opencode。"""
+    """解析 OpenCode 数据目录：优先 OPENCODE_DATA_DIR，其次 $XDG_DATA_HOME/opencode，默认 ~/.local/share/opencode。"""
     if data_dir is not None:
         return core.strip_win_extended_drive(data_dir.expanduser())
     if home is None:
         env_data = str(os.environ.get("OPENCODE_DATA_DIR") or "").strip()
         if env_data:
             return core.strip_win_extended_drive(Path(env_data).expanduser())
-        if os.name != "nt":
-            xdg_data = str(os.environ.get("XDG_DATA_HOME") or "").strip()
-            if xdg_data:
-                return core.strip_win_extended_drive(Path(xdg_data).expanduser() / "opencode")
+        xdg_data = str(os.environ.get("XDG_DATA_HOME") or "").strip()
+        if xdg_data:
+            return core.strip_win_extended_drive(Path(xdg_data).expanduser() / "opencode")
     return (home or Path.home()) / ".local" / "share" / "opencode"
 
 
@@ -1390,13 +1510,79 @@ def is_opencode_provider_ready(provider: str, auth_info: dict[str, Any]) -> bool
     return False
 
 
+def _probe_opencode_auth_json_files(
+    *,
+    data_dir: Path | None,
+    home: Path | None,
+) -> tuple[bool, list[tuple[str, str]]]:
+    """只读检查 ~/.local/share/opencode/auth.json 与 $XDG_DATA_HOME/opencode/auth.json（绝不读取或输出密钥值）。"""
+    cand_paths: list[Path] = []
+    if data_dir is not None:
+        cand_paths.append(core.strip_win_extended_drive(data_dir.expanduser()) / "auth.json")
+    else:
+        base_home = home or Path.home()
+        if home is None:
+            env_data = str(os.environ.get("OPENCODE_DATA_DIR") or "").strip()
+            if env_data:
+                cand_paths.append(core.strip_win_extended_drive(Path(env_data).expanduser()) / "auth.json")
+            xdg_data = str(os.environ.get("XDG_DATA_HOME") or "").strip()
+            if xdg_data:
+                cand_paths.append(core.strip_win_extended_drive(Path(xdg_data).expanduser()) / "opencode" / "auth.json")
+        cand_paths.append(core.strip_win_extended_drive(base_home) / ".local" / "share" / "opencode" / "auth.json")
+
+    found_file = False
+    discovered: list[tuple[str, str]] = []
+    seen_files: set[str] = set()
+    for ap in cand_paths:
+        norm = os.path.normcase(str(ap))
+        if norm in seen_files:
+            continue
+        seen_files.add(norm)
+        if not core.is_safe_local_path(ap) or not core.win_fs_path(ap).is_file():
+            continue
+        try:
+            raw_obj = json.loads(core.read_bounded_bytes(ap, 2 * 1024 * 1024).decode("utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw_obj, dict):
+            continue
+        found_file = True
+        containers: list[dict[str, Any]] = [raw_obj]
+        for sub_k in ("providers", "credentials"):
+            if isinstance(raw_obj.get(sub_k), dict):
+                containers.append(raw_obj[sub_k])
+        for mapping in containers:
+            for raw_pid, pval in mapping.items():
+                if not isinstance(raw_pid, str) or raw_pid in ("providers", "credentials", "version", "schema"):
+                    continue
+                pid = raw_pid.strip().lower()
+                if not pid:
+                    continue
+                if isinstance(pval, str) and pval.strip():
+                    discovered.append((pid, "auth_json"))
+                elif isinstance(pval, dict) and pval:
+                    if pval.get("disabled") is True or pval.get("active") is False:
+                        continue
+                    has_nonempty = any(
+                        (isinstance(v, str) and bool(v.strip())) or (isinstance(v, (dict, list)) and bool(v))
+                        for k, v in pval.items()
+                        if k not in ("disabled", "active")
+                    )
+                    if not has_nonempty:
+                        continue
+                    rt = str(pval.get("type") or "").strip().lower()
+                    tag = f"auth_json:{rt}" if _OPENCODE_SAFE_CRED_TYPE_RE.fullmatch(rt) else "auth_json"
+                    discovered.append((pid, tag))
+    return found_file, discovered
+
+
 def probe_opencode_auth_readonly(
     *,
     data_dir: Path | None = None,
     config_dir: Path | None = None,
     home: Path | None = None,
 ) -> dict[str, Any]:
-    """纯只读识别 OpenCode 凭据就绪态（仅读取 integration_id、active 与认证类型，绝不读取或输出密钥、令牌、邮箱或账号标签）。"""
+    """纯只读识别 OpenCode 凭据就绪态（涵盖 opencode.db、auth.json、环境变量与 opencode.json，绝不输出密钥）。"""
     ddir = resolve_opencode_data_dir(data_dir, home=home)
     cdir = resolve_opencode_config_dir(config_dir, home=home)
     db_path = ddir / "opencode.db"
@@ -1482,6 +1668,10 @@ def probe_opencode_auth_readonly(
                 read_error = _CC_EMAIL_RE.sub("<EMAIL>", _CC_SECRET_RE.sub("<REDACTED_KEY>", f"{type(exc).__name__}: {exc}"))[:240]
                 break
 
+    auth_json_present, auth_json_entries = _probe_opencode_auth_json_files(data_dir=data_dir, home=home)
+    for pid, src in auth_json_entries:
+        _mark_ready(pid, src)
+
     for pid, env_names in _OPENCODE_PROVIDER_ENV_MAP.items():
         for env_key in env_names:
             if str(os.environ.get(env_key) or "").strip():
@@ -1526,6 +1716,7 @@ def probe_opencode_auth_readonly(
         "ready": ready,
         "hint": hint,
         "db_present": db_present,
+        "auth_json_present": auth_json_present,
         "db_read_error": read_error,
         "free_models_enabled": not free_disabled,
         "ready_providers": ready_providers,
@@ -1601,15 +1792,14 @@ def probe_auth_readiness(
         }
     if c == "opencode":
         return probe_opencode_auth_readonly()
-    # agy
     return probe_agy_auth_dual_state_readonly(cc_snapshot=cc_snapshot)
 
 
 def default_profile_path() -> Path:
     here = Path(__file__).resolve()
     candidates = [
-        here.parent.parent / "fleet_profile.json",  # deployed: skills/cae-interop/scripts/catalog.py -> skills/cae-interop/fleet_profile.json
-        here.parents[2] / "template" / "skills" / "cae-interop" / "fleet_profile.json",  # repo layout
+        here.parent.parent / "fleet_profile.json",
+        here.parents[2] / "template" / "skills" / "cae-interop" / "fleet_profile.json",
     ]
     for cand in candidates:
         if cand.is_file():
@@ -1618,17 +1808,110 @@ def default_profile_path() -> Path:
 
 
 def model_supports_client(meta: Any, canon: str) -> bool:
-    """判断模型配置条目是否适用于指定规范客户端（支持单端 agent 与多端 compatible_agents）。"""
+    """判断模型配置条目是否适用于指定规范客户端（兼容 Schema v2 clients 与旧版 agent / compatible_agents）。"""
     if not isinstance(meta, dict):
         return False
     if meta.get("agent") == canon:
         return True
-    compat = meta.get("compatible_agents")
-    return isinstance(compat, list) and canon in compat
+    for list_key in ("clients", "compatible_agents"):
+        compat = meta.get(list_key)
+        if isinstance(compat, list) and canon in compat:
+            return True
+    return False
+
+
+def _profile_models_map(profile: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """统一读取 Schema v2 model_families 与旧版 subscription_matrix.models。"""
+    out: dict[str, dict[str, Any]] = {}
+    v1_models = (profile.get("subscription_matrix") or {}).get("models")
+    if isinstance(v1_models, dict):
+        for k, v in v1_models.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, dict):
+                out[k.strip()] = v
+    v2_models = profile.get("model_families")
+    if isinstance(v2_models, dict):
+        for k, v in v2_models.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, dict):
+                prev = out.get(k.strip())
+                out[k.strip()] = core.deep_merge_dict(prev, v) if isinstance(prev, dict) else v
+    return out
+
+
+def _client_selection_rules(profile: dict[str, Any], canon: str) -> dict[str, Any]:
+    """统一读取 Schema v2 selection_policy.clients.<canon> 与旧版 client_catalog_rules.<canon>。"""
+    v1_rules = ((profile.get("client_catalog_rules") or {}).get(canon)) or {}
+    v2_rules = (((profile.get("selection_policy") or {}).get("clients") or {}).get(canon)) or {}
+    if isinstance(v1_rules, dict) and isinstance(v2_rules, dict):
+        return core.deep_merge_dict(v1_rules, v2_rules)
+    return dict(v2_rules if isinstance(v2_rules, dict) else (v1_rules if isinstance(v1_rules, dict) else {}))
 
 
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|off|low|medium|high|xhigh|max)$", re.I)
 _CLAUDE_CROSS_VENDOR_PREFIXES: tuple[str, ...] = ("k3", "kimi", "claude-", "gpt-", "gemini-")
+
+
+def resolve_effective_net_window(
+    canon: str,
+    model: str = "",
+    *,
+    profile: dict[str, Any] | None = None,
+    profile_path: Path | None = None,
+    codex_home: Path | None = None,
+) -> int:
+    """解析目标客户端与模型在当前环境下的有效净上下文窗口 Token 数（供双约束分片预算计算）。"""
+    c = canonical_target(canon)
+    prof = profile
+    if prof is None:
+        ppath = profile_path or default_profile_path()
+        prof = core.load_profile_with_local(ppath) if core.win_fs_path(ppath).is_file() else {}
+    clients_meta = prof.get("clients") if isinstance(prof.get("clients"), dict) else {}
+    c_meta = clients_meta.get(c) if isinstance(clients_meta.get(c), dict) else {}
+    default_win = {
+        "agy": 512_000,
+        "codex": 272_000,
+        "claude": 200_000,
+        "dsh": 1_048_576,
+        "opencode": 272_000,
+    }[c]
+    if type(c_meta.get("default_net_window_tokens")) is int and c_meta["default_net_window_tokens"] > 0:
+        default_win = int(c_meta["default_net_window_tokens"])
+
+    raw_base = (model or "").split("#", 1)[0].strip()
+    low_base = raw_base.casefold()
+    models_map = _profile_models_map(prof)
+    by_lower = {k.casefold(): v for k, v in models_map.items()}
+    fam_key = low_base
+    if c == "opencode" and "/" in fam_key and fam_key not in by_lower:
+        fam_key = fam_key.split("/", 1)[1]
+    elif c == "agy" and fam_key not in by_lower:
+        fam_key = _AGY_EFFORT_SUFFIX_RE.sub("", fam_key)
+    meta = by_lower.get(low_base) or by_lower.get(fam_key) or {}
+
+    if c == "claude":
+        if "[1m]" in low_base:
+            return int(meta.get("effective_net_window_tokens") or meta.get("context_window") or 1_048_576)
+        untagged = meta.get("claude_untagged_net_window_tokens")
+        return int(untagged) if (type(untagged) is int and untagged > 0) else 200_000
+
+    if c == "codex":
+        codex_cfg = read_codex_config_readonly(codex_home)
+        cfg_win = codex_cfg.get("context_window")
+        if type(cfg_win) is int and cfg_win > 0:
+            return cfg_win
+        cat_def = meta.get("effective_net_window_tokens") or meta.get("catalog_default_context_window")
+        return int(cat_def) if (type(cat_def) is int and cat_def > 0) else default_win
+
+    if c == "opencode":
+        if low_base.endswith("-free") or low_base.startswith("opencode/"):
+            return int(meta.get("effective_net_window_tokens") or meta.get("context_window") or 200_000)
+        oc_win = meta.get("opencode_net_window_tokens") or meta.get("input_window") or meta.get("effective_net_window_tokens") or meta.get("context_window")
+        return int(oc_win) if (type(oc_win) is int and oc_win > 0) else default_win
+
+    if c == "agy" and ("claude-" in low_base or "opus" in low_base or "sonnet" in low_base):
+        return 200_000
+
+    win_val = meta.get("effective_net_window_tokens") or meta.get("context_window")
+    return int(win_val) if (type(win_val) is int and win_val > 0) else default_win
 
 
 def _detect_claude_provider_family(cc: dict[str, Any], router_card_name: str = "PrimaryRouter") -> str:
@@ -1674,29 +1957,44 @@ def _claude_model_matches_family(slug: str, meta: dict[str, Any] | None, family:
     return True
 
 
-def _load_models_for_client(
+def _match_blocked_auto_token(slug: str, blocked_tokens: tuple[str, ...]) -> str:
+    """检查模型标识是否命中自动选型屏蔽词元，返回首个命中的词元或空串。"""
+    if not slug or not blocked_tokens:
+        return ""
+    low = slug.casefold()
+    parts = set(re.split(r"[-_./\[\]#]+", low))
+    for tok in blocked_tokens:
+        if tok in parts or tok in low:
+            return tok
+    return ""
+
+
+def _build_client_catalog(
     canon: str,
     profile: dict[str, Any],
     *,
     cc_snapshot: dict[str, Any] | None = None,
     agy_auth: dict[str, Any] | None = None,
     opencode_auth: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], str]:
+    binary_info: dict[str, Any] | None = None,
+    probe_live_cli: bool = False,
+) -> dict[str, Any]:
+    """构建单客户端完整模型目录与动态子集对账结果（零静默抹除 CLI 现役模型）。"""
     home = Path.home()
     models: dict[str, dict[str, Any]] = {}
     cache_client_ver = ""
 
-    matrix = profile.get("subscription_matrix", {}).get("models", {})
-    rules = profile.get("client_catalog_rules", {}).get(canon, {})
+    matrix = _profile_models_map(profile)
+    rules = _client_selection_rules(profile, canon)
+    blocked_tokens = tuple(
+        str(t).strip().casefold()
+        for t in (rules.get("blocked_auto_tokens") or [])
+        if str(t).strip()
+    )
     matrix_by_key = {
         str(k).strip().casefold(): v
         for k, v in matrix.items()
         if isinstance(v, dict) and model_supports_client(v, canon)
-    }
-    disabled_slugs = {
-        str(k).strip().casefold()
-        for k, v in matrix.items()
-        if isinstance(v, dict) and model_supports_client(v, canon) and v.get("enabled") is False
     }
 
     claude_cc: dict[str, Any] | None = None
@@ -1707,8 +2005,11 @@ def _load_models_for_client(
         claude_family = _detect_claude_provider_family(claude_cc, router_card_name=router_name)
 
     oc_auth: dict[str, Any] | None = None
+    oc_provider_models: dict[str, list[dict[str, Any]]] = {}
+    oc_aliases: dict[str, str] = {}
     if canon == "opencode":
         oc_auth = opencode_auth if opencode_auth is not None else probe_opencode_auth_readonly()
+        oc_provider_models, oc_aliases = _derive_opencode_catalog_from_profile(profile)
 
     def _oc_slug_ready(slug_text: str) -> bool:
         if oc_auth is None:
@@ -1717,6 +2018,26 @@ def _load_models_for_client(
         if not sep or not prov.strip() or not rest.strip():
             return False
         return is_opencode_provider_ready(prov.strip().lower(), oc_auth)
+
+    def _classify_auto_selectability(slug_text: str, meta: dict[str, Any] | None) -> tuple[bool, str]:
+        if isinstance(meta, dict) and (meta.get("enabled") is False or meta.get("auto_selectable") is False):
+            hit_bt = _match_blocked_auto_token(slug_text, blocked_tokens)
+            return False, f"blocked_auto_token:{hit_bt}" if hit_bt else "disabled_in_profile"
+        hit_tok = _match_blocked_auto_token(slug_text, blocked_tokens)
+        if hit_tok:
+            return False, f"blocked_auto_token:{hit_tok}"
+        if canon == "opencode" and oc_auth is not None:
+            prov, sep, _ = slug_text.partition("/")
+            p_clean = prov.strip().lower() if sep else ""
+            if not p_clean or not is_opencode_provider_ready(p_clean, oc_auth):
+                return False, f"provider_auth_unready:{p_clean or 'unknown'}"
+            prov_srcs = set((oc_auth.get("provider_sources") or {}).get(p_clean) or ())
+            if prov_srcs == {"builtin_free"}:
+                return False, "builtin_free_channel"
+        if canon == "claude" and claude_family and claude_family != "router":
+            if not _claude_model_matches_family(slug_text, meta, claude_family):
+                return False, f"cross_vendor_locked:{claude_family}"
+        return True, ""
 
     def register(
         slug: str,
@@ -1734,19 +2055,46 @@ def _load_models_for_client(
         if not s:
             return
         key = s.casefold()
-        row = models.setdefault(key, {"slug": s, "display": display or s, "source": source, "efforts": [], "active": False})
-        if source == "local_catalog" or row["source"] == "profile":
+        if canon == "agy":
+            fam_key = _AGY_EFFORT_SUFFIX_RE.sub("", key)
+        elif canon == "opencode" and "/" in key:
+            fam_key = key.split("/", 1)[1]
+        else:
+            fam_key = key
+        m_meta = matrix_by_key.get(key) or matrix_by_key.get(fam_key)
+        auto_ok, filter_reason = _classify_auto_selectability(s, m_meta)
+        net_win = resolve_effective_net_window(canon, s, profile=profile)
+        row = models.setdefault(
+            key,
+            {
+                "slug": s,
+                "display": display or s,
+                "source": source,
+                "efforts": [],
+                "active": False,
+                "auto_selectable": auto_ok,
+                "effective_net_window_tokens": net_win,
+            },
+        )
+        if source in ("live_cli", "local_catalog") or row["source"] == "profile":
             row["slug"] = s
             row["source"] = source
             if display:
                 row["display"] = display
+        row["auto_selectable"] = auto_ok
+        if filter_reason:
+            row["filter_reason"] = filter_reason
+        else:
+            row.pop("filter_reason", None)
         if levels:
             filtered = [lv for lv in levels if lv in ALL_EFFORTS]
             if filtered:
                 row["efforts"] = filtered
         elif not row["efforts"]:
-            m_meta = matrix_by_key.get(key)
-            if isinstance(m_meta, dict) and m_meta.get("supported_efforts"):
+            m_inline_eff = re.search(r"-(none|off|low|medium|high|xhigh|max)$", key) if canon == "agy" else None
+            if m_inline_eff:
+                row["efforts"] = [validate_effort(m_inline_eff.group(1), canon)]
+            elif isinstance(m_meta, dict) and m_meta.get("supported_efforts"):
                 row["efforts"] = [lv for lv in m_meta["supported_efforts"] if lv in ALL_EFFORTS]
         if active:
             row["active"] = True
@@ -1759,28 +2107,48 @@ def _load_models_for_client(
         if type(effective_context_window_percent) is int and 0 < effective_context_window_percent <= 100:
             row["effective_context_window_percent"] = effective_context_window_percent
 
-    for slug, meta in matrix.items():
-        if model_supports_client(meta, canon) and meta.get("enabled", True):
-            if canon == "claude" and not _claude_model_matches_family(slug, meta, claude_family):
-                continue
-            if canon == "opencode" and not _oc_slug_ready(str(slug)):
-                continue
-            register(
-                slug,
-                "profile",
-                display=str(meta.get("display_name") or ""),
-                levels=list(meta.get("supported_efforts") or []),
-            )
+    for raw_slug, meta in matrix.items():
+        if not model_supports_client(meta, canon):
+            continue
+        if meta.get("enabled") is False or meta.get("auto_selectable") is False:
+            continue
+        slug_str = str(raw_slug).strip()
+        if canon == "opencode" and "/" not in slug_str:
+            continue
+        if canon == "claude" and not _claude_model_matches_family(slug_str, meta, claude_family):
+            continue
+        if canon == "opencode" and not _oc_slug_ready(slug_str):
+            continue
+        register(
+            slug_str,
+            "profile",
+            display=str(meta.get("display_name") or ""),
+            levels=list(meta.get("supported_efforts") or []),
+        )
 
     for bm in rules.get("builtin_models", []):
         if isinstance(bm, dict) and bm.get("slug"):
-            if str(bm["slug"]).strip().casefold() in disabled_slugs:
+            bslug = str(bm["slug"]).strip()
+            bmeta = matrix_by_key.get(bslug.casefold())
+            if isinstance(bmeta, dict) and (bmeta.get("enabled") is False or bmeta.get("auto_selectable") is False):
                 continue
-            if canon == "claude" and not _claude_model_matches_family(str(bm["slug"]), bm, claude_family):
+            if canon == "claude" and not _claude_model_matches_family(bslug, bm, claude_family):
                 continue
-            if canon == "opencode" and not _oc_slug_ready(str(bm["slug"])):
+            if canon == "opencode" and not _oc_slug_ready(bslug):
                 continue
-            register(bm["slug"], "profile", display=str(bm.get("display_name") or ""), levels=list(bm.get("supported_efforts") or []))
+            register(bslug, "profile", display=str(bm.get("display_name") or ""), levels=list(bm.get("supported_efforts") or []))
+
+    live_probed_ok = False
+    live_cli_slugs: list[str] = []
+    if probe_live_cli and canon in ("agy", "opencode"):
+        binfo = binary_info if isinstance(binary_info, dict) else resolve_client_binary(canon)
+        if binfo.get("installed") and binfo.get("path"):
+            ok_live, live_items = probe_live_cli_models(canon, str(binfo["path"]))
+            if ok_live:
+                live_probed_ok = True
+                for item in live_items:
+                    live_cli_slugs.append(item["slug"])
+                    register(item["slug"], "live_cli", display=item["display"])
 
     if canon == "codex":
         codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
@@ -1808,22 +2176,13 @@ def _load_models_for_client(
             except (OSError, ValueError):
                 pass
         codex_cfg = read_codex_config_readonly(codex_home)
+        raw_codex_eff = str(codex_cfg.get("reasoning_effort") or "").strip().lower()
+        cfg_eff = raw_codex_eff if raw_codex_eff in ALL_EFFORTS else ""
         if codex_cfg["model"]:
-            register(codex_cfg["model"], "client_config", active=True)
+            register(codex_cfg["model"], "client_config", active=True, configured_effort=cfg_eff)
 
     elif canon == "agy":
         auth_state = agy_auth if agy_auth is not None else probe_agy_auth_dual_state_readonly(cc_snapshot=cc_snapshot)
-        disabled_agy_slugs = disabled_slugs
-        blocked_tokens = tuple(
-            str(t).strip().casefold()
-            for t in (rules.get("blocked_auto_tokens") or [])
-            if str(t).strip()
-        )
-        retiring_res = [
-            re.compile(pat, re.I)
-            for pat in ((profile.get("excluded_or_retiring") or {}).get("agy_retiring_patterns") or [])
-            if isinstance(pat, str) and pat.strip()
-        ]
         if not auth_state.get("api_override_active"):
             for rel in ("antigravity/model_catalog.json", "antigravity-cli/model_catalog.json", "antigravity/cae_usage_cache.json"):
                 p = home / ".gemini" / rel
@@ -1837,24 +2196,16 @@ def _load_models_for_client(
                             if not isinstance(item, dict) or not item.get("slug"):
                                 continue
                             raw_slug = str(item["slug"]).strip()
-                            raw_low = raw_slug.casefold()
-                            if not raw_slug or "gemini-api://" in raw_low:
-                                continue
-                            base_slug = _AGY_EFFORT_SUFFIX_RE.sub("", raw_slug).strip()
-                            base_low = base_slug.casefold()
-                            if not base_slug or base_low in disabled_agy_slugs or raw_low in disabled_agy_slugs:
-                                continue
-                            if any(tok in base_low for tok in blocked_tokens):
-                                continue
-                            if any(rx.search(base_slug) or rx.search(raw_slug) for rx in retiring_res):
+                            if not raw_slug or "gemini-api://" in raw_slug.casefold():
                                 continue
                             raw_effs = item.get("supported_efforts") or item.get("supported_reasoning_levels") or []
                             effs = [
                                 str(lv.get("effort") if isinstance(lv, dict) else lv).strip().lower()
                                 for lv in raw_effs
                             ]
+                            # 零静默抹除：完整保留原始目录型号，仅以 auto_selectable 与 filtered_out 区分自动选型策略
                             register(
-                                base_slug,
+                                raw_slug,
                                 "local_catalog",
                                 display=str(item.get("display_name") or ""),
                                 levels=effs or None,
@@ -1906,12 +2257,13 @@ def _load_models_for_client(
 
     elif canon == "opencode":
         assert oc_auth is not None
-        for prov, entries in _OPENCODE_BUILTIN_PROVIDER_MODELS.items():
+        for prov, entries in oc_provider_models.items():
             if not is_opencode_provider_ready(prov, oc_auth):
                 continue
-            for slug, disp, effs in entries:
-                if slug.casefold() not in models and slug.casefold() not in disabled_slugs:
-                    register(slug, "profile", display=disp, levels=list(effs))
+            for item in entries:
+                slug = item["slug"]
+                if slug.casefold() not in models:
+                    register(slug, "profile", display=item["display"], levels=list(item["efforts"]))
         cfg_provs = oc_auth.get("config_providers") if isinstance(oc_auth.get("config_providers"), dict) else {}
         for pid, pmeta in cfg_provs.items():
             if not isinstance(pmeta, dict) or not is_opencode_provider_ready(pid, oc_auth):
@@ -1928,14 +2280,14 @@ def _load_models_for_client(
                 cfg_base, cfg_var = split_model_and_variant(cfg_model_raw, "opencode")
             except ValueError:
                 cfg_base, cfg_var = "", ""
-            if cfg_base.casefold() in ("free", "deepseek-free"):
-                cfg_base = "opencode/deepseek-v4.1-flash-free"
+            if cfg_base:
+                cfg_base = oc_aliases.get(cfg_base.casefold(), cfg_base)
             if cfg_base and _oc_slug_ready(cfg_base):
                 register(cfg_base, "client_config", active=True, configured_effort=cfg_var)
 
     full_name = "antigravity" if canon == "agy" else canon
     native_cfg = (profile.get("native_agent_profiles") or {}).get(full_name) or {}
-    pref_model = str(native_cfg.get("main_model") or "").strip().casefold()
+    pref_model = str(rules.get("default_model") or native_cfg.get("main_model") or "").strip().casefold()
     pref_family = str(native_cfg.get("main_model_family") or "").strip().casefold()
 
     def _is_preferred(m: dict[str, Any]) -> bool:
@@ -1960,21 +2312,30 @@ def _load_models_for_client(
                     return idx
             return 99
 
-        return sorted(
-            models.values(),
-            key=lambda m: (not m["active"], _agy_family_rank(m), not _is_preferred(m), m["slug"]),
-        ), cache_client_ver
+        def _has_inline_effort_suffix(m: dict[str, Any]) -> bool:
+            return bool(_AGY_EFFORT_SUFFIX_RE.search(m["slug"]))
 
-    if canon == "opencode":
+        sorted_models = sorted(
+            models.values(),
+            key=lambda m: (
+                not m.get("auto_selectable", True),
+                not m["active"],
+                _agy_family_rank(m),
+                _has_inline_effort_suffix(m),
+                not _is_preferred(m),
+                m["slug"],
+            ),
+        )
+    elif canon == "opencode":
         prov_priority = [
             str(p).strip().casefold()
             for p in (rules.get("provider_priority") or ["openai", "google-ai-plan", "deepseek", "opencode"])
             if str(p).strip()
         ]
         builtin_order = {
-            slug.casefold(): idx
-            for idx, (slug, _d, _e) in enumerate(
-                item for grp in _OPENCODE_BUILTIN_PROVIDER_MODELS.values() for item in grp
+            item["slug"].casefold(): idx
+            for idx, item in enumerate(
+                entry for grp in oc_provider_models.values() for entry in grp
             )
         }
 
@@ -1986,52 +2347,104 @@ def _load_models_for_client(
             except ValueError:
                 return 99
 
-        return sorted(
+        sorted_models = sorted(
             models.values(),
             key=lambda m: (
+                not m.get("auto_selectable", True),
                 not m["active"],
                 not _is_preferred(m),
                 _oc_prov_rank(m),
                 builtin_order.get(m["slug"].casefold(), 999),
                 m["slug"],
             ),
-        ), cache_client_ver
+        )
+    else:
+        sorted_models = sorted(
+            models.values(),
+            key=lambda m: (
+                not m.get("auto_selectable", True),
+                not m["active"],
+                not _is_preferred(m),
+                m["source"] not in ("live_cli", "local_catalog"),
+                m["slug"],
+            ),
+        )
 
-    return sorted(
-        models.values(),
-        key=lambda m: (not m["active"], not _is_preferred(m), m["source"] != "local_catalog", m["slug"]),
-    ), cache_client_ver
+    discovered_lower = {m["slug"].casefold() for m in sorted_models}
+    missing_live = [s for s in live_cli_slugs if s.casefold() not in discovered_lower]
+    filtered_out = [
+        {"slug": m["slug"], "reason": str(m.get("filter_reason") or "filtered")}
+        for m in sorted_models
+        if not m.get("auto_selectable", True)
+    ]
+    return {
+        "models": sorted_models,
+        "cache_client_version": cache_client_ver,
+        "discovery_completeness": "complete" if live_probed_ok else "unprobed",
+        "live_cli_models": live_cli_slugs,
+        "missing_live_models": missing_live,
+        "filtered_out": filtered_out,
+    }
+
+
+def _load_models_for_client(
+    canon: str,
+    profile: dict[str, Any],
+    *,
+    cc_snapshot: dict[str, Any] | None = None,
+    agy_auth: dict[str, Any] | None = None,
+    opencode_auth: dict[str, Any] | None = None,
+    probe_live_cli: bool = False,
+) -> tuple[list[dict[str, Any]], str]:
+    cat = _build_client_catalog(
+        canon,
+        profile,
+        cc_snapshot=cc_snapshot,
+        agy_auth=agy_auth,
+        opencode_auth=opencode_auth,
+        probe_live_cli=probe_live_cli,
+    )
+    return cat["models"], cat["cache_client_version"]
 
 
 def discover_fleet(
     profile_path: Path | None = None,
     *,
     cc_snapshot: dict[str, Any] | None = None,
+    probe_live_cli: bool = True,
 ) -> dict[str, Any]:
-    """统一探测五客户端可执行程序、版本、模型目录、CC Switch 与 OpenCode 只读状态及凭据就绪态。"""
+    """统一探测五客户端可执行程序、版本、动态模型目录、子集对账状态及凭据就绪态。"""
     ppath = profile_path or default_profile_path()
     profile = core.load_profile_with_local(ppath) if core.win_fs_path(ppath).is_file() else {}
     cc_snap = cc_snapshot if cc_snapshot is not None else read_ccswitch_readonly()
+    skip_env = str(os.environ.get("CAE_SKIP_LIVE_CLI_MODELS") or "").strip().lower() in ("1", "true", "yes", "on")
+    eff_probe_live = bool(probe_live_cli and not skip_env)
     clients: dict[str, Any] = {}
     for canon in CLIENTS:
         bin_info = resolve_client_binary(canon)
         auth_info = probe_auth_readiness(canon, cc_snapshot=cc_snap)
-        models, cache_ver = _load_models_for_client(
+        cat = _build_client_catalog(
             canon,
             profile,
             cc_snapshot=cc_snap,
             agy_auth=auth_info if canon == "agy" else None,
             opencode_auth=auth_info if canon == "opencode" else None,
+            binary_info=bin_info,
+            probe_live_cli=eff_probe_live,
         )
         entry: dict[str, Any] = {
             "installed": bin_info["installed"],
             "cli_path": bin_info["path"],
             "cli_version": bin_info["version"],
             "cli_installations": bin_info.get("installations", []),
-            "cache_client_version": cache_ver,
+            "cache_client_version": cat["cache_client_version"],
+            "discovery_completeness": cat["discovery_completeness"],
+            "live_cli_models": cat["live_cli_models"],
+            "missing_live_models": cat["missing_live_models"],
+            "filtered_out": cat["filtered_out"],
             "auth_ready": auth_info["ready"],
             "auth_hint": auth_info["hint"],
-            "models": models,
+            "models": cat["models"],
         }
         if canon == "agy":
             entry["auth_mode"] = auth_info.get("auth_mode", "none")
@@ -2051,6 +2464,7 @@ def discover_fleet(
             entry["provider_sources"] = dict(auth_info.get("provider_sources") or {})
             entry["free_models_enabled"] = bool(auth_info.get("free_models_enabled", True))
             entry["db_present"] = bool(auth_info.get("db_present"))
+            entry["auth_json_present"] = bool(auth_info.get("auth_json_present"))
             entry["config_present"] = bool(auth_info.get("config_present"))
         clients[canon] = entry
     return {
@@ -2070,15 +2484,17 @@ def resolve_model_and_effort(
     agy_auth: dict[str, Any] | None = None,
     opencode_auth: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
-    """按别名、完整型号或默认首选解析目标模型与推理挡位，不因补丁号微小差异直接报错阻断。"""
+    """按别名、完整型号或默认首选解析目标模型与推理挡位；自动选型排除 auto_selectable=False 型号，显式点名保留识别。"""
     c = canonical_target(canon)
     eff_explicit = validate_effort(effort, c)
     ppath = profile_path or default_profile_path()
     profile = core.load_profile_with_local(ppath) if core.win_fs_path(ppath).is_file() else {}
-    rules = profile.get("client_catalog_rules", {}).get(c, {})
+    rules = _client_selection_rules(profile, c)
     aliases: dict[str, str] = {}
+    oc_provider_models: dict[str, list[dict[str, Any]]] = {}
     if c == "opencode":
-        aliases.update(_OPENCODE_DEFAULT_ALIASES)
+        oc_provider_models, oc_aliases = _derive_opencode_catalog_from_profile(profile)
+        aliases.update(oc_aliases)
     for k, v in (rules.get("alias_map") or {}).items():
         aliases[str(k).strip().casefold()] = str(v).strip()
     cc_snap = cc_snapshot if cc_snapshot is not None else (read_ccswitch_readonly() if c == "claude" else None)
@@ -2106,17 +2522,18 @@ def resolve_model_and_effort(
     norm = raw.casefold()
     if not raw or norm in ("latest", "best", "auto", "最新", "最高"):
         eff_req = eff_explicit
-        active = next((m for m in models if m["active"]), None)
+        auto_pool = [m for m in models if m.get("auto_selectable", True)]
+        active = next((m for m in auto_pool if m["active"]), None)
         if c == "opencode" and active is None:
             oc_prov_sources = (oc_auth_snap or {}).get("provider_sources") or {}
             auto_candidates = [
                 m
-                for m in models
+                for m in auto_pool
                 if set(oc_prov_sources.get(m["slug"].split("/", 1)[0].strip().lower()) or ()) != {"builtin_free"}
             ]
             chosen = auto_candidates[0] if auto_candidates else None
         else:
-            chosen = active or (models[0] if models else None)
+            chosen = active or (auto_pool[0] if auto_pool else None)
         if not chosen:
             return "", eff_req, "client_default"
         if eff_req and chosen["efforts"] and eff_req not in chosen["efforts"]:
@@ -2125,11 +2542,15 @@ def resolve_model_and_effort(
             eff = eff_req
         else:
             cfg_eff = str(chosen.get("configured_effort") or "").strip().lower()
+            default_tier = str(
+                rules.get("default_effort")
+                or (((profile.get("native_agent_profiles") or {}).get("antigravity" if c == "agy" else c) or {}).get("main_tier"))
+                or ""
+            ).strip().lower()
             if cfg_eff and cfg_eff in ALL_EFFORTS and (not chosen["efforts"] or cfg_eff in chosen["efforts"]):
                 eff = cfg_eff
-            elif c == "agy" and chosen["efforts"]:
-                main_tier = str(((profile.get("native_agent_profiles") or {}).get("antigravity") or {}).get("main_tier") or "").strip().lower()
-                eff = main_tier if (main_tier and main_tier in chosen["efforts"]) else next((e for e in AUTO_EFFORTS if e in chosen["efforts"]), "")
+            elif default_tier and (not chosen["efforts"] or default_tier in chosen["efforts"]):
+                eff = default_tier
             else:
                 eff = next((e for e in AUTO_EFFORTS if e in chosen["efforts"]), "") if chosen["efforts"] else ""
         return chosen["slug"], eff, chosen["source"]
@@ -2154,6 +2575,8 @@ def resolve_model_and_effort(
             raise ValueError(f"模型 {hit['slug']} 未声明支持挡位 {eff_req}")
         if eff_req:
             eff = eff_req
+        elif c == "agy" and _AGY_EFFORT_SUFFIX_RE.search(hit["slug"]):
+            eff = ""
         else:
             cfg_eff = str(hit.get("configured_effort") or "").strip().lower()
             if cfg_eff and cfg_eff in ALL_EFFORTS and (not hit["efforts"] or cfg_eff in hit["efforts"]):
@@ -2162,10 +2585,18 @@ def resolve_model_and_effort(
                 eff = next((e for e in AUTO_EFFORTS if e in hit["efforts"]), "") if hit["efforts"] else ""
         return hit["slug"], eff, hit["source"]
 
-    matrix = profile.get("subscription_matrix", {}).get("models", {})
+    matrix = _profile_models_map(profile)
+    mapped_bare = mapped.split("/", 1)[1] if (c == "opencode" and "/" in mapped) else mapped
     known_meta = next(
         (v for k, v in matrix.items() if str(k).strip().casefold() == mapped.casefold() and isinstance(v, dict)),
         None,
+    ) or (
+        next(
+            (v for k, v in matrix.items() if str(k).strip().casefold() == mapped_bare.casefold() and isinstance(v, dict)),
+            None,
+        )
+        if mapped_bare != mapped
+        else None
     )
     if c == "claude":
         router_name = str(rules.get("router_card_name") or "PrimaryRouter")
@@ -2197,10 +2628,10 @@ def resolve_model_and_effort(
                     oc_known_efforts = [e for e in (bm.get("supported_efforts") or []) if e in ALL_EFFORTS]
                     break
         if not oc_known_efforts:
-            for grp in _OPENCODE_BUILTIN_PROVIDER_MODELS.values():
-                for bslug, _bdisp, beffs in grp:
-                    if bslug.casefold() == mapped.casefold():
-                        oc_known_efforts = [e for e in beffs if e in ALL_EFFORTS]
+            for grp in oc_provider_models.values():
+                for item in grp:
+                    if item["slug"].casefold() == mapped.casefold():
+                        oc_known_efforts = [e for e in item["efforts"] if e in ALL_EFFORTS]
                         break
                 if oc_known_efforts:
                     break
@@ -2209,5 +2640,4 @@ def resolve_model_and_effort(
         eff_final = eff_req or (next((e for e in AUTO_EFFORTS if e in oc_known_efforts), "") if oc_known_efforts else "")
         return mapped, eff_final, "explicit_passthrough"
 
-    # 未收录型号按原样传递给 CLI，不做静默降级替换
     return mapped, eff_req, "explicit_passthrough"

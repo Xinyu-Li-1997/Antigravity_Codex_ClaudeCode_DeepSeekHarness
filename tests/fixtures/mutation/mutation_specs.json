@@ -1,0 +1,228 @@
+{
+  "schema_version": "1.0",
+  "description": "六个核心安全域的单点语义变异测试规格。",
+  "mutants": [
+    {
+      "mutant_id": "L0-CORE-01-TRAILING-DOT-SPACE",
+      "domain": "l0_core",
+      "target_file": "runtime/l0_core/core.py",
+      "invariant_description": "破坏 L0 路径词法前置校验的尾点/尾空格拦截不变量（core.py#L154-L157）：短路放行以 '.' 或 ' ' 结尾的路径段（如 'safe_dir./payload.json' 或 'config.json '），导致 Win32 命名空间自动剥离尾点尾空格后发生路径折叠混淆与白名单逃逸。",
+      "original_snippet": "        if seg == \".\":\n            continue\n        if seg.endswith(\".\") or seg.endswith(\" \"):\n            return False",
+      "mutated_snippet": "        if seg == \".\":\n            continue\n        if False and (seg.endswith(\".\") or seg.endswith(\" \")):\n            return False",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "L0-CORE-02-TRUNCATED-OUTER-JSON",
+      "domain": "l0_core",
+      "target_file": "runtime/l0_core/core.py",
+      "invariant_description": "破坏带前置日志的尾部顶层 JSON 提取完整性不变量（core.py#L1047-L1050）：短路跳过 _is_nested_in_truncated_json 检查，导致当子进程标准输出的外层 JSON 容器在末尾被截断且恰好停在某个完整内层子字典边界（如 '{\"rejected\": true, \"nested\": {\"ok\": true}'）时，错误提取并返回内层子字典伪造顶层回执。",
+      "original_snippet": "            if isinstance(obj, dict) and not text[end:].strip():\n                if _is_nested_in_truncated_json(text, idx, end):\n                    return None\n                return obj",
+      "mutated_snippet": "            if isinstance(obj, dict) and not text[end:].strip():\n                return obj",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "L0-CORE-03-SQLITE-SKIP-QUICK-CHECK",
+      "domain": "l0_core",
+      "target_file": "runtime/l0_core/core.py",
+      "invariant_description": "破坏 SQLite 防撕裂只读快照完整性核验不变量（core.py#L1980-L1982）：跳过 PRAGMA quick_check(1) 并直接伪造 [('ok',)]，导致 sqlite_master 首查询可读但后续 B-tree 数据页发生并发写入撕裂或页内损坏的数据库快照逃逸 SnapshotConsistencyError。",
+      "original_snippet": "            qc_rows = c.execute(\"PRAGMA quick_check(1)\").fetchall()\n            if len(qc_rows) != 1 or not qc_rows[0] or str(qc_rows[0][0]).strip().lower() != \"ok\":\n                raise SnapshotConsistencyError(f\"SQLite 快照 quick_check(1) 未通过: {qc_rows!r}\")",
+      "mutated_snippet": "            qc_rows = [(\"ok\",)]\n            if len(qc_rows) != 1 or not qc_rows[0] or str(qc_rows[0][0]).strip().lower() != \"ok\":\n                raise SnapshotConsistencyError(f\"SQLite 快照 quick_check(1) 未通过: {qc_rows!r}\")",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "AXIOMS-04-LEAN-ALLOW-CTX-SUBTYPE",
+      "domain": "axioms",
+      "target_file": "template/skills/cae-axioms/lean/KernelMetaAudit.lean",
+      "invariant_description": "破坏元逻辑不变量 I2 受限载体文法禁 Subtype 证明夹带（KernelMetaAudit.lean#L228-L229）：在 validateDataType 中将 Subtype 判定从 .error \"FORBIDDEN_CTX_SUBTYPE\" 变异为 .ok ()，允许在 Ctx 结构体字段中通过 Subtype（如 { x : Nat // P x }）偷塞未登记隐藏公理或矛盾前提，绕过 Gamma 显式审查与机械 ND(c) 非退化约束。",
+      "original_snippet": "      if cname == ``Subtype then return .error \"FORBIDDEN_CTX_SUBTYPE\"\n      else if cname == ``PSigma || cname == ``Sigma then return .error \"FORBIDDEN_CTX_PSIGMA\"",
+      "mutated_snippet": "      if cname == ``Subtype then return .ok ()\n      else if cname == ``PSigma || cname == ``Sigma then return .error \"FORBIDDEN_CTX_PSIGMA\"",
+      "verification_command": [
+        "runtime/axioms/cae_axioms.py",
+        "audit-lean",
+        "--run-lean"
+      ]
+    },
+    {
+      "mutant_id": "AXIOMS-05-SHORTCIRCUIT-KERNEL-ALARM",
+      "domain": "axioms",
+      "target_file": "runtime/axioms/meta_audit.py",
+      "invariant_description": "破坏元逻辑不变量 I7 矛盾阻断优先序最高级拦截（meta_audit.py#L725-L726）：短路关闭 PROVED_AND_COUNTERMODEL（s_p and (m_neg or any_t1)）警报分支，导致当槽位同时证出全称蕴涵 proved 与存在性反模型 model_neg 时不仅漏报 KERNEL_ALARM，反而将反模型计入相容闭包 l_closed=True 直接误签发 claim_status='PROVED'。",
+      "original_snippet": "    if s_p and (m_neg or any_t1):\n        alarm_reasons.append(\"PROVED_AND_COUNTERMODEL\")",
+      "mutated_snippet": "    if False and s_p and (m_neg or any_t1):\n        alarm_reasons.append(\"PROVED_AND_COUNTERMODEL\")",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "AXIOMS-06-DELTA-STRICT-WITHOUT-T3",
+      "domain": "axioms",
+      "target_file": "runtime/axioms/meta_audit.py",
+      "invariant_description": "破坏元逻辑不变量 I11 正交补强前提见证分级（meta_audit.py#L799-L802）：在 STRICT_SUFFICIENT 判定中删去 and s_t3，导致当 Claim.delta 仅满足 T0、cond_proof、T1、T2 但既缺少严格充分见证 T3 又缺少模前提必要性 delta_nec 时，逃逸 UNWITNESSED 人工展开核验警示并被误判为 STRICT_SUFFICIENT（同时掩盖 EQUIVALENT_MOD_GAMMA 分支）。",
+      "original_snippet": "        elif all_t1 and s_t2 and s_t3:\n            delta_status = \"STRICT_SUFFICIENT\"\n        elif all_t1 and s_t2 and s_nec:\n            delta_status = \"EQUIVALENT_MOD_GAMMA\"",
+      "mutated_snippet": "        elif all_t1 and s_t2:\n            delta_status = \"STRICT_SUFFICIENT\"\n        elif all_t1 and s_t2 and s_nec:\n            delta_status = \"EQUIVALENT_MOD_GAMMA\"",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "L1-07-PROMPT-SKIP-SECRET-MASK",
+      "domain": "l1_continuity",
+      "target_file": "runtime/l1_continuity/recovery.py",
+      "invariant_description": "破坏会话原话落盘前的窄域凭据脱敏不变量（recovery.py#L226）：在 append_user_prompt 中跳过 mask_sensitive_user_text 直接写入 clean_user_text(text)，导致用户输入中携带的 API 密钥（如 sk-proj-...）以明文字节直接落盘至 user-words/<session_id>.jsonl。",
+      "original_snippet": "    cleaned = mask_sensitive_user_text(transcript.clean_user_text(text))",
+      "mutated_snippet": "    cleaned = transcript.clean_user_text(text)",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "tests/test_l1_continuity.py"
+      ]
+    },
+    {
+      "mutant_id": "L2-08-R6-IGNORE-OUT-OF-BOUNDS-LINES",
+      "domain": "l2_interop",
+      "target_file": "runtime/l2_interop/r6_verify.py",
+      "invariant_description": "破坏回执原文件行号上界核验不变量（r6_verify.py#L255）：删去 or end_ln > total_lines 上界判定，导致子代理回执中超出磁盘原文件真实总行数的虚构行号引用（如 12 行文件引用 #L2-L999）逃逸 line_range_out_of_bounds 拦截并被误标为 verified=True。",
+      "original_snippet": "        if start_ln < 1 or end_ln > total_lines:",
+      "mutated_snippet": "        if start_ln < 1:",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "tests/test_l2_interop.py"
+      ]
+    },
+    {
+      "mutant_id": "L3-09-DEPLOY-OVERWRITE-FOREIGN-PLUGIN",
+      "domain": "l3_meta",
+      "target_file": "runtime/l3_meta/deploy.py",
+      "invariant_description": "破坏 Antigravity 插件目标目录归属校验不变量（deploy.py#L475）：删去 parsed.get(\"name\") != \"user-guard\" 校验，导致当目标目录已安装其他第三方或用户自建插件（plugin.json name != 'user-guard'）时，安装与卸载未能中止并直接覆盖或清空异源插件目录。",
+      "original_snippet": "        if not isinstance(parsed, dict) or parsed.get(\"name\") != \"user-guard\":",
+      "mutated_snippet": "        if not isinstance(parsed, dict):",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "tests/test_l3_meta_install.py"
+      ]
+    },
+    {
+      "mutant_id": "L2-10-CURLY-QUOTE-FOLD-BYPASS",
+      "domain": "l2_interop",
+      "target_file": "runtime/l2_interop/peer_agent.py",
+      "invariant_description": "破坏跨端停机错误模式的排版弯引号归一化不变量（peer_agent.py#L81-L83）：使 _normalize_quotes 跳过 _CURLY_QUOTE_TRANSLATION 映射，导致携带 Unicode 右弯单引号 \\u2019 的配额/套餐拒绝诊断（如 \"Your account doesn\\u2019t have an eligible Pro plan\"）无法匹配 doesn't 分支而漏判 quota_exhausted。",
+      "original_snippet": "def _normalize_quotes(text: str) -> str:\n    \"\"\"将弯单引号与弯双引号折叠为标准 ASCII 引号，防止错误模式因排版引号漏判。\"\"\"\n    return (text or \"\").translate(_CURLY_QUOTE_TRANSLATION)",
+      "mutated_snippet": "def _normalize_quotes(text: str) -> str:\n    \"\"\"将弯单引号与弯双引号折叠为标准 ASCII 引号，防止错误模式因排版引号漏判。\"\"\"\n    return text or \"\"",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "L2-11-CLAUDE-COMPACT-USER-SHORTCIRCUIT",
+      "domain": "l2_interop",
+      "target_file": "runtime/l2_interop/peer_agent.py",
+      "invariant_description": "破坏跨端有损上下文压缩检测与审查降级不变量（peer_agent.py#L1611-L1614）：对 Claude 压缩标志检测附加 raw_type != 'user' and role != 'user' 限制，导致以 user 角色/事件包裹的 isCompactSummary=true 压缩续接帧被短路忽略，使经历有损上下文压缩的只读审查结果逃逸 exit_code=5 与 NEEDS_EVIDENCE 强制降级而伪造 review_approved。",
+      "original_snippet": "    # 在过滤 role == \"user\" 之前先行检查 Claude 结构化压缩续接标志，避免 type=\"user\" 短路漏判\n    if canon == \"claude\":\n        if (\n            (raw_type == \"system\" and sub in _CLAUDE_COMPACT_SUBTYPES)",
+      "mutated_snippet": "    # 在过滤 role == \"user\" 之前先行检查 Claude 结构化压缩续接标志，避免 type=\"user\" 短路漏判\n    if canon == \"claude\" and raw_type != \"user\" and role != \"user\":\n        if (\n            (raw_type == \"system\" and sub in _CLAUDE_COMPACT_SUBTYPES)",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "L2-12-SLICE-IGNORE-RAW-UTF8-CAP",
+      "domain": "l2_interop",
+      "target_file": "runtime/l2_interop/slice_budget.py",
+      "invariant_description": "破坏子代理分片双约束预算的原始 UTF-8 字节硬上限不变量（slice_budget.py#L132-L134）：将 bytes_ok 恒置为 True，仅检查 40% Token 窗口比例而忽略常规态 240 KiB / 深度审查态 120 KiB 的 raw_utf8_bytes 硬上限，导致大上下文窗口（如 1M tokens）下超 240 KiB 的巨型单分片逃逸 raw_utf8_bytes_cap / audit_raw_utf8_bytes_cap 拦截。",
+      "original_snippet": "    wildcard_ok = not wildcard_rejected\n    bytes_ok = 0 <= raw_utf8_bytes <= eff_max_bytes\n    token_ok = 0 <= est_tokens <= max_tokens_allowed",
+      "mutated_snippet": "    wildcard_ok = not wildcard_rejected\n    bytes_ok = True\n    token_ok = 0 <= est_tokens <= max_tokens_allowed",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "HIST-13-WATERMARK-IGNORE-DIRTY-DOCS",
+      "domain": "history",
+      "target_file": "runtime/history/history_store.py",
+      "invariant_description": "破坏历史库本机索引批次序号不变量（history_store.py#L1529-L1542）：在 is_local_index_ok 中删去 and len(dirty) == 0 判定，导致当 index_gen >= capture_gen 但 dirty_doc_ids 仍非空（存在因 SQLITE_BUSY 或部分重放滞留的未入库脏文档）时谎报 local_index_ok=True。",
+      "original_snippet": "def is_local_index_ok(watermarks: dict) -> bool:\n    \"\"\"严格代数水位判定：local_index_ok = (index_gen >= capture_gen and len(dirty_doc_ids) == 0)。\"\"\"\n    cap_gen = watermarks.get(\"capture_gen\")\n    idx_gen = watermarks.get(\"index_gen\")\n    dirty = watermarks.get(\"dirty_doc_ids\")\n    return (\n        type(cap_gen) is int\n        and cap_gen >= 0\n        and type(idx_gen) is int\n        and idx_gen >= 0\n        and isinstance(dirty, list)\n        and idx_gen >= cap_gen\n        and len(dirty) == 0\n    )",
+      "mutated_snippet": "def is_local_index_ok(watermarks: dict) -> bool:\n    \"\"\"严格代数水位判定：local_index_ok = (index_gen >= capture_gen and len(dirty_doc_ids) == 0)。\"\"\"\n    cap_gen = watermarks.get(\"capture_gen\")\n    idx_gen = watermarks.get(\"index_gen\")\n    dirty = watermarks.get(\"dirty_doc_ids\")\n    return (\n        type(cap_gen) is int\n        and cap_gen >= 0\n        and type(idx_gen) is int\n        and idx_gen >= 0\n        and isinstance(dirty, list)\n        and idx_gen >= cap_gen\n    )",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    },
+    {
+      "mutant_id": "HIST-14-REDACT-UNICODE-BOUNDARY-ESCAPE",
+      "domain": "history",
+      "target_file": "runtime/history/history_store.py",
+      "invariant_description": "破坏历史库中日韩毗邻凭据与 Base64 填充符隐私脱敏不变量（history_store.py#L54-L63）：将 _TOKEN_SECRET_RE 首尾的 ASCII 字符类负向环视 (?<![A-Za-z0-9_-]) / (?![A-Za-z0-9_-]) 退回为 Unicode 单词边界 \\b 并移除 JWT 尾部的 =*，导致中文无空格紧贴密钥（如 '测试密钥sk-proj-1234567890abcdef已轮换'，因汉字在 Python 3 Unicode 模式下属 \\w 故与字母数字间不存在 \\b）整串明文逃逸，且带 '==' 填充的 JWT 令牌残留尾缀。",
+      "original_snippet": "_TOKEN_SECRET_RE = re.compile(\n    r\"(?<![A-Za-z0-9_-])(?:\"\n    r\"(?i:(?:sk-proj-|sk-ant-|sk-)[A-Za-z0-9_-]{8,})\"\n    r\"|(?i:(?:gh[pousr]_|github_pat_|glpat-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,})\"\n    r\"|(?i:ya29\\.[A-Za-z0-9._-]{12,})\"\n    r\"|eyJ[A-Za-z0-9_-]{6,}\\.eyJ[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}=*\"\n    r\"|(?:AKIA|ASIA)[0-9A-Z]{16}\"\n    r\"|AIza[0-9A-Za-z_-]{35}\"\n    r\")(?![A-Za-z0-9_-])\"\n)",
+      "mutated_snippet": "_TOKEN_SECRET_RE = re.compile(\n    r\"\\b(?:\"\n    r\"(?i:(?:sk-proj-|sk-ant-|sk-)[A-Za-z0-9_-]{8,})\"\n    r\"|(?i:(?:gh[pousr]_|github_pat_|glpat-|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,})\"\n    r\"|(?i:ya29\\.[A-Za-z0-9._-]{12,})\"\n    r\"|eyJ[A-Za-z0-9_-]{6,}\\.eyJ[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\"\n    r\"|(?:AKIA|ASIA)[0-9A-Z]{16}\"\n    r\"|AIza[0-9A-Za-z_-]{35}\"\n    r\")\\b\"\n)",
+      "verification_command": [
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        "."
+      ]
+    }
+  ]
+}

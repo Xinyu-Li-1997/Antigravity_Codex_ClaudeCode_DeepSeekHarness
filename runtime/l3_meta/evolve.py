@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""上游环境与版本全量核查引擎：双侧五端载体盘点、固定公开源版本比较、CC Switch 冲突诊断、更新后适配检查与全 LLM 模型更新建议。"""
+"""上游环境与版本全量核查引擎：双侧五端载体盘点、公开源版本比较、CC Switch 冲突诊断、更新适配检查与实机 CLI 动态模型子集核对。"""
 
 from __future__ import annotations
 
@@ -15,10 +15,13 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import time
 from typing import Any
 import urllib.error
 import urllib.request
+
+sys.dont_write_bytecode = True
 
 from runtime.l0_core import core
 from runtime.l2_interop import catalog
@@ -61,6 +64,8 @@ REQUIRED_CLI_FLAGS: dict[str, tuple[tuple[str, ...], ...]] = {
         ("--ephemeral",),
         ("--skip-git-repo-check",),
         ("--effort",),
+        ("--no-subagents",),
+        ("--disable",),
     ),
     "claude": (
         ("--output-format",),
@@ -90,7 +95,7 @@ REQUIRED_CLI_FLAGS: dict[str, tuple[tuple[str, ...], ...]] = {
 
 MONITORED_CLI_FLAGS: dict[str, tuple[str, ...]] = {
     "agy": ("--input-format", "--output-format", "--print-timeout", "--disable-slash-commands", "--mode", "--sandbox", "--model", "--effort"),
-    "codex": ("-a", "--ask-for-approval", "exec", "--json", "-s", "--sandbox", "-c", "--config", "--skip-git-repo-check", "-C", "-m", "--model", "--enable", "--disable", "--ephemeral", "-p", "--profile", "--strict-config", "-o", "--output-last-message", "--effort"),
+    "codex": ("-a", "--ask-for-approval", "exec", "--json", "-s", "--sandbox", "-c", "--config", "--skip-git-repo-check", "-C", "-m", "--model", "--enable", "--disable", "--no-subagents", "--ephemeral", "-p", "--profile", "--strict-config", "-o", "--output-last-message", "--effort"),
     "claude": ("-p", "--output-format", "--verbose", "--disable-slash-commands", "--permission-mode", "--permission-prompts", "--tools", "--model", "--effort", "--no-session-persistence", "--desktop", "--autocompact"),
     "dsh": ("--profile", "--patch", "--json", "--permission-mode", "--approval-policy", "web", "--dump-config", "--dump-default-config", "--dump-config-schema"),
     "opencode": ("--standalone", "--auto", "--model", "--prompt", "run", "--agent", "--format", "--archived", "--worktree", "session"),
@@ -102,6 +107,14 @@ BUILTIN_WATCH_SIGNALS: dict[str, tuple[str, ...]] = {
     "claude": ("--safe-mode", "--restricted", "--include-hook-events", "--strict-mcp-config", "ultrareview", "--autocompact"),
     "dsh": ("--from-default-profile", "--session-id", "--add-dir", "rescue"),
     "opencode": ("--hooks", "--sandbox", "--readonly", "--no-skills"),
+}
+
+_KNOWN_ADAPTED_CAPABILITIES: dict[str, frozenset[str]] = {
+    "agy": frozenset({"--dangerously-skip-permissions"}),
+    "codex": frozenset({"--effort", "--strict-config", "--ignore-user-config", "-o", "--output-last-message", "remote-control"}),
+    "claude": frozenset({"--include-hook-events", "--strict-mcp-config", "ultrareview", "--autocompact"}),
+    "dsh": frozenset({"--patch", "--from-default-profile", "--session-id", "--add-dir", "rescue"}),
+    "opencode": frozenset(),
 }
 
 _HELP_OPT_HEADER_RE = re.compile(r"^ {1,10}((?:-[A-Za-z0-9],\s*)?(?:--[A-Za-z0-9][A-Za-z0-9_-]*|-[A-Za-z0-9]))\b(.*)$")
@@ -144,13 +157,49 @@ _SEMVER_RE = re.compile(
     r"v?(\d+(?:\.\d+){1,3})(?:-(?![0-9a-f]{7,64}\b)([A-Za-z]+)[.-]?(?:(\d+(?:\.\d+)*))?)?",
     re.I,
 )
-_LLM_CANDIDATE_PATTERNS: dict[str, re.Pattern[str]] = {
-    "codex_models": re.compile(r"\bgpt-[4-9](?:\.\d+)*(?:-[a-z0-9]+){1,3}\b", re.I),
-    "antigravity": re.compile(r"\bgemini-\d+(?:\.\d+)*(?:-[a-z0-9]+){1,3}\b", re.I),
-    "claude": re.compile(r"\bclaude-(?:sonnet|opus|haiku)-\d+(?:[.-]\d+)*\b", re.I),
-    "kimi": re.compile(r"\b(?:kimi-k\d+(?:\.\d+)*(?:-[a-z0-9]+)*|k\d+(?:\.\d+)+-[a-z0-9]+(?:\[1m\])?)\b", re.I),
-    "deepseek": re.compile(r"\bdeepseek-(?:chat|reasoner|flash|v\d+(?:\.\d+)*(?:-[a-z0-9]+)*)\b", re.I),
-}
+
+# ASCII 字符类环视脱敏规则（避免 Python Unicode \b 在紧邻中日韩文字或 Base64 尾缀 = 时失效）
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_ASCII_BEARER_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])((?:Authorization[ \t]*:[ \t]*)?(?:Bearer|Basic)[ \t]+)"
+    r"[A-Za-z0-9._~+/-]{8,}=*(?![A-Za-z0-9_-])"
+)
+_ASCII_SECRET_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"(?i:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{8,})"
+    r"|AIza[0-9A-Za-z_-]{16,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?i:gh[pousr]_[A-Za-z0-9]{16,})"
+    r"|(?i:github_pat_[A-Za-z0-9_]{16,})"
+    r"|(?i:glpat-[A-Za-z0-9_-]{12,})"
+    r"|(?i:hf_[A-Za-z0-9]{12,})"
+    r"|(?i:xox[baprs]-[A-Za-z0-9-]{10,})"
+    r"|(?i:ya29\.[0-9A-Za-z._-]{12,})"
+    r"|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}=*"
+    r")(?![A-Za-z0-9_-])"
+)
+
+
+def redact_secret_tokens(text: str) -> str:
+    """使用 ASCII 字符类环视遮蔽错误摘要中的密钥令牌与授权头（兼容紧贴中文字符与 Base64 填充尾缀，保留本机路径排障上下文）。"""
+    raw = text or ""
+    if not raw:
+        return ""
+    out = _PRIVATE_KEY_BLOCK_RE.sub("<REDACTED>", raw)
+    out = _ASCII_BEARER_SECRET_RE.sub(r"\1<REDACTED>", out)
+    out = _ASCII_SECRET_TOKEN_RE.sub("<REDACTED>", out)
+    return out
+
+
+def is_peer_adaptation_ok(wsl_res: Any) -> bool:
+    """严格判定跨侧（WSL）探测与参数适配状态：仅当结果为字典、未显式标记 ok=False 且 adaptation_ok 严格为布尔 True 时通过。"""
+    if not isinstance(wsl_res, dict):
+        return False
+    if "ok" in wsl_res and wsl_res.get("ok") is not True:
+        return False
+    return wsl_res.get("adaptation_ok") is True
 
 
 def _parse_version_key(raw: str | None) -> tuple[tuple[int, ...], int, Any, tuple[int, ...]] | None:
@@ -297,8 +346,12 @@ def _gallery_version(rows: list[dict[str, Any]], target: str) -> str | None:
         if platform_id not in ("universal", target) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
             continue
         props = item.get("properties") or []
-        if any(isinstance(p, dict) and p.get("key") == "Microsoft.VisualStudio.Code.PreRelease"
-               and str(p.get("value")).lower() == "true" for p in props):
+        if any(
+            isinstance(p, dict)
+            and p.get("key") == "Microsoft.VisualStudio.Code.PreRelease"
+            and str(p.get("value")).lower() == "true"
+            for p in props
+        ):
             continue
         available.append(version)
     return max(available, key=_parse_version_key, default=None)
@@ -306,23 +359,36 @@ def _gallery_version(rows: list[dict[str, Any]], target: str) -> str | None:
 
 def _extension_release(ext_id: str, market: str, *, offline: bool) -> dict[str, Any]:
     """只发送公开扩展标识，不向扩展市场提交本机目录、版本或配置。"""
-    url = ("https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery"
-           if market == "vscode" else "https://open-vsx.org/vscode/gallery/extensionquery")
+    url = (
+        "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery"
+        if market == "vscode"
+        else "https://open-vsx.org/vscode/gallery/extensionquery"
+    )
     result = {"source": url, "extension": ext_id, "status": "offline_skipped", "platforms": {}}
     if offline:
         return result
-    body = {"filters": [{"criteria": [{"filterType": 7, "value": ext_id}], "pageNumber": 1, "pageSize": 1}],
-            "flags": 1 | 16 | 128}
-    req = urllib.request.Request(url, json.dumps(body).encode(), headers={
-        "Content-Type": "application/json", "Accept": "application/json;api-version=7.2-preview.1",
-        "User-Agent": "user-guard-evolve",
-    })
+    body = {
+        "filters": [{"criteria": [{"filterType": 7, "value": ext_id}], "pageNumber": 1, "pageSize": 1}],
+        "flags": 1 | 16 | 128,
+    }
+    req = urllib.request.Request(
+        url,
+        json.dumps(body).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json;api-version=7.2-preview.1",
+            "User-Agent": "user-guard-evolve",
+        },
+    )
     try:
         with urllib.request.urlopen(req, timeout=15) as response:
             data = json.loads(response.read(16 * 1024 * 1024))
         candidates = data["results"][0]["extensions"]
-        entry = next(e for e in candidates
-                     if f"{e['publisher']['publisherName']}.{e['extensionName']}".casefold() == ext_id.casefold())
+        entry = next(
+            e
+            for e in candidates
+            if f"{e['publisher']['publisherName']}.{e['extensionName']}".casefold() == ext_id.casefold()
+        )
         versions = entry["versions"]
         for target in ("win32-x64", "linux-x64", "win32-arm64", "linux-arm64", "universal"):
             result["platforms"][target] = _gallery_version(versions, target)
@@ -332,11 +398,11 @@ def _extension_release(ext_id: str, market: str, *, offline: bool) -> dict[str, 
     return result
 
 
-def _compare_extensions(environments, releases, comparisons, *, offline: bool) -> None:
+def _compare_extensions(environments: list[dict[str, Any]], releases: dict[str, Any], comparisons: dict[str, Any], *, offline: bool) -> None:
     for idx, env in enumerate(environments):
         if not env.get("ok"):
             continue
-        for client, entries in env.get("extensions", {}).items():
+        for client, entries in (env.get("extensions") or {}).items():
             if client not in VSIX_EXTENSION_IDS:
                 continue
             for entry in entries:
@@ -352,8 +418,10 @@ def _compare_extensions(environments, releases, comparisons, *, offline: bool) -
                 latest = versions.get(target) or versions.get("universal")
                 prefix = "wsl:" if idx else ""
                 comparisons[f"{prefix}{host}:{client}.extension"] = {
-                    "installed": entry["version"], "latest": latest,
-                    "status": compare_versions(entry["version"], latest), "market": market,
+                    "installed": entry["version"],
+                    "latest": latest,
+                    "status": compare_versions(entry["version"], latest),
+                    "market": market,
                     "target_platform": target,
                 }
 
@@ -364,9 +432,13 @@ def _extension_registry(root: Path) -> dict[str, dict[str, Any]]:
         try:
             rows = json.loads(core.read_bounded_bytes(index, 4 * 1024 * 1024).decode("utf-8-sig"))
             if isinstance(rows, list):
-                return {str(row["identifier"]["id"]).casefold(): row for row in rows
-                        if isinstance(row, dict) and isinstance(row.get("identifier"), dict)
-                        and row["identifier"].get("id")}
+                return {
+                    str(row["identifier"]["id"]).casefold(): row
+                    for row in rows
+                    if isinstance(row, dict)
+                    and isinstance(row.get("identifier"), dict)
+                    and row["identifier"].get("id")
+                }
         except (OSError, ValueError):
             pass
     return {}
@@ -688,7 +760,7 @@ def _detect_desktop_and_extensions() -> dict[str, Any]:
                         item = registry.get(ext_id.casefold(), {})
                         if item.get("relativeLocation") and item["relativeLocation"] != child.name:
                             continue
-                        ver = _read_pkg_json_version(child / "package.json") or child.name[len(prefix) :]
+                        ver = _read_pkg_json_version(child / "package.json") or child.name[len(prefix):]
                         if item.get("version") and item["version"] != ver:
                             continue
                         meta = item.get("metadata")
@@ -808,8 +880,9 @@ def audit_client_adaptation(
     *,
     help_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """核查五客户端更新后的命令行参数兼容性与新特性适配信号。"""
+    """核查五客户端更新后的命令行参数兼容性与新特性适配信号（原生兼容 Schema v2）。"""
     baselines = (profile.get("client_capability_baselines") or {}).get("clients") or {}
+    clients_v2 = profile.get("clients") if isinstance(profile.get("clients"), dict) else {}
     guide_path = repo / "docs" / "workflow-guide.md"
     guide_text = guide_path.read_text(encoding="utf-8-sig") if guide_path.is_file() else ""
     canon_to_base = {
@@ -828,8 +901,9 @@ def audit_client_adaptation(
     use_wsl_baseline = sys_name in ("wsl", "linux") or (os.name != "nt" and sys_name != "windows")
 
     for canon, bname in canon_to_base.items():
-        cinfo = (fleet.get("clients") or {}).get(canon, {})
+        cinfo = (fleet.get("clients") or {}).get(canon) or (fleet.get("clients") or {}).get(bname) or {}
         base = baselines.get(bname) or {}
+        c_v2 = clients_v2.get(canon) if isinstance(clients_v2.get(canon), dict) else {}
         help_txt = ""
         if help_overrides is not None:
             help_txt = help_overrides.get(canon, "")
@@ -859,6 +933,7 @@ def audit_client_adaptation(
             set(base.get("adapted_hook_events") or [])
             | set(base.get("adapted_native_modes") or [])
             | set((base.get("deferred_or_excluded_capabilities") or {}).keys())
+            | set(_KNOWN_ADAPTED_CAPABILITIES.get(canon, frozenset()))
             | {fl for grp in REQUIRED_CLI_FLAGS.get(canon, ()) for fl in grp}
         )
         watch_pool = list(dict.fromkeys([*(base.get("probe_watch_signals") or []), *BUILTIN_WATCH_SIGNALS.get(canon, ())]))
@@ -884,10 +959,10 @@ def audit_client_adaptation(
             "cli_inspected": bool(help_txt),
             "installed_version": cinfo.get("cli_version") or "",
             "tested_baseline_version": tested_baseline_ver,
+            "hook_protocol": str(c_v2.get("hook_protocol") or ""),
             "missing_required_flags": missing_required,
             "deprecated_flags": client_deprecated,
             "new_capability_signals": detected_new,
-            "adapted_hook_events": base.get("adapted_hook_events") or [],
             "missing_guide_highlights": missing_in_guide,
         }
 
@@ -900,85 +975,126 @@ def audit_client_adaptation(
     }
 
 
+def _normalize_family_slug(canon: str, raw_slug: str) -> str:
+    low = raw_slug.strip().casefold()
+    if canon == "opencode" and "/" in low:
+        return low.split("/", 1)[1]
+    if canon in ("agy", "antigravity"):
+        return _AGY_EFFORT_SUFFIX_RE.sub("", low)
+    return low
+
+
 def build_llm_recommendations(
     fleet: dict[str, Any],
     profile: dict[str, Any],
     *,
     offline: bool = False,
 ) -> dict[str, Any]:
-    """汇总本机目录、CC Switch 卡片与官方模型文档，生成待用户审定的模型更新建议。"""
-    matrix_models = (profile.get("subscription_matrix") or {}).get("models") or {}
-    matrix_by_lower = {
-        str(k).strip().casefold(): v
-        for k, v in matrix_models.items()
-        if isinstance(v, dict)
-    }
-    known_slugs = {k.casefold() for k in matrix_models}
-    for m_cfg in matrix_models.values():
-        if isinstance(m_cfg, dict) and m_cfg.get("served_version"):
-            known_slugs.add(str(m_cfg["served_version"]).casefold())
-    for c_rules in (profile.get("client_catalog_rules") or {}).values():
-        if isinstance(c_rules, dict):
-            for bm in c_rules.get("builtin_models") or []:
-                if isinstance(bm, dict):
-                    if bm.get("slug"):
-                        known_slugs.add(str(bm["slug"]).casefold())
-                    if bm.get("served_version"):
-                        known_slugs.add(str(bm["served_version"]).casefold())
+    """基于 catalog 实机 CLI 动态子集核对、本机模型缓存与配置表（Schema v2）生成待用户审定的模型更新建议（零网页正则刮词、零跳过 profile 自证）。"""
+    _ = offline
+    matrix_models = catalog._profile_models_map(profile)
+    matrix_by_lower: dict[str, dict[str, Any]] = {}
+    known_slugs: set[str] = set()
+    for raw_k, m_cfg in matrix_models.items():
+        if not isinstance(m_cfg, dict):
+            continue
+        low_k = str(raw_k).strip().casefold()
+        if not low_k:
+            continue
+        matrix_by_lower[low_k] = m_cfg
+        known_slugs.add(low_k)
+        if m_cfg.get("served_version"):
+            known_slugs.add(str(m_cfg["served_version"]).strip().casefold())
 
-    retiring_res = [
-        re.compile(pat, re.I)
-        for pat in ((profile.get("excluded_or_retiring") or {}).get("agy_retiring_patterns") or [])
-        if isinstance(pat, str)
-    ]
-    agy_blocked_tokens = tuple(
-        str(t).strip().casefold()
-        for t in (((profile.get("client_catalog_rules") or {}).get("agy") or {}).get("blocked_auto_tokens") or [])
-        if str(t).strip()
-    )
-    agy_api_override = bool((((fleet.get("clients") or {}).get("agy")) or {}).get("api_override_active"))
+    for canon in catalog.CLIENTS:
+        c_rules = catalog._client_selection_rules(profile, canon)
+        for bm in c_rules.get("builtin_models") or []:
+            if isinstance(bm, dict):
+                if bm.get("slug"):
+                    known_slugs.add(str(bm["slug"]).strip().casefold())
+                if bm.get("served_version"):
+                    known_slugs.add(str(bm["served_version"]).strip().casefold())
+        for alias_target in (c_rules.get("alias_map") or {}).values():
+            if isinstance(alias_target, str) and alias_target.strip():
+                known_slugs.add(alias_target.strip().casefold())
 
     def _is_known_slug(canon_or_src: str, raw_slug: str) -> bool:
-        low = raw_slug.casefold()
+        low = raw_slug.strip().casefold()
+        if not low:
+            return True
         if low in known_slugs:
             return True
-        if canon_or_src == "opencode" and "/" in low:
-            tail = low.split("/", 1)[1]
-            if tail in known_slugs:
-                return True
-        if canon_or_src in ("agy", "antigravity"):
-            stripped = _AGY_EFFORT_SUFFIX_RE.sub("", low)
-            if stripped in known_slugs:
-                return True
-        return False
+        fam = _normalize_family_slug(canon_or_src, low)
+        return fam in known_slugs
+
+    agy_api_override = bool((((fleet.get("clients") or {}).get("agy")) or {}).get("api_override_active"))
 
     unregistered_local: list[dict[str, str]] = []
-    retiring_detected: list[dict[str, str]] = []
+    seen_unregistered: set[tuple[str, str]] = set()
+    stale_profile_models: list[dict[str, str]] = []
+    missing_live_models_all: list[dict[str, str]] = []
     context_window_drifts: list[dict[str, Any]] = []
     seen_window_drifts: set[tuple[str, str]] = set()
+    live_cli_reconciliation: dict[str, dict[str, Any]] = {}
+
     for canon, cinfo in (fleet.get("clients") or {}).items():
+        if not isinstance(cinfo, dict):
+            continue
         skip_unregistered = (canon == "agy" and agy_api_override)
+        completeness = str(cinfo.get("discovery_completeness") or "unprobed")
+        live_slugs = [str(s).strip() for s in (cinfo.get("live_cli_models") or []) if str(s).strip()]
+        missing_live = [str(s).strip() for s in (cinfo.get("missing_live_models") or []) if str(s).strip()]
+        live_lower_families = {_normalize_family_slug(canon, s) for s in live_slugs} | {s.casefold() for s in live_slugs}
+
+        for miss_slug in missing_live:
+            missing_live_models_all.append({"client": canon, "slug": miss_slug})
+            if not skip_unregistered and not _is_known_slug(canon, miss_slug):
+                ukey = (canon, miss_slug.casefold())
+                if ukey not in seen_unregistered:
+                    seen_unregistered.add(ukey)
+                    unregistered_local.append({"client": canon, "slug": miss_slug, "source": "live_cli"})
+
+        for live_slug in live_slugs:
+            if not skip_unregistered and not _is_known_slug(canon, live_slug):
+                ukey = (canon, live_slug.casefold())
+                if ukey not in seen_unregistered:
+                    seen_unregistered.add(ukey)
+                    unregistered_local.append({"client": canon, "slug": live_slug, "source": "live_cli"})
+
+        client_stale_profile: list[str] = []
         for m in cinfo.get("models") or []:
+            if not isinstance(m, dict):
+                continue
             slug = str(m.get("slug") or "").strip()
-            src = str(m.get("source") or "")
+            src = str(m.get("source") or "unknown")
             if not slug:
                 continue
-            if not skip_unregistered and src in ("local_catalog", "provider_card", "client_config") and not _is_known_slug(canon, slug):
-                unregistered_local.append({"client": canon, "slug": slug, "source": src})
-            if any(rx.search(slug) for rx in retiring_res):
-                retiring_detected.append({"client": canon, "slug": slug, "source": src})
-            if not skip_unregistered and src == "local_catalog":
+            # 不跳过任何来源（含 live_cli、local_catalog、provider_card、client_config 与 profile）
+            if not skip_unregistered and not _is_known_slug(canon, slug):
+                ukey = (canon, slug.casefold())
+                if ukey not in seen_unregistered:
+                    seen_unregistered.add(ukey)
+                    unregistered_local.append({"client": canon, "slug": slug, "source": src})
+
+            # 实机 CLI 已完成探测时，核对静态 profile 条目是否仍真实存在于现役 CLI 输出中（解除静态 profile 自证）
+            if completeness == "complete" and src == "profile":
+                norm_fam = _normalize_family_slug(canon, slug)
+                if slug.casefold() not in live_lower_families and norm_fam not in live_lower_families:
+                    client_stale_profile.append(slug)
+                    stale_profile_models.append({"client": canon, "slug": slug, "source": "profile"})
+
+            if not skip_unregistered and src in ("local_catalog", "live_cli"):
                 cat_def = m.get("context_window") if (type(m.get("context_window")) is int and m.get("context_window") > 0) else None
                 cat_max_raw = m.get("max_context_window")
                 cat_max = cat_max_raw if (type(cat_max_raw) is int and cat_max_raw > 0) else None
                 if cat_def is not None or cat_max is not None:
                     low_slug = slug.casefold()
-                    meta = matrix_by_lower.get(low_slug)
+                    meta = matrix_by_lower.get(low_slug) or matrix_by_lower.get(_normalize_family_slug(canon, low_slug))
                     if isinstance(meta, dict) and catalog.model_supports_client(meta, canon):
-                        prof_max_raw = meta.get("context_window")
+                        prof_def_raw = meta.get("effective_net_window_tokens") or meta.get("catalog_default_context_window") or meta.get("context_window")
+                        prof_def = prof_def_raw if (type(prof_def_raw) is int and prof_def_raw > 0) else None
+                        prof_max_raw = meta.get("expanded_net_window_tokens") or meta.get("context_window") or prof_def
                         prof_max = prof_max_raw if (type(prof_max_raw) is int and prof_max_raw > 0) else None
-                        prof_def_raw = meta.get("catalog_default_context_window")
-                        prof_def = prof_def_raw if (type(prof_def_raw) is int and prof_def_raw > 0) else prof_max
                         if (
                             (cat_def is not None and prof_def is not None and cat_def != prof_def)
                             or (cat_max is not None and prof_max is not None and cat_max != prof_max)
@@ -993,95 +1109,52 @@ def build_llm_recommendations(
                                 "catalog_max_window": cat_max,
                             })
 
-    online_checks: dict[str, Any] = {}
-    online_candidates: list[dict[str, str]] = []
-    ref_sources = (profile.get("capability_ledger") or {}).get("reference_sources") or {}
-    excluded_vendors = (profile.get("excluded_or_retiring") or {}).get("excluded_vendors") or []
-    claude_native_excluded = any(
-        isinstance(item, dict)
-        and str(item.get("vendor") or "") == "anthropic_native_claude"
-        and str(item.get("status") or "").startswith("excluded")
-        for item in excluded_vendors
-    )
-
-    if offline:
-        for k, url in ref_sources.items():
-            if k == "claude" and claude_native_excluded:
-                online_checks[k] = {"status": "excluded_by_policy", "url": url, "new_candidates": []}
-            else:
-                online_checks[k] = {"status": "offline_skipped", "url": url, "new_candidates": []}
-    else:
-        def _probe_doc(item: tuple[str, str]) -> tuple[str, dict[str, Any]]:
-            k, url = item
-            if k == "claude" and claude_native_excluded:
-                return k, {"status": "excluded_by_policy", "url": url, "new_candidates": []}
-            body, err = _fetch_url_text(url)
-            if body is None:
-                return k, {"status": "unavailable", "error": err, "url": url, "new_candidates": []}
-            rx = _LLM_CANDIDATE_PATTERNS.get(k)
-            found: list[str] = []
-            if rx is not None:
-                noise = (
-                    "-block", "-texture", "-retirement", "-quickstart", "-in", "-in-google", "-and-",
-                    "-launch", "-release", "-guide", "-changelog", "-overview", "-migration", "-pricing", "-update",
-                )
-                for m in rx.findall(body):
-                    low = m.casefold()
-                    if any(low.endswith(suf) or suf in low for suf in noise):
-                        continue
-                    if any(r.search(m) for r in retiring_res):
-                        continue
-                    if k == "antigravity" and agy_blocked_tokens:
-                        parts_set = set(re.split(r"[-_.]+", low))
-                        if any(tok in parts_set for tok in agy_blocked_tokens):
-                            continue
-                    if not _is_known_slug(k, m) and low not in {x.casefold() for x in found}:
-                        found.append(m)
-            return k, {"status": "reachable", "url": url, "new_candidates": sorted(found)[:12]}
-
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            for k, rec in pool.map(_probe_doc, ref_sources.items()):
-                online_checks[k] = rec
-                for cand in rec.get("new_candidates") or []:
-                    online_candidates.append({"source": k, "slug": cand})
+        live_cli_reconciliation[canon] = {
+            "discovery_completeness": completeness,
+            "live_cli_model_count": len(live_slugs),
+            "missing_live_models": missing_live,
+            "stale_profile_models": client_stale_profile,
+            "subset_reconciled": bool(completeness == "complete" and not missing_live and not client_stale_profile),
+        }
 
     proposals: list[dict[str, Any]] = []
     if unregistered_local:
         proposals.append({
-            "kind": "register_local_models",
+            "kind": "register_discovered_models",
             "requires_user_approval": True,
-            "summary": f"本机目录或供应商卡片发现 {len(unregistered_local)} 个未登记进 fleet_profile.json 的型号，建议审定后按需收录。",
-            "items": unregistered_local[:12],
+            "summary": f"实机 CLI 或本机配置发现 {len(unregistered_local)} 个未收录至 fleet_profile.json 的型号，建议审定后按需更新。",
+            "items": unregistered_local[:20],
         })
-    if retiring_detected:
+    if missing_live_models_all:
         proposals.append({
-            "kind": "retire_legacy_models",
+            "kind": "reconcile_missing_live_cli_models",
             "requires_user_approval": True,
-            "summary": f"检测到 {len(retiring_detected)} 个命中退役模式的型号，建议切换至现役主力型号。",
-            "items": retiring_detected,
+            "summary": f"实机 CLI 现役枚举中存在 {len(missing_live_models_all)} 个未被本机目录完整覆盖的型号，需核对目录构建规则。",
+            "items": missing_live_models_all,
         })
-    if online_candidates:
+    if stale_profile_models:
         proposals.append({
-            "kind": "review_online_model_docs",
+            "kind": "prune_stale_profile_models",
             "requires_user_approval": True,
-            "summary": f"官方模型文档中发现 {len(online_candidates)} 个未收录候选型号，须结合本机实际目录核实后再决定是否更新推荐配置表。",
-            "items": online_candidates[:16],
+            "summary": f"实机 CLI 已完成枚举，检出 {len(stale_profile_models)} 个仅存于静态配置表而未出现在实机 CLI 中的型号。",
+            "items": stale_profile_models,
         })
     if context_window_drifts:
         proposals.append({
             "kind": "sync_model_context_windows",
             "requires_user_approval": True,
-            "summary": f"本机目录检测到 {len(context_window_drifts)} 个已登记型号的官方上下文窗口与 fleet_profile.json 存在差异，建议审定后按需同步。",
+            "summary": f"本机模型元数据检测到 {len(context_window_drifts)} 个已登记型号的上下文窗口与 fleet_profile.json 存在差异。",
             "items": context_window_drifts,
         })
 
     return {
         "requires_user_approval": True,
         "agy_api_override_filtered": agy_api_override,
+        "live_cli_reconciliation": live_cli_reconciliation,
         "unregistered_local_models": unregistered_local,
-        "retiring_models_detected": retiring_detected,
+        "missing_live_cli_models": missing_live_models_all,
+        "stale_profile_models": stale_profile_models,
         "context_window_drifts": context_window_drifts,
-        "online_source_checks": online_checks,
         "recommended_profile_updates": proposals,
     }
 
@@ -1128,14 +1201,27 @@ def _parse_compaction_buffer_ratio(raw: Any, context_window: int = 1050000) -> f
     return None
 
 
+def _client_default_window(profile: dict[str, Any], canon: str, fallback: int) -> int:
+    clients_v2 = profile.get("clients") if isinstance(profile.get("clients"), dict) else {}
+    c_v2 = clients_v2.get(canon) if isinstance(clients_v2.get(canon), dict) else {}
+    if canon == "claude" and type(c_v2.get("tagged_1m_net_window_tokens")) is int:
+        return int(c_v2["tagged_1m_net_window_tokens"])
+    if type(c_v2.get("default_net_window_tokens")) is int and c_v2["default_net_window_tokens"] > 0:
+        return int(c_v2["default_net_window_tokens"])
+    full_name = "antigravity" if canon == "agy" else canon
+    native = (profile.get("native_agent_profiles") or {}).get(full_name) or {}
+    if type(native.get("context_window")) is int and native["context_window"] > 0:
+        return int(native["context_window"])
+    return fallback
+
+
 def _audit_claude_agent_config(
     cc_info: dict[str, Any],
     profile: dict[str, Any],
-    native: dict[str, Any],
     peer_envs: list[dict[str, Any]] | None,
     warnings: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """核查 Claude Code 与 CC Switch 卡片参数、输出上限、模型槽位与双侧一致性。"""
+    """核查 Claude Code 与 CC Switch 卡片参数、压缩余量、输出上限、槽位完整度与双侧一致性（中立支持任意供应商端点）。"""
     card_tuning = cc_info.get("active_card_tuning") if isinstance(cc_info.get("active_card_tuning"), dict) else {}
     set_tuning = cc_info.get("claude_settings_tuning") if isinstance(cc_info.get("claude_settings_tuning"), dict) else {}
     proxy_active = "claude" in (cc_info.get("proxy_takeover") or [])
@@ -1168,27 +1254,13 @@ def _audit_claude_agent_config(
     if not tuning.get("settings_effort_level") and set_tuning.get("settings_effort_level"):
         tuning["settings_effort_level"] = set_tuning["settings_effort_level"]
 
-    claude_base_ctx = int((native.get("claude") or {}).get("context_window") or 1048576)
-    claude_rec_compact = int((native.get("claude") or {}).get("auto_compact_window") or 786432)
-    claude_max_ctx = _parse_token_count(tuning.get("max_context_tokens")) or claude_base_ctx
-    claude_compact = _parse_token_count(tuning.get("auto_compact_window"))
     base_url = str(tuning.get("base_url") or "").strip()
     claude_model = str(tuning.get("model") or cc_info.get("effective_model") or cc_info.get("active_model") or "").strip()
-    is_deepseek = "deepseek" in base_url.casefold() or "deepseek" in claude_model.casefold()
-    excluded_vendors = (profile.get("excluded_or_retiring") or {}).get("excluded_vendors") or []
-    native_claude_excluded = any(
-        isinstance(it, dict)
-        and str(it.get("vendor") or "") == "anthropic_native_claude"
-        and str(it.get("status") or "").startswith("excluded")
-        for it in excluded_vendors
-    )
-    if native_claude_excluded and (claude_model or base_url) and (not base_url or "api.anthropic.com" in base_url.casefold()):
-        warnings.append({
-            "client": "claude",
-            "code": "claude_native_endpoint_fallback_risk",
-            "detail": "策略已排除原生 Anthropic 端点，但当前 Claude Code 未绑定第三方 ANTHROPIC_BASE_URL 或仍指向 api.anthropic.com。",
-            "recommended": {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic"},
-        })
+    has_1m_tag = "[1m]" in claude_model.casefold()
+    default_ctx = _client_default_window(profile, "claude", 1048576) if has_1m_tag else 200000
+    claude_max_ctx = _parse_token_count(tuning.get("max_context_tokens")) or default_ctx
+    claude_rec_compact = int(claude_max_ctx * 0.75)
+    claude_compact = _parse_token_count(tuning.get("auto_compact_window"))
 
     if claude_compact is not None and claude_compact > int(claude_max_ctx * 0.85):
         warnings.append({
@@ -1196,71 +1268,22 @@ def _audit_claude_agent_config(
             "code": "claude_auto_compact_headroom_low",
             "detail": (
                 f"Claude Code 自动压缩窗口为 {claude_compact}（占总窗口 {claude_max_ctx} 的 "
-                f"{claude_compact / claude_max_ctx:.1%}），余量不足 15%，易在压缩前触及上下文上限。"
+                f"{claude_compact / claude_max_ctx:.1%}），余量不足 15%，长会话易在压缩前触及上下文上限。"
             ),
             "recommended": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(claude_rec_compact)},
         })
-
-    if is_deepseek:
-        env_effort = str(tuning.get("effort_level") or "").strip().lower()
-        if env_effort != "max":
-            cur_eff = env_effort or str(tuning.get("settings_effort_level") or "未设置")
-            warnings.append({
-                "client": "claude",
-                "code": "claude_deepseek_effort_suboptimal",
-                "detail": (
-                    f"Claude Code 接入 DeepSeek 时未在 env 中设置 CLAUDE_CODE_EFFORT_LEVEL=max（当前：{cur_eff}）；"
-                    "DeepSeek 服务端会将 xhigh 向下映射为 high，且 Claude Code 不会跨会话持久化 max。"
-                ),
-                "recommended": {"CLAUDE_CODE_EFFORT_LEVEL": "max"},
-            })
-        caps = tuning.get("alias_capabilities") if isinstance(tuning.get("alias_capabilities"), dict) else {}
-        has_cap_max = any("max_effort" in str(v).casefold() for v in caps.values())
-        if str(tuning.get("always_enable_effort") or "").strip() != "1" and not has_cap_max:
-            warnings.append({
-                "client": "claude",
-                "code": "claude_deepseek_effort_capability_unset",
-                "detail": f"Claude Code 使用自定义模型名 {claude_model} 时未设置 CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1 或能力声明，可能未发送最高推理挡位参数。",
-                "recommended": {"CLAUDE_CODE_ALWAYS_ENABLE_EFFORT": "1"},
-            })
-        ms_efforts = tuning.get("model_settings_efforts") if isinstance(tuning.get("model_settings_efforts"), dict) else {}
-        subagent_m = str(tuning.get("subagent_model") or "").strip()
-        ms_main_hit = next((v for k, v in ms_efforts.items() if claude_model and k.casefold() == claude_model.casefold()), "")
-        ms_sub_hit = next((v for k, v in ms_efforts.items() if subagent_m and k.casefold() == subagent_m.casefold()), "")
-        if ms_main_hit and str(ms_main_hit).strip().lower() != "max":
-            warnings.append({
-                "client": "claude",
-                "code": "claude_model_settings_effort_override",
-                "detail": f"Claude settings.json 的 modelSettings 将主模型 {claude_model} 挡位设为 {ms_main_hit}，可能覆盖 max 推理强度。",
-                "recommended": {"modelSettings": {claude_model: {"effortLevel": "max"}}},
-            })
-        elif ms_sub_hit and str(ms_sub_hit).strip().lower() == "xhigh":
-            warnings.append({
-                "client": "claude",
-                "code": "claude_model_settings_effort_override",
-                "detail": f"Claude settings.json 的 modelSettings 将子代理模型 {subagent_m} 挡位设为 xhigh（DeepSeek 服务端会将 xhigh 向下映射为 high）。",
-                "recommended": {"modelSettings": {subagent_m: {"effortLevel": "high"}}},
-            })
 
     is_custom_model = bool(claude_model) and not claude_model.casefold().startswith("claude")
     claude_max_out = _parse_token_count(tuning.get("max_output_tokens"))
     if is_custom_model and (claude_max_out is None or claude_max_out < 64000):
         cur_out_text = claude_max_out if claude_max_out is not None else "未设置"
-        if is_deepseek:
-            detail_out = (
-                f"Claude Code 客户端对自定义模型名 {claude_model} 本地默认发包上限为 32000（当前设置：{cur_out_text}）；"
-                "DeepSeek 模型服务端真实最大输出为 393216（384K），虽会对主线程思考请求自动放宽上限，"
-                "仍建议设置 CLAUDE_CODE_MAX_OUTPUT_TOKENS=128000（Claude Code 客户端环境变量上限）以防子代理或非思考请求退回 32000 截断。"
-            )
-        else:
-            detail_out = (
-                f"Claude Code 对自定义模型名 {claude_model} 默认封顶单次输出 32000（当前设置："
-                f"{cur_out_text}），长思维链或多文件输出易截断。"
-            )
         warnings.append({
             "client": "claude",
             "code": "claude_custom_model_output_cap_default",
-            "detail": detail_out,
+            "detail": (
+                f"Claude Code 对自定义模型名 {claude_model} 默认单次输出上限为 32000（当前设置：{cur_out_text}），"
+                "长推理或多文件输出易被截断。"
+            ),
             "recommended": {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000"},
         })
 
@@ -1274,47 +1297,27 @@ def _audit_claude_agent_config(
             warnings.append({
                 "client": "claude",
                 "code": "claude_alias_slots_incomplete",
-                "detail": f"第三方端点下缺少模型槽位映射：{', '.join(missing_slots)}，对应后台任务或子代理可能失败。",
+                "detail": f"自定义兼容端点下缺少模型槽位映射：{', '.join(missing_slots)}，对应后台任务或子代理可能失败。",
                 "recommended": {"missing_slots": missing_slots},
             })
-        if is_deepseek and not proxy_active:
-            non_ds_slots: dict[str, str] = {}
-            slot_candidates = {
-                "model": claude_model,
-                "subagent_model": str(tuning.get("subagent_model") or "").strip(),
-                **{k: str(alias_models.get(k) or "").strip() for k in ("fable", "opus", "sonnet", "haiku", "small_fast")},
-            }
-            for sk, sv in slot_candidates.items():
-                if sv and not sv.casefold().startswith("deepseek"):
-                    non_ds_slots[sk] = sv
-            if non_ds_slots:
-                warnings.append({
-                    "client": "claude",
-                    "code": "claude_alias_provider_mismatch",
-                    "detail": f"Claude Code 当前锁定 DeepSeek 端点，但槽位 {', '.join(sorted(non_ds_slots))} 指向非 DeepSeek 型号：{non_ds_slots}。",
-                    "recommended": {"deepseek_only_slots": sorted(non_ds_slots)},
-                })
-        if "[1m]" in claude_model.casefold():
-            tier_1m_keys: tuple[str, ...] = ("fable", "opus", "sonnet") if "fable" in alias_models else ("opus", "sonnet")
-            inconsistent_1m = [
-                k for k in tier_1m_keys
-                if str(alias_models.get(k) or "").strip() and "[1m]" not in str(alias_models.get(k) or "").casefold()
-            ]
-            if inconsistent_1m:
-                warnings.append({
-                    "client": "claude",
-                    "code": "claude_1m_suffix_inconsistent",
-                    "detail": f"主模型使用 1M 后缀，但槽位 {', '.join(inconsistent_1m)} 未携带 [1m]，切换别名时窗口声明不一致。",
-                    "recommended": {"slots": inconsistent_1m},
-                })
 
-    if "[1m]" in claude_model.casefold() and "api.anthropic.com" not in base_url.casefold():
-        matrix_models = (profile.get("subscription_matrix") or {}).get("models") or {}
-        matrix_by_lower = {
-            str(mk).strip().casefold(): mv
-            for mk, mv in matrix_models.items()
-            if isinstance(mv, dict)
-        }
+    if has_1m_tag:
+        tier_1m_keys: tuple[str, ...] = ("fable", "opus", "sonnet") if "fable" in alias_models else ("opus", "sonnet")
+        inconsistent_1m = [
+            k
+            for k in tier_1m_keys
+            if str(alias_models.get(k) or "").strip() and "[1m]" not in str(alias_models.get(k) or "").casefold()
+        ]
+        if inconsistent_1m:
+            warnings.append({
+                "client": "claude",
+                "code": "claude_1m_suffix_inconsistent",
+                "detail": f"主模型使用 [1m] 后缀，但槽位 {', '.join(inconsistent_1m)} 未携带 [1m]，切换别名时有效净窗口将回落至 200K。",
+                "recommended": {"slots": inconsistent_1m},
+            })
+
+        matrix_models = catalog._profile_models_map(profile)
+        matrix_by_lower = {str(mk).strip().casefold(): mv for mk, mv in matrix_models.items() if isinstance(mv, dict)}
         sub_1m_rec: dict[str, str] = {}
         sub_1m_slots: list[str] = []
         for env_key, raw_slot in (
@@ -1330,12 +1333,12 @@ def _audit_claude_agent_config(
                 continue
             low_base = base_slot.casefold()
             base_meta = matrix_by_lower.get(low_base)
-            base_ctx = base_meta.get("context_window") if isinstance(base_meta, dict) else None
-            supports_1m = (
-                f"{low_base}[1m]" in matrix_by_lower
-                or (type(base_ctx) is int and base_ctx >= 1000000)
-                or low_base.startswith("deepseek")
+            base_ctx = (
+                (base_meta.get("effective_net_window_tokens") or base_meta.get("context_window"))
+                if isinstance(base_meta, dict)
+                else None
             )
+            supports_1m = f"{low_base}[1m]" in matrix_by_lower or (type(base_ctx) is int and base_ctx >= 1000000)
             if not supports_1m:
                 continue
             sub_1m_slots.append(env_key)
@@ -1346,7 +1349,7 @@ def _audit_claude_agent_config(
                 "code": "claude_subagent_1m_suffix_missing",
                 "detail": (
                     f"主模型 {claude_model} 使用 [1m] 后缀，但子代理槽位 {', '.join(sub_1m_slots)} 未带 [1m]，"
-                    "会使原生子代理回落至 200K 窗口并在约 150K–160K 触发自动压缩。"
+                    "会使原生子代理回落至 200K 净窗口。"
                 ),
                 "recommended": sub_1m_rec,
             })
@@ -1400,7 +1403,7 @@ def _audit_claude_agent_config(
 def _audit_codex_agent_config(
     fleet: dict[str, Any],
     cc_info: dict[str, Any],
-    native: dict[str, Any],
+    profile: dict[str, Any],
     local_codex_cfg: dict[str, Any],
     peer_envs: list[dict[str, Any]] | None,
     codex_feature_stages: dict[str, set[str]] | None,
@@ -1411,7 +1414,8 @@ def _audit_codex_agent_config(
     codex_ac = local_codex_cfg.get("auto_compact_token_limit")
     codex_eff = str(local_codex_cfg.get("reasoning_effort") or "").strip()
     codex_model = str(local_codex_cfg.get("model") or "").strip()
-    codex_rec_ac = int((native.get("codex") or {}).get("auto_compact_token_limit") or 650000)
+    native_codex = (profile.get("native_agent_profiles") or {}).get("codex") or {}
+    codex_rec_ac = int(native_codex.get("auto_compact_token_limit") or 650000)
 
     if local_codex_cfg.get("present") and isinstance(codex_ctx, int) and codex_ctx >= 500000:
         if codex_ac is None:
@@ -1425,7 +1429,7 @@ def _audit_codex_agent_config(
             warnings.append({
                 "client": "codex",
                 "code": "codex_auto_compact_headroom_low",
-                "detail": f"Codex 自动压缩阈值 {codex_ac} 超过总窗口 {codex_ctx} 的 85%，建议留出更充裕压缩余量。",
+                "detail": f"Codex 自动压缩阈值 {codex_ac} 超过总窗口 {codex_ctx} 的 85%，建议留出至少 15% 压缩余量。",
                 "recommended": {"model_auto_compact_token_limit": codex_rec_ac},
             })
 
@@ -1526,12 +1530,11 @@ def _audit_codex_agent_config(
 def _audit_antigravity_agent_config(
     fleet: dict[str, Any],
     cc_info: dict[str, Any],
-    native: dict[str, Any],
-    matrix_models: dict[str, Any],
+    profile: dict[str, Any],
     peer_envs: list[dict[str, Any]] | None,
     warnings: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """核查 Antigravity 双态认证、环境变量密钥覆盖与 CC Switch 接管卡片模型一致性。"""
+    """核查 Antigravity 双态认证、实机 CLI 动态模型子集核对状态与 CC Switch 接管卡片一致性（移除硬编码 3 家族自证假绿灯）。"""
     local_agy_client = (fleet.get("clients") or {}).get("agy") or {}
     agy_auth_mode = str(local_agy_client.get("auth_mode") or "").strip()
     agy_api_override = bool(local_agy_client.get("api_override_active"))
@@ -1545,7 +1548,7 @@ def _audit_antigravity_agent_config(
             "code": "agy_env_api_key_override",
             "detail": (
                 f"检测到环境变量 API 密钥覆盖（{', '.join(s for s in agy_override_sources if s.startswith('env_'))}），"
-                "当前无头会话将优先消耗 API 密钥而非 Google 账号订阅额度；系统已冻结账号模型基线树不被临时目录改写。"
+                "当前无头会话将优先消耗 API 密钥而非账号订阅配额。"
             ),
             "recommended": {"clear_env_for_account_oauth": [s for s in agy_override_sources if s.startswith("env_")]},
         })
@@ -1557,6 +1560,17 @@ def _audit_antigravity_agent_config(
             "recommended": {"antigravity_cli_model": cc_agy_model},
         })
 
+    completeness = str(local_agy_client.get("discovery_completeness") or "unprobed")
+    live_cli_models = [str(x) for x in (local_agy_client.get("live_cli_models") or []) if str(x).strip()]
+    missing_live_models = [str(x) for x in (local_agy_client.get("missing_live_models") or []) if str(x).strip()]
+    if missing_live_models:
+        warnings.append({
+            "client": "antigravity",
+            "code": "agy_live_cli_subset_drift",
+            "detail": f"agy models 实机输出中存在未被发现目录覆盖的型号：{', '.join(missing_live_models)}。",
+            "recommended": {"missing_live_models": missing_live_models},
+        })
+
     wsl_agy_client: dict[str, Any] = {}
     for pe in peer_envs or []:
         if pe.get("system") == "wsl":
@@ -1565,18 +1579,24 @@ def _audit_antigravity_agent_config(
                 wsl_agy_client = pe_clients["antigravity"]
             break
 
-    agy_models_checked = {
-        slug: list((matrix_models.get(slug) or {}).get("supported_efforts") or [])
-        for slug in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen")
+    matrix_models = catalog._profile_models_map(profile)
+    agy_rules = catalog._client_selection_rules(profile, "agy")
+    agy_models_declared = {
+        slug: list(meta.get("supported_efforts") or [])
+        for slug, meta in sorted(matrix_models.items())
+        if isinstance(meta, dict) and catalog.model_supports_client(meta, "agy")
     }
     return {
-        "main_model_family": (native.get("antigravity") or {}).get("main_model_family", ""),
-        "context_window": int((native.get("antigravity") or {}).get("context_window") or 512000),
-        "supported_efforts_declared": agy_models_checked,
+        "default_model": str(agy_rules.get("default_model") or ""),
+        "context_window": _client_default_window(profile, "agy", 512000),
+        "supported_efforts_declared": agy_models_declared,
+        "discovery_completeness": completeness,
+        "live_cli_models": live_cli_models,
+        "missing_live_models": missing_live_models,
+        "live_subset_reconciled": bool(completeness == "complete" and not missing_live_models),
         "auth_mode": agy_auth_mode or ("account_oauth" if local_agy_client.get("auth_ready") else "none"),
         "api_override_active": agy_api_override,
         "api_override_sources": agy_override_sources,
-        "baseline_model_tree_locked": True,
         "cc_switch_agy_card": cc_info.get("active_agy_card") or None,
         "cc_switch_agy_takeover": cc_agy_takeover,
         "wsl": {
@@ -1589,7 +1609,7 @@ def _audit_antigravity_agent_config(
 
 def _audit_dsh_agent_config(
     fleet: dict[str, Any],
-    native: dict[str, Any],
+    profile: dict[str, Any],
     local_dsh_prof: dict[str, str],
     peer_envs: list[dict[str, Any]] | None,
     warnings: list[dict[str, Any]],
@@ -1706,18 +1726,18 @@ def _audit_dsh_agent_config(
             "auth_mode": str(wsl_dsh_client.get("auth_mode") or ""),
             "auth_source": str(wsl_dsh_client.get("auth_source") or ""),
         } if wsl_dsh_installed or wsl_dsh_prof else None,
-        "context_window": int((native.get("dsh") or {}).get("context_window") or 1048576),
+        "context_window": _client_default_window(profile, "dsh", 1048576),
     }
 
 
 def _audit_opencode_agent_config(
     fleet: dict[str, Any],
-    native: dict[str, Any],
+    profile: dict[str, Any],
     local_opencode_cfg: dict[str, Any] | None,
     peer_envs: list[dict[str, Any]] | None,
     warnings: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """核查 OpenCode opencode.json 的 272K 上下文限流解除状态、自动压缩余量缓冲区与供应商就绪态。"""
+    """核查 OpenCode opencode.json 的 272K 上下文限流解除状态、自动压缩余量缓冲区与实机 CLI 动态子集核对状态。"""
     oc_cfg = local_opencode_cfg if isinstance(local_opencode_cfg, dict) else {}
     local_oc_client = (fleet.get("clients") or {}).get("opencode") or {}
     oc_installed = bool(local_oc_client.get("installed"))
@@ -1727,35 +1747,44 @@ def _audit_opencode_agent_config(
     cap_plugin_disabled = "-opencode.provider.openai-context-caps" in plugins
     provs = oc_cfg.get("providers") if isinstance(oc_cfg.get("providers"), dict) else {}
     oai_models = ((provs.get("openai") or {}).get("models") or {}) if isinstance(provs.get("openai"), dict) else {}
-    astra_entry = oai_models.get("gpt-6.3-astra") if isinstance(oai_models.get("gpt-6.3-astra"), dict) else {}
-    astra_lim = astra_entry.get("limit") if isinstance(astra_entry.get("limit"), dict) else {}
-    astra_ctx = astra_lim.get("context") if type(astra_lim.get("context")) is int else None
-    astra_in = astra_lim.get("input") if type(astra_lim.get("input")) is int else None
-    cap_272k_lifted = bool(
-        cap_plugin_disabled
-        and isinstance(astra_ctx, int)
-        and astra_ctx >= 1000000
-        and isinstance(astra_in, int)
-        and astra_in > 272000
-    )
+    capped_openai_models: list[str] = []
+    first_custom_ctx: int | None = None
+    if isinstance(oai_models, dict):
+        for m_name, m_entry in oai_models.items():
+            if not isinstance(m_entry, dict):
+                continue
+            m_lim = m_entry.get("limit") if isinstance(m_entry.get("limit"), dict) else {}
+            m_ctx = m_lim.get("context") if type(m_lim.get("context")) is int else None
+            m_in = m_lim.get("input") if type(m_lim.get("input")) is int else None
+            if first_custom_ctx is None and isinstance(m_ctx, int) and m_ctx > 0:
+                first_custom_ctx = m_ctx
+            if (isinstance(m_ctx, int) and m_ctx <= 272000) or (isinstance(m_in, int) and m_in <= 272000):
+                capped_openai_models.append(str(m_name))
+    cap_272k_lifted = bool(cap_plugin_disabled and not capped_openai_models)
 
     comp = oc_cfg.get("compaction") if isinstance(oc_cfg.get("compaction"), dict) else {}
     comp_auto = comp.get("auto")
     comp_buf = comp.get("buffer")
-    buf_ratio = _parse_compaction_buffer_ratio(comp_buf, astra_ctx or 1050000)
+    buf_ratio = _parse_compaction_buffer_ratio(comp_buf, first_custom_ctx or 1050000)
 
     if oc_present or oc_installed:
         if not cap_272k_lifted:
+            if not cap_plugin_disabled:
+                cap_detail = (
+                    "OpenCode 尚未在 opencode.json 中禁用内置 272K 上下文上限插件"
+                    "（-opencode.provider.openai-context-caps）。"
+                )
+            else:
+                cap_detail = (
+                    "OpenCode 的 providers.openai.models 中存在显式不超过 272000 的上下文或输入上限配置："
+                    f"{', '.join(capped_openai_models)}。"
+                )
             warnings.append({
                 "client": "opencode",
                 "code": "opencode_openai_272k_cap_active",
-                "detail": (
-                    "OpenCode 尚未在 opencode.json 中禁用内置 272K 上下文上限插件（-opencode.provider.openai-context-caps）"
-                    "或未声明 gpt-6.3-astra 的 1.05M/922K 窗口规格。"
-                ),
+                "detail": cap_detail,
                 "recommended": {
                     "plugins": ["-opencode.provider.openai-context-caps"],
-                    "gpt-6.3-astra.limit": {"context": 1050000, "input": 922000, "output": 128000},
                 },
             })
         if comp_auto is False or buf_ratio is None or buf_ratio < (0.15 - 1e-9):
@@ -1768,6 +1797,17 @@ def _audit_opencode_agent_config(
                 ),
                 "recommended": {"compaction": {"auto": True, "buffer": "15%"}},
             })
+
+    completeness = str(local_oc_client.get("discovery_completeness") or "unprobed")
+    live_cli_models = [str(x) for x in (local_oc_client.get("live_cli_models") or []) if str(x).strip()]
+    missing_live_models = [str(x) for x in (local_oc_client.get("missing_live_models") or []) if str(x).strip()]
+    if missing_live_models:
+        warnings.append({
+            "client": "opencode",
+            "code": "opencode_live_cli_subset_drift",
+            "detail": f"opencode models 实机输出中存在未被发现目录覆盖的型号：{', '.join(missing_live_models)}。",
+            "recommended": {"missing_live_models": missing_live_models},
+        })
 
     wsl_oc_client: dict[str, Any] = {}
     wsl_oc_cfg: dict[str, Any] = {}
@@ -1816,12 +1856,16 @@ def _audit_opencode_agent_config(
         "installed": oc_installed,
         "auth_ready": bool(local_oc_client.get("auth_ready")) if local_oc_client else None,
         "ready_providers": list(local_oc_client.get("ready_providers") or []),
+        "discovery_completeness": completeness,
+        "live_cli_models": live_cli_models,
+        "missing_live_models": missing_live_models,
+        "live_subset_reconciled": bool(completeness == "complete" and not missing_live_models),
         "openai_272k_cap_lifted": cap_272k_lifted,
-        "astra_context_limit": astra_ctx,
-        "astra_input_limit": astra_in,
+        "openai_cap_plugin_disabled": cap_plugin_disabled,
+        "openai_capped_models": capped_openai_models,
         "compaction": comp,
         "subagent_depth": oc_cfg.get("subagent_depth"),
-        "context_window": int((native.get("opencode") or {}).get("context_window") or 1050000),
+        "context_window": _client_default_window(profile, "opencode", 272000),
         "wsl": {
             "installed": bool(wsl_oc_client.get("installed")),
             "cli_version": str(wsl_oc_client.get("cli_version") or ""),
@@ -1841,21 +1885,18 @@ def audit_agent_configs(
     peer_envs: list[dict[str, Any]] | None = None,
     codex_feature_stages: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
-    """纯只读核查五客户端模型、推理挡位与上下文压缩参数合理性（绝不改写任何外部配置文件）。"""
+    """纯只读核查五客户端模型、推理挡位、实机动态子集与上下文压缩参数合理性（绝不改写任何外部配置文件）。"""
     warnings: list[dict[str, Any]] = []
-    native = profile.get("native_agent_profiles") or {}
-    matrix_models = (profile.get("subscription_matrix") or {}).get("models") or {}
-
-    claude_report = _audit_claude_agent_config(cc_info, profile, native, peer_envs, warnings)
+    claude_report = _audit_claude_agent_config(cc_info, profile, peer_envs, warnings)
     codex_report = _audit_codex_agent_config(
-        fleet, cc_info, native, local_codex_cfg, peer_envs, codex_feature_stages, warnings
+        fleet, cc_info, profile, local_codex_cfg, peer_envs, codex_feature_stages, warnings
     )
-    agy_report = _audit_antigravity_agent_config(fleet, cc_info, native, matrix_models, peer_envs, warnings)
+    agy_report = _audit_antigravity_agent_config(fleet, cc_info, profile, peer_envs, warnings)
     dsh_baseline = ((profile.get("client_capability_baselines") or {}).get("clients") or {}).get("dsh") or {}
     dsh_report = _audit_dsh_agent_config(
-        fleet, native, local_dsh_prof, peer_envs, warnings, dsh_baseline=dsh_baseline
+        fleet, profile, local_dsh_prof, peer_envs, warnings, dsh_baseline=dsh_baseline
     )
-    opencode_report = _audit_opencode_agent_config(fleet, native, local_opencode_cfg, peer_envs, warnings)
+    opencode_report = _audit_opencode_agent_config(fleet, profile, local_opencode_cfg, peer_envs, warnings)
 
     return {
         "ok": len(warnings) == 0,
@@ -1875,20 +1916,6 @@ def _extract_trailing_json_dict(stdout_text: str) -> dict[str, Any] | None:
     return core.extract_trailing_json_object(stdout_text)
 
 
-_WSL_SECRET_TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16}"
-    r"|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{12,}"
-    r"|hf_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|ya29\.[0-9A-Za-z_-]{12,}"
-    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}"
-    r"|Bearer\s+[A-Za-z0-9._~+/=-]{12,})\b"
-)
-
-
-def redact_secret_tokens(text: str) -> str:
-    """仅遮蔽错误摘要中的密钥令牌（保留本机路径与排障上下文）。"""
-    return _WSL_SECRET_TOKEN_RE.sub("<REDACTED>", text or "")
-
-
 def _scan_wsl_peer(repo: Path, *, app: str, runtime_only: bool, no_zotero: bool) -> dict[str, Any] | None:
     if os.name != "nt" or not shutil.which("wsl"):
         return None
@@ -1897,9 +1924,11 @@ def _scan_wsl_peer(repo: Path, *, app: str, runtime_only: bool, no_zotero: bool)
     norm_app = "all" if tuple(expanded) == deploy.ALL_CLIENTS else ",".join(expanded)
     try:
         proc = subprocess.run(
-            ["wsl", "--cd", str(resolved_repo), "-e", "bash", "./install.sh", "--full-scan", "--offline",
-             "--local-only", "--app", norm_app, *(["--runtime-only"] if runtime_only else []),
-             *(["--no-zotero"] if no_zotero else [])],
+            [
+                "wsl", "--cd", str(resolved_repo), "-e", "bash", "./install.sh", "--full-scan", "--offline",
+                "--local-only", "--app", norm_app, *(["--runtime-only"] if runtime_only else []),
+                *(["--no-zotero"] if no_zotero else []),
+            ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -1911,21 +1940,22 @@ def _scan_wsl_peer(repo: Path, *, app: str, runtime_only: bool, no_zotero: bool)
         parsed = _extract_trailing_json_dict(proc.stdout)
         if proc.returncode != 0 or parsed is None:
             raw_err = (proc.stderr or proc.stdout or "wsl_scan_failed").strip()[:4096]
-            return {"system": "wsl", "ok": False, "error": redact_secret_tokens(raw_err)[:240]}
-        if parsed.get("environments"):
-            env0 = parsed["environments"][0]
+            return {"system": "wsl", "ok": False, "adaptation_ok": False, "error": redact_secret_tokens(raw_err)[:240]}
+        envs = parsed.get("environments")
+        if isinstance(envs, list) and envs and isinstance(envs[0], dict):
+            env0 = dict(envs[0])
             env0["upgrade_audit_summary"] = (parsed.get("upgrade_audit") or {}).get("summary")
-            peer_adapt = parsed.get("adaptation_audit") or {}
-            env0["adaptation_ok"] = peer_adapt.get("ok", True)
+            peer_adapt = parsed.get("adaptation_audit") if isinstance(parsed.get("adaptation_audit"), dict) else {}
+            env0["adaptation_ok"] = peer_adapt.get("ok") is True
             env0["breaking_flag_changes"] = peer_adapt.get("breaking_flag_changes") or []
             env0["deprecated_flag_signals"] = peer_adapt.get("deprecated_flag_signals") or []
             env0["new_capability_signals"] = peer_adapt.get("new_capability_signals") or []
-            peer_agent_cfg = parsed.get("agent_config_audit") or {}
+            peer_agent_cfg = parsed.get("agent_config_audit") if isinstance(parsed.get("agent_config_audit"), dict) else {}
             env0["agent_config_warnings"] = peer_agent_cfg.get("warnings") or []
             return env0
+        return {"system": "wsl", "ok": False, "adaptation_ok": False, "error": "wsl_missing_environments"}
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        return {"system": "wsl", "ok": False, "error": type(exc).__name__}
-    return None
+        return {"system": "wsl", "ok": False, "adaptation_ok": False, "error": type(exc).__name__}
 
 
 def _build_side_cc_switch_audit(
@@ -2021,7 +2051,7 @@ def _build_side_cc_switch_audit(
 
 
 def _compute_cross_side_version_lags(comparisons: dict[str, dict[str, Any]]) -> list[dict[str, str]]:
-    """对比 Windows 与 WSL 同源载体（及同侧 CLI 与扩展）已安装版本，汇总滞后项。"""
+    """对比 Windows 与 WSL 同源载体已安装版本，汇总滞后项。"""
     lags: list[dict[str, str]] = []
     pair_specs: list[tuple[str, str, str, str, str]] = [
         ("antigravity.cli", "wsl:antigravity.cli", "antigravity.cli", "windows", "wsl"),
@@ -2068,12 +2098,12 @@ def full_scan(
     runtime_only: bool = False,
     no_zotero: bool = False,
 ) -> dict[str, Any]:
-    """统一执行双侧五客户端、CC Switch、公开版本、更新适配与全 LLM 模型更新建议核查。"""
+    """统一执行双侧五客户端、CC Switch、公开版本、更新适配与实机 CLI 动态模型子集核对。"""
     profile_path = repo / "template/skills/cae-interop/fleet_profile.json"
     profile = core.load_profile_with_local(profile_path) if profile_path.is_file() else {}
     system = _detect_system_name()
 
-    fleet = catalog.discover_fleet(profile_path=profile_path)
+    fleet = catalog.discover_fleet(profile_path=profile_path, probe_live_cli=probe_cli_help)
     fleet_clients = fleet.get("clients") or {}
     cc_from_fleet = (fleet_clients.get("claude") or {}).get("cc_switch")
     default_claude = deploy.ClientTargets.resolve().claude
@@ -2088,8 +2118,14 @@ def full_scan(
     local_dsh_prof = catalog.probe_dsh_profile_readonly(targets.dsh)
     local_opencode_cfg = catalog.read_opencode_config_readonly(targets.opencode)
     surfaces = _detect_desktop_and_extensions()
-    upgrade_audit = deploy.audit_upgrade(repo, targets, python_exe=python_exe, clients=deploy.expand_apps(app),
-                                         runtime_only=runtime_only, no_zotero=no_zotero)
+    upgrade_audit = deploy.audit_upgrade(
+        repo,
+        targets,
+        python_exe=python_exe,
+        clients=deploy.expand_apps(app),
+        runtime_only=runtime_only,
+        no_zotero=no_zotero,
+    )
     releases = fetch_public_releases(offline=offline)
     adaptation = audit_client_adaptation(
         repo,
@@ -2108,7 +2144,7 @@ def full_scan(
     local_env: dict[str, Any] = {
         "system": system,
         "ok": True,
-        "python": fleet["python"],
+        "python": fleet.get("python", ""),
         "clients": {
             "antigravity": agy_client,
             "codex": codex_client,
@@ -2130,7 +2166,6 @@ def full_scan(
         if peer is not None:
             environments.append(peer)
 
-    # 汇总五端与 CC Switch 版本比较
     agy_rel_key = "antigravity.cli:windows" if system == "windows" else "antigravity.cli:linux"
     comparisons = {
         "antigravity.cli": {
@@ -2192,7 +2227,7 @@ def full_scan(
     _compare_extensions(environments, releases, comparisons, offline=offline)
 
     for peer_env in environments[1:]:
-        if peer_env.get("system") != "wsl" or not peer_env.get("ok"):
+        if peer_env.get("system") != "wsl" or peer_env.get("ok") is not True:
             continue
         p_clients = peer_env.get("clients") or {}
         p_desktop = peer_env.get("desktop_apps") or {}
@@ -2232,9 +2267,13 @@ def full_scan(
             copies = details.get("cli_installations") or []
             if len(copies) > 1:
                 versions = [item["version"] for item in copies]
-                multiple_cli.append({"system": env["system"], "client": client,
-                                     "versions": versions, "selected": details.get("cli_version"),
-                                     "version_mismatch": len(set(versions)) > 1})
+                multiple_cli.append({
+                    "system": env.get("system", "unknown"),
+                    "client": client,
+                    "versions": versions,
+                    "selected": details.get("cli_version"),
+                    "version_mismatch": len(set(versions)) > 1,
+                })
 
     codex_cli_exe = (codex_client.get("cli_path") or "") if probe_cli_help else ""
     codex_feat_stages = _probe_codex_feature_stages(codex_cli_exe or None) if probe_cli_help else None
@@ -2263,7 +2302,7 @@ def full_scan(
     cc_warnings: list[dict[str, Any]] = list(local_cc_audit["warnings"])
     wsl_cc_audit: dict[str, Any] | None = None
     for peer_env in environments[1:]:
-        if peer_env.get("system") != "wsl" or not peer_env.get("ok"):
+        if peer_env.get("system") != "wsl" or peer_env.get("ok") is not True:
             continue
         p_claude = (peer_env.get("clients") or {}).get("claude") or {}
         wsl_cc_raw = p_claude.get("cc_switch")
@@ -2350,18 +2389,21 @@ def full_scan(
     merged_new_signals = list(adaptation.get("new_capability_signals") or [])
     peer_adapt_ok = True
     for e in environments[1:]:
-        side_tag = str(e.get("system") or "wsl")
-        if e.get("adaptation_ok") is False:
+        side_tag = str(e.get("system") or "wsl") if isinstance(e, dict) else "wsl"
+        # SC-07 修复：严格要求跨侧结果包含布尔 True 的 adaptation_ok，凡崩溃、缺失字段、null、"false" 或空字典一律判定为 False
+        if not is_peer_adaptation_ok(e):
             peer_adapt_ok = False
-        for item in e.get("breaking_flag_changes") or []:
-            merged_breaking.append({**item, "side": side_tag} if isinstance(item, dict) else {"side": side_tag, "detail": str(item)})
-        for item in e.get("deprecated_flag_signals") or []:
-            merged_deprecated.append({**item, "side": side_tag} if isinstance(item, dict) else {"side": side_tag, "detail": str(item)})
-        for item in e.get("new_capability_signals") or []:
-            merged_new_signals.append({**item, "side": side_tag} if isinstance(item, dict) else {"side": side_tag, "detail": str(item)})
+        if isinstance(e, dict):
+            for item in e.get("breaking_flag_changes") or []:
+                merged_breaking.append({**item, "side": side_tag} if isinstance(item, dict) else {"side": side_tag, "detail": str(item)})
+            for item in e.get("deprecated_flag_signals") or []:
+                merged_deprecated.append({**item, "side": side_tag} if isinstance(item, dict) else {"side": side_tag, "detail": str(item)})
+            for item in e.get("new_capability_signals") or []:
+                merged_new_signals.append({**item, "side": side_tag} if isinstance(item, dict) else {"side": side_tag, "detail": str(item)})
+
     adaptation = {
         **adaptation,
-        "ok": bool(adaptation.get("ok", True)) and peer_adapt_ok and len(merged_breaking) == 0,
+        "ok": (adaptation.get("ok") is True) and peer_adapt_ok and len(merged_breaking) == 0,
         "breaking_flag_changes": merged_breaking,
         "deprecated_flag_signals": merged_deprecated,
         "new_capability_signals": merged_new_signals,
@@ -2369,11 +2411,14 @@ def full_scan(
 
     wsl_aligned: bool | None = None
     for e in environments[1:]:
-        if e.get("system") == "wsl" and isinstance(e.get("upgrade_audit_summary"), dict):
-            wsl_aligned = bool(e["upgrade_audit_summary"].get("all_aligned", False))
+        if isinstance(e, dict) and e.get("system") == "wsl":
+            if isinstance(e.get("upgrade_audit_summary"), dict):
+                wsl_aligned = bool(e["upgrade_audit_summary"].get("all_aligned") is True)
+            elif e.get("ok") is not True:
+                wsl_aligned = False
 
     summary_block: dict[str, Any] = {
-        "environments_checked": [e.get("system") for e in environments],
+        "environments_checked": [e.get("system") if isinstance(e, dict) else "unknown" for e in environments],
         "updates_available": updates_available,
         "cross_side_version_lags": cross_side_lags,
         "multiple_cli_installations": multiple_cli,
@@ -2389,7 +2434,7 @@ def full_scan(
         summary_block["wsl_upgrade_aligned"] = wsl_aligned
 
     return {
-        "schema": "cae_fleet_full_scan_v2",
+        "schema": "cae_fleet_full_scan_v3",
         "scanned_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "online": not offline,
         "scope": "local" if local_only else "dual_side",

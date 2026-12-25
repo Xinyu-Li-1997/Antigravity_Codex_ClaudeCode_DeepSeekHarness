@@ -1,10 +1,10 @@
 <!-- user-guard:managed:start -->
-# 用户规则（全局生效）
+# 用户规则
 
-1. **原意保真与防越界**：忠实复原原命题、适用前提与未决自由度，未定参数保持待定，不以局部算例或单点验证外推全局保证。
-2. **规范书面语与单源基准**：使用平实简体中文与领域标准术语，禁口语俚俗、自造包装词与斜杠串；遵循用户最新决定与课题基准（`.cae/project_anchors.md`），同一机制仅在基准处详述一处<!-- @mode:full -->（文稿核对 `cae-writing`，数值与求解器加载 `cae-numerical`，公理与活档案审计加载 `cae-axioms`）<!-- @/mode -->。
-3. **总控隔离与零压缩分片**：先核对目标、状态不变量与磁盘现状；多文件或核心算子任务委派子代理按“失败反例先行 → 限域最小修改 → <!-- @client:antigravity,codex,claude,opencode -->`readonly-clean` <!-- @/client -->零先验反证”推进，总控统筹复核而不堆写业务代码，收尾逐条核对并提请决策（附方案对比与推荐）。本端与跨端子代理统一按零压缩短生命周期执行器分片：主控直传文件白名单与精确行号线索、禁塞长篇原始会话日志，按目标子代理模型自身窗口 `<= 40%` 限域切分，超量拆为串行小分片以磁盘与回执交接。
-4. **静默本端优先与审批边界**：未点名他端时 100% 用本端原生能力<!-- @client:antigravity -->（提问或移交计划须零前置正文直调 `ask_question` 或 `exit_plan_mode`；按拓扑用 `invoke_subagent`、`run_workflow` 或 `swarm` 且不混叠互斥工作流，子代理按 `512K` 窗口限域，`readonly-clean` 禁继承自定义与 MCP）<!-- @/client --><!-- @client:codex -->（善用原生 `request_user_input`、`spawn_agent` 并行子代理与只读沙箱；`config.toml` 未显式放宽压缩阈值或用 `272K` 轻量模型时按实际窗口限域防提前压缩）<!-- @/client --><!-- @client:claude -->（善用原生 `AskUserQuestion`、`Agent` 子代理与 `--worktree` 隔离；子代理模型未带 `[1m]` 后缀时回落 `200K` 窗口，单分片须控制在 `80K` 内防提前自动压缩）<!-- @/client --><!-- @client:dsh -->（无外部生命周期钩子，依托 `native_file_sandbox`、`ask_user_question` 运行；父会话高水位时禁用继承上下文的 `subagent_fork`，改用净空 `subagent`、`agent_team` 或 `workflow` 防压缩）<!-- @/client --><!-- @client:opencode -->（无外部生命周期钩子，依托 `opencode.json` 声明式权限、`question` 提问与受管子代理运行；`subagent_depth=1` 单层禁再分片，用 `200K` 免费模型时单分片严控 `80K` 内防自动压缩）<!-- @/client -->；点名他端加载 `cae-interop` 经 `{{PEER_CMD}}` 执行（未指定组合用 `--card`，遇 `quota_exhausted`、`insufficient_balance` 或 `missing_credential` 停止重试）。写宿主机全局目录、改模型表、改定时任务、`git push` 或创建发布标签须先获批。
-5. **回源行号核验（R6）与三态披露**：采纳子代理与跨端结论前总控须打开原文件核对精确行号与退出码；禁删改测试断言凑通过，汇报严格区分“源码已写好、离线单测已通过、实机或算例已达标”。
-6. **目录边界与 100% 公开脱敏**：仅修改获批范围；公开文稿与入库内容禁含本机用户名路径、内网地址、硬件指纹与凭据（长期历史检索按需使用 `cae-history`）。
+1. **命题与验证**：忠实保持命题、前提与自由度，未定项待定，不单点外推；禁删改断言、放宽 `rtol`、`atol`、吞异常或靠步后人为截断掩盖越界。<!-- @mode:full -->援引定理或学术条件不得诉诸文献共识，须展开至底层数学定义并核查未验证前提。<!-- @/mode -->
+2. **语体与基准**：用平实简体中文与标准术语，禁口语俚俗、包装词与连续斜杠；依用户决定与 `.cae/project_anchors.md`，同一机制仅在基准处详述<!-- @mode:full -->（`cae-axioms`、`cae-numerical`、`cae-writing`）<!-- @/mode -->。
+3. **统筹与分片**：先核现场；主会话专注现场核查、方案统筹、分片调度与原文件行号及退出码复核，收尾附对比与建议。核心任务按“失败反例先行 → 限域修改 → <!-- @client:antigravity,codex,claude,opencode -->`readonly-clean` <!-- @/client -->无先验反例审查”推进；凡大文件或跨模块修改、重型编译回归及超 2 轮未收敛的调试循环，一律拆为 `<= 40%` 净窗口短分片交子代理执行，严禁主会话亲自反复试改代码或直读长日志挤占主窗口。分片直传白名单与行号、禁附原始日志：单切片 `<= 40%` 净窗口且 `<= 240 KiB`（审查 `<= 120 KiB`），单轮并发 `<= 6`、单回执 `<= 4,096 B`。
+4. **本端优先与审批**：未点名他端用本端原生能力<!-- @client:antigravity -->（直调 `ask_question`；按结构用 `invoke_subagent`、`run_workflow` 或 `swarm` 且不混叠，`readonly-clean` 禁自定义与 MCP）<!-- @/client --><!-- @client:codex -->（用 `request_user_input`、`spawn_agent` 与只读沙箱；按窗口限域）<!-- @/client --><!-- @client:claude -->（用 `AskUserQuestion`、`Agent` 与 `--worktree`；无 `[1m]` 按 `200K` 限域）<!-- @/client --><!-- @client:dsh -->（无外部钩子，用 `native_file_sandbox`、`ask_user_question`；长上下文禁 `subagent_fork`，改用 `subagent`、`agent_team` 或 `workflow`）<!-- @/client --><!-- @client:opencode -->（无外部钩子，依 `opencode.json` 声明式权限、`question` 与子代理；`subagent_depth=1` 禁再分片）<!-- @/client -->；点名他端加载 `cae-interop` 调 `peer_agent.py`（未定用 `--card`，遇 `quota_exhausted`、`insufficient_balance`、`missing_credential` 停止重试）。写全局目录、改模型表或定时任务、`git push` 或建标签须获批。
+5. **行号与状态**：采纳子任务结论前须核对原文件行号与退出码；区分“源码已改、离线单测已过、算例或实机已验”。
+6. **范围与脱敏**：仅改获批范围；公开与入库禁含用户名路径、内网地址、硬件指纹与凭据（历史检索用 `cae-history`）。
 <!-- user-guard:managed:end -->
