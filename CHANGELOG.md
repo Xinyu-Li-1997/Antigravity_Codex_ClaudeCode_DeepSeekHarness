@@ -2,6 +2,14 @@
 
 版本号以仓库顶层 `VERSION` 文件为唯一基准（与 `template/user-guard/plugin.json`、`CITATION.cff` 保持一致）。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
 
+## [8.0.1] - 2026-12-26
+
+### 跨平台模拟盘符路径安全隔离、探测状态同步与短路径锁核验修复
+
+- **跨平台模拟盘符路径隔离、首行读取硬链接校验与跨侧写入拒绝（`runtime/l0_core/core.py`、`runtime/l3_meta/deploy.py`）**：在非 Windows 系统下，当输入路径通过顶层词法安全与无上级跳转校验且匹配 Windows 盘符绝对路径模式时，`is_safe_local_path` 与 `is_reparse_or_link` 在校验当前工作目录祖先链无符号链接的基础上，逐级检查当前工作目录下对应的首个相对路径段直至目标路径自身，凡检测到任何真实存在的实体目录、普通文件或符号链接即一律拒绝；`read_bounded_bytes` 与 `read_bounded_first_line` 对此类模拟盘符路径先完成上述安全校验，随后直接抛出 `FileNotFoundError` 或返回 `None`，不在非 Windows 文件系统上调用 `os.open`；`read_bounded_first_line` 在 `lstat` 与打开文件后的 `os.fstat` 两阶段补齐 `_valid_regular_nlink` 硬链接计数核验；`deploy.apply_plan` 在非 Windows 系统执行写入、迁移与删除前统一拒绝 Windows 盘符路径及 `\\?\`、`\??\` 扩展设备前缀。
+- **客户端探测安装状态同步与跨平台反斜杠父目录解析（`runtime/l3_meta/probe.py`）**：`_scrub_client_probe_cwd_hits` 新增关键字参数 `is_windows`，在剔除落入 Windows 当前工作目录的候选可执行文件或回退至次选安全安装项时，同步更新与 `catalog.discover_fleet` 一致的 `installed` 布尔字段（并兼容保留既有 `cli_installed` 字段更新）；在非 Windows 系统以 `is_windows=True` 执行校验时，对带盘符路径、UNC 路径以及相对 Windows 工作目录的候选路径改用 `PureWindowsPath` 与 `ntpath.normpath` 提取父目录并生成词法规范化键，避免在非 Windows 系统上误将反斜杠路径视为单段文件名或拼接宿主当前工作目录，同时在 Windows 宿主上保留物理重解析点路径解析。
+- **Windows 8.3 短路径公理锁归属校验与历史库定时采集单测运行侧隔离（`tests/test_axioms.py`、`tests/test_history.py`、`tests/test_l0_core.py`、`tests/test_l3_meta_install.py`）**：`tests/test_axioms.py` 将工作区外公理锁文件与状态目录统一经 `Path.resolve()` 及扩展前缀剥离后再调用 `is_relative_to` 核验归属关系，并在 Windows 下补充 `GetShortPathNameW` 8.3 短路径状态目录与长路径的双路径等价断言；`tests/test_history.py` 在不改动 `history_store.py` 生产环境 WSL 虚拟磁盘空间预算保护的前提下，于负向状态缓存与无 24 小时退避死锁单测中固定 `cae_history._detect_side` 为独立非虚拟磁盘侧，显式断言首轮定时补扫精确记录 `malformed_record` 损坏日志问题且次轮返回 `ok`。
+
 ## [8.0.0] - 2026-12-25
 
 ### 六包运行期架构、双套四节基准恢复配额与无清单新路径冲突保护

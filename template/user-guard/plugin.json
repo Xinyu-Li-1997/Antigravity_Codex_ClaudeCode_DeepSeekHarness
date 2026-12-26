@@ -1,7 +1,7 @@
 {
   "name": "user-guard",
   "displayName": "User Guard & Verification Standards",
-  "version": "8.0.0",
+  "version": "8.0.1",
   "description": "Multi-client workflows: recovery hooks, cross-client interop, session history, Lean 4.36.0 formal premise auditing, and verification & writing standards.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",

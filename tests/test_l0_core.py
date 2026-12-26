@@ -245,9 +245,9 @@ class TestL0Core(unittest.TestCase):
 
     def test_frozen_contracts_version_on_stop_and_receipt_constants(self) -> None:
         version_path = REPO_ROOT / "VERSION"
-        self.assertEqual(version_path.read_bytes(), b"8.0.0\n")
-        self.assertEqual(core.read_repo_version(), "8.0.0")
-        self.assertEqual(core.read_repo_version(REPO_ROOT), "8.0.0")
+        self.assertEqual(version_path.read_bytes(), b"8.0.1\n")
+        self.assertEqual(core.read_repo_version(), "8.0.1")
+        self.assertEqual(core.read_repo_version(REPO_ROOT), "8.0.1")
         with tempfile.TemporaryDirectory(prefix="test-l0-ver-") as tmp:
             troot = Path(tmp)
             for bad_bytes in (b"", b"   \n", b"\xef\xbb\xbf8.0.0\n", b"8.0.0\n8.0.1\n", b"invalid_ver\n"):

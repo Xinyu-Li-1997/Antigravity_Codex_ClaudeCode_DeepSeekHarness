@@ -139,7 +139,7 @@ class TestRepoHygiene(unittest.TestCase):
 
     def test_single_source_version_and_asset_licenses_aligned(self) -> None:
         repo_ver = core.read_repo_version(REPO_ROOT)
-        self.assertEqual(repo_ver, "8.0.0")
+        self.assertEqual(repo_ver, "8.0.1")
         ver_raw = (REPO_ROOT / "VERSION").read_bytes()
         self.assertFalse(ver_raw.startswith(b"\xef\xbb\xbf"))
         self.assertNotIn(b"\r", ver_raw)

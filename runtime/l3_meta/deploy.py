@@ -248,10 +248,10 @@ def _read_repo_version(repo: Path) -> str:
     pjson_path = repo / "template/user-guard/plugin.json"
     if core.win_fs_path(pjson_path).is_file():
         try:
-            return str(json.loads(core.win_fs_path(pjson_path).read_text(encoding="utf-8-sig")).get("version") or "8.0.0")
+            return str(json.loads(core.win_fs_path(pjson_path).read_text(encoding="utf-8-sig")).get("version") or "8.0.1")
         except (OSError, ValueError):
             pass
-    return "8.0.0"
+    return "8.0.1"
 
 
 def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, bytes]]:

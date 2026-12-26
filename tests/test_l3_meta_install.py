@@ -651,7 +651,7 @@ class TestL3MetaInstall(unittest.TestCase):
         pj_fx = self.attacks["evolve_wsl_and_plugin_manifest_checks"]["plugin_json_allowed_keys_only"]
         pj_obj = json.loads((REPO_ROOT / pj_fx["target_path"]).read_text(encoding="utf-8"))
         repo_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(repo_ver, "8.0.0")
+        self.assertEqual(repo_ver, "8.0.1")
         self.assertEqual(pj_obj["version"], repo_ver)
         self.assertTrue(set(pj_obj.keys()).issubset(set(pj_fx["allowed_official_top_level_keys"])))
         for bad_k in (*pj_fx["forbidden_unofficial_keys"], *pj_fx["additional_forbidden_leak_keys"]):

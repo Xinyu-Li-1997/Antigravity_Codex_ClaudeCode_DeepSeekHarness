@@ -41,7 +41,7 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
         self.assertFalse(hasattr(runtime_panorama, "_sanitize_charter_text"))
         payload = runtime_panorama.build_runtime_panorama_payload(REPO_ROOT)
         self.assertEqual(payload["version"], core.read_repo_version(REPO_ROOT))
-        self.assertEqual(payload["version"], "8.0.0")
+        self.assertEqual(payload["version"], "8.0.1")
         self.assertEqual(len(payload["layers"]), 6)
         self.assertNotIn("numerical", payload["layers"])
         self.assertIn("axioms", payload["layers"])

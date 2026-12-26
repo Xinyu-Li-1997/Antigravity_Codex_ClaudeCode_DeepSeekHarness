@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" role="img" aria-label="多客户端研发配置、形式化前提核验与构造性计算验证流程（V8.0.0）">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" role="img" aria-label="多客户端研发配置、形式化前提核验与构造性计算验证流程（V8.0.1）">
 <defs>
 <style type="text/css">
 text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
@@ -46,7 +46,7 @@ text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
 </defs>
 <rect class="bg" x="0" y="0" width="1200" height="740"/>
 <rect class="card" x="24" y="14" width="1152" height="56"/>
-<text class="hdr" x="40" y="38">多客户端研发配置、形式化前提核验与构造性计算验证流程（V8.0.0）</text>
+<text class="hdr" x="40" y="38">多客户端研发配置、形式化前提核验与构造性计算验证流程（V8.0.1）</text>
 <text class="muted" x="40" y="58">Python 3.14+ 纯标准库运行 · 形式化核验配套 Lean 4.36.0 Init · 常驻规则不超过 2560 字节 · 升级卸载完整保留用户配置</text>
 <rect class="card-dist" x="24" y="82" width="1152" height="194"/>
 <text class="sec-green" x="40" y="100">一、五客户端对称配置分发（统一配置安装器适配 Windows、Linux 与 Linux 子系统（WSL），零自定义命令冲突）</text>
