@@ -230,15 +230,53 @@ class TestL3MetaInstall(unittest.TestCase):
             self.assertFalse(probe.is_resolved_in_cwd(real_agy, cwd=decoy_cwd, is_windows=True))
             self.assertTrue(probe.is_resolved_in_cwd(decoy_cwd / "agy.exe", cwd=decoy_cwd, is_windows=True))
             fake_rec = {
+                "installed": True,
                 "cli_installed": True,
                 "cli_path": str(decoy_cwd / "codex.exe"),
                 "cli_version": "9.9.9",
                 "cli_installations": [{"path": str(decoy_cwd / "codex.exe"), "version": "9.9.9"}],
             }
-            with mock.patch.object(probe.os, "name", "nt"):
-                scrubbed = probe._scrub_client_probe_cwd_hits(fake_rec, cwd=decoy_cwd)
+            scrubbed = probe._scrub_client_probe_cwd_hits(fake_rec, cwd=decoy_cwd, is_windows=True)
+            self.assertFalse(scrubbed["installed"])
             self.assertFalse(scrubbed["cli_installed"])
             self.assertIsNone(scrubbed["cli_path"])
+            kept_posix = probe._scrub_client_probe_cwd_hits(fake_rec, cwd=decoy_cwd, is_windows=False)
+            self.assertTrue(kept_posix["installed"])
+            # 跨平台 Windows 反斜杠路径 CWD 诱饵剔除、多候选安全回退及 cwd=None 下合法 C:\bin\codex.exe 免误杀校验
+            self.assertTrue(probe.is_resolved_in_cwd(r"C:\bad\codex.exe", cwd=Path(r"C:\bad"), is_windows=True))
+            self.assertFalse(probe.is_resolved_in_cwd(r"C:\bin\codex.exe", cwd=None, is_windows=True))
+            win_decoy_only = {
+                "installed": True,
+                "cli_path": r"C:\bad\codex.exe",
+                "cli_version": "9.9.9",
+                "cli_installations": [{"path": r"C:\bad\codex.exe", "version": "9.9.9"}],
+            }
+            scrub_win_only = probe._scrub_client_probe_cwd_hits(win_decoy_only, cwd=Path(r"C:\bad"), is_windows=True)
+            self.assertFalse(scrub_win_only["installed"])
+            self.assertIsNone(scrub_win_only["cli_path"])
+            self.assertEqual(scrub_win_only["cli_installations"], [])
+            win_fallback = {
+                "installed": True,
+                "cli_path": r"C:\bad\codex.exe",
+                "cli_version": "9.9.9",
+                "cli_installations": [
+                    {"path": r"C:\bad\codex.exe", "version": "9.9.9"},
+                    {"path": r"C:\bin\codex.exe", "version": "1.2.3"},
+                ],
+            }
+            scrub_fb = probe._scrub_client_probe_cwd_hits(win_fallback, cwd=Path(r"C:\bad"), is_windows=True)
+            self.assertTrue(scrub_fb["installed"])
+            self.assertEqual(scrub_fb["cli_path"], r"C:\bin\codex.exe")
+            self.assertEqual(scrub_fb["cli_version"], "1.2.3")
+            win_legit = {
+                "installed": True,
+                "cli_path": r"C:\bin\codex.exe",
+                "cli_version": "1.2.3",
+                "cli_installations": [{"path": r"C:\bin\codex.exe", "version": "1.2.3"}],
+            }
+            scrub_legit = probe._scrub_client_probe_cwd_hits(win_legit, cwd=None, is_windows=True)
+            self.assertTrue(scrub_legit["installed"])
+            self.assertEqual(scrub_legit["cli_path"], r"C:\bin\codex.exe")
 
     def test_fixture_group2_hash_ledger_upgrade_and_agy_h10_boundary(self) -> None:
         scenarios = self.attacks["safe_upgrade_ledger_scenarios"]
@@ -461,6 +499,20 @@ class TestL3MetaInstall(unittest.TestCase):
                     no_zotero=True,
                     target_platform=plat,
                 )
+                if plat == "windows":
+                    ext_plan = deploy.DeployPlan(writes={Path(r"\\?\C:\Users\demo\codex\AGENTS.md"): b"# test\n"})
+                    if os.name != "nt":
+                        with self.assertRaises(ValueError):
+                            deploy.apply_plan(plan, dry_run=False, sandbox=True)
+                        with self.assertRaises(ValueError):
+                            deploy.apply_plan(ext_plan, dry_run=False, sandbox=True)
+                        self.assertFalse((Path.cwd() / "C:").exists())
+                    else:
+                        with mock.patch.object(deploy.os, "name", "posix"):
+                            with self.assertRaises(ValueError):
+                                deploy.apply_plan(plan, dry_run=False, sandbox=True)
+                            with self.assertRaises(ValueError):
+                                deploy.apply_plan(ext_plan, dry_run=False, sandbox=True)
                 for cli in hyg["clients"]:
                     combo_count += 1
                     croot = getattr(sim_t, cli)

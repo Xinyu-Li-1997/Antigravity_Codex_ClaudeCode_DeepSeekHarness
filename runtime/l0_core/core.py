@@ -212,12 +212,56 @@ def sanitize_surrogates(text: str) -> str:
         return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
+def _posix_sim_win_drive_candidates(clean: Path) -> tuple[Path, ...]:
+    raw_s = str(clean)
+    norm_s = raw_s.replace("\\", "/")
+    p1 = Path(os.path.abspath(raw_s))
+    p2 = Path(os.path.abspath(norm_s))
+    return (p1,) if p1 == p2 else (p1, p2)
+
+
+def _is_safe_posix_sim_win_drive(exp: Path, *, check_cwd_ancestors: bool) -> bool:
+    """在 POSIX 下校验跨平台模拟 Windows 盘符路径：要求 CWD 祖先无软链，且 CWD 下不存在任何 './X:' 实体或软链。"""
+    cwd_p = Path(os.path.abspath(os.getcwd()))
+    if not is_safe_path_string(cwd_p) or str(cwd_p).startswith(("//", "\\\\")) or ".." in cwd_p.parts:
+        return False
+    if check_cwd_ancestors:
+        for anc in (*reversed(cwd_p.parents), cwd_p):
+            try:
+                st_anc = anc.lstat()
+            except OSError:
+                return False
+            if stat.S_ISLNK(st_anc.st_mode) or not stat.S_ISDIR(st_anc.st_mode):
+                return False
+    for abs_p in _posix_sim_win_drive_candidates(exp):
+        if str(abs_p).startswith(("//", "\\\\")) or ".." in abs_p.parts or not abs_p.is_relative_to(cwd_p):
+            return False
+        for part in (*reversed(abs_p.parents), abs_p):
+            if part == cwd_p or cwd_p not in part.parents:
+                continue
+            if os.path.lexists(part):
+                return False
+            try:
+                part.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+    return True
+
+
 def is_reparse_or_link(path: Path) -> bool:
     """判定路径是否为符号链接、目录联接或未知重解析点（fail-closed，Windows 统一走 \\\\?\\ 扩展路径）。"""
     if not is_safe_path_string(path):
         return True
     try:
-        clean = strip_win_extended_drive(Path(path)).expanduser().absolute()
+        raw_clean = strip_win_extended_drive(Path(path)).expanduser()
+        if not is_safe_path_string(raw_clean) or ".." in raw_clean.parts:
+            return True
+        if os.name != "nt" and _WIN_DRIVE_ABS_RE.match(str(raw_clean)):
+            return not _is_safe_posix_sim_win_drive(raw_clean, check_cwd_ancestors=False)
+        clean = raw_clean.absolute()
         if not is_safe_path_string(clean):
             return True
         st = win_fs_path(clean).lstat()
@@ -244,7 +288,10 @@ def is_safe_local_path(path: Path) -> bool:
         clean = strip_win_extended_drive(Path(path))
         if not is_safe_path_string(clean) or ".." in clean.parts:
             return False
-        p = clean.expanduser().absolute()
+        exp = clean.expanduser()
+        if os.name != "nt" and _WIN_DRIVE_ABS_RE.match(str(exp)):
+            return _is_safe_posix_sim_win_drive(exp, check_cwd_ancestors=True)
+        p = exp.absolute()
         raw = str(p)
         if not is_safe_path_string(raw) or raw.startswith(("//", "\\\\")) or ".." in p.parts:
             return False
@@ -355,7 +402,12 @@ def read_bounded_bytes(
     clean = strip_win_extended_drive(Path(path))
     if ".." in clean.parts:
         raise ValueError(f"文件路径不安全: {path}")
-    target = clean.expanduser().absolute()
+    exp = clean.expanduser()
+    if os.name != "nt" and _WIN_DRIVE_ABS_RE.match(str(exp)):
+        if not is_safe_local_path(exp):
+            raise ValueError(f"文件路径不安全: {path}")
+        raise FileNotFoundError(errno.ENOENT, "POSIX 跨平台模拟 Windows 路径不对应本地文件", str(path))
+    target = exp.absolute()
     if not is_safe_local_path(target):
         raise ValueError(f"文件路径不安全: {path}")
     fs_target = win_fs_path(target)
@@ -699,24 +751,41 @@ def iter_jsonl_lf_lines(
         offset = end
 
 
-def read_bounded_first_line(path: Path, max_bytes: int = CODEX_META_HEAD_BYTES) -> bytes | None:
-    """读取普通文件首行（不超过 max_bytes），用于快速探测会话头并拒绝目录或管道节点。"""
+def read_bounded_first_line(
+    path: Path,
+    max_bytes: int = CODEX_META_HEAD_BYTES,
+    *,
+    allow_zero_nlink: bool = False,
+) -> bytes | None:
+    """读取普通文件首行（不超过 max_bytes），用于快速探测会话头并拒绝目录、硬链接或管道节点。"""
+    if type(max_bytes) is not int or max_bytes < 0:
+        return None
     if not is_safe_path_string(path):
         return None
     clean = strip_win_extended_drive(Path(path))
     if ".." in clean.parts:
         return None
-    target = clean.expanduser().absolute()
+    exp = clean.expanduser()
+    if os.name != "nt" and _WIN_DRIVE_ABS_RE.match(str(exp)):
+        if not is_safe_local_path(exp):
+            return None
+        return None
+    target = exp.absolute()
     if not is_safe_local_path(target):
         return None
     fs_target = win_fs_path(target)
     try:
         st = fs_target.lstat()
-        if not stat.S_ISREG(st.st_mode):
+        if not _valid_regular_nlink(st, allow_zero_nlink=allow_zero_nlink):
             return None
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         with os.fdopen(os.open(fs_target, flags), "rb") as fp:
-            if not os.path.samestat(os.fstat(fp.fileno()), st):
+            opened = os.fstat(fp.fileno())
+            if (
+                not os.path.samestat(opened, st)
+                or opened.st_nlink != st.st_nlink
+                or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)
+            ):
                 return None
             line = fp.readline(max_bytes + 1)
     except OSError:

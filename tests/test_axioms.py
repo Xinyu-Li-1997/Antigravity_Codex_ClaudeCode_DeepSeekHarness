@@ -3,6 +3,7 @@
 """零学科纯形式元逻辑核验（Lean 4.36.0）、证书格、仓外五项指纹锁、Expr 层匿名化、活档案与静态全貌 SVG 单元测试。"""
 from __future__ import annotations
 import ast
+import ctypes
 import json
 import os
 import re
@@ -363,7 +364,21 @@ class TestZeroDomainAxiomEngine(unittest.TestCase):
             self.assertEqual(len(seen_challenges[0]), 8)
             lock_file = Path(good_lock["lock_file"])
             self.assertTrue(lock_file.is_file())
-            self.assertTrue(str(lock_file).startswith(str(Path(self._state_tmp.name).resolve())))
+            resolved_state = core.strip_win_extended_drive(Path(self._state_tmp.name).resolve())
+            resolved_lock = core.strip_win_extended_drive(lock_file.resolve())
+            self.assertTrue(resolved_lock.is_relative_to(resolved_state), f"{resolved_lock} not under {resolved_state}")
+            if os.name == "nt":
+                sbuf = ctypes.create_unicode_buffer(512)
+                slen = ctypes.windll.kernel32.GetShortPathNameW(self._state_tmp.name, sbuf, len(sbuf))
+                if 0 < slen < len(sbuf) and sbuf.value and sbuf.value != self._state_tmp.name:
+                    with mock.patch.dict(os.environ, {"UGUARD_AXIOM_STATE_DIR": sbuf.value}, clear=False):
+                        short_lock = meta_audit.resolve_axiom_locks_dir(create=False) / lock_file.name
+                        self.assertTrue(short_lock.is_file())
+                        self.assertTrue(
+                            core.strip_win_extended_drive(short_lock.resolve()).is_relative_to(
+                                core.strip_win_extended_drive(Path(sbuf.value).resolve())
+                            )
+                        )
             rel_rep = meta_audit.audit_claim(claim_path=claim_path, project_root=proj, require_lock=True, kernel_lean_path=KERNEL_LEAN)
             self.assertFalse(rel_rep["rejected"])
             self.assertEqual(rel_rep["lock_status"], "LOCKED_VERIFIED")

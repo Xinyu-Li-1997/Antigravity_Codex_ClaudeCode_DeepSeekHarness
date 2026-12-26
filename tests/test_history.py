@@ -539,51 +539,56 @@ class TestStatCacheScheduleXmlAndMultiClient(HistorySandboxTestCase):
     """源文件正负双向 stat 缓存、无 24h 退避死锁、Windows Task XML 生成与多端压缩/数据库采集测试。"""
 
     def test_negative_stat_cache_and_zero_24h_backoff_deadlock(self) -> None:
-        rc, _, _ = self.run_cli(["init", "--device", "statbox"])
-        self.assertEqual(rc, 0)
-        proj_dir = self.root / "les_combustor"
-        proj_dir.mkdir(parents=True, exist_ok=True)
-        bad_log = self.codex_dir / "sessions" / "rollout-2026-06-01T00-00-00-corrupt.jsonl"
-        bad_log.write_text("{not-json-at-all\n", encoding="utf-8")
-        self.write_codex_jsonl(
-            "rollout-2026-06-01T01-00-00-good.jsonl",
-            "sid-good-les",
-            proj_dir,
-            [("user", "大涡模拟火焰面收敛历史 LES_GOOD_SESSION", "2026-06-01T01:00:00Z")],
-        )
-        # 首次同步解析并登记损坏源文件的负向 stat 缓存，同时不影响健康会话入库
-        rc1, res1, _ = self.run_cli(["sync"])
-        self.assertEqual(rc1, 0)
-        self.assertTrue(res1["local_capture_ok"])
-        self.assertTrue(res1["local_index_ok"])
-        stat_cache = history_store.load_source_stat_cache(self.state_dir)
-        bad_sha = history_store.source_path_sha256(bad_log)
-        self.assertEqual(stat_cache[bad_sha]["kind"], "negative")
-        # 损坏文件未发生变化时，第二次同步命中负缓存直接跳过，不重复解析计错，顶层状态为 ok
-        rc2, res2, _ = self.run_cli(["sync"])
-        self.assertEqual(rc2, 0)
-        self.assertEqual(res2["status"], "ok")
-        self.assertEqual(res2["issues"], {})
-        # 定时同步验证：部分问题或离线后绝不写入 24h 退避锁（next_allowed_at 保持 None，下一轮立即可跑）
-        bad_log2 = self.codex_dir / "sessions" / "rollout-2026-06-01T02-00-00-corrupt2.jsonl"
-        bad_log2.write_text("<<<broken-line>>>\n", encoding="utf-8")
-        rc_sched1, sched_res1, _ = self.run_cli(["sync", "--scheduled", "--interval-minutes", "60"])
-        self.assertEqual(rc_sched1, 0)
-        self.assertEqual(sched_res1["status"], "partial")
-        sched_state = json.loads((self.state_dir / "scheduler_state.json").read_text(encoding="utf-8"))
-        self.assertIsNone(sched_state["next_allowed_at"])
-        # 紧接着再次触发定时补扫：既不被 schedule_backoff 锁死，且坏文件已被负缓存吸收，直接返回 ok
-        rc_sched2, sched_res2, _ = self.run_cli(["sync", "--scheduled", "--interval-minutes", "60"])
-        self.assertEqual(rc_sched2, 0)
-        self.assertEqual(sched_res2["status"], "ok")
-        # 当损坏日志文件被修复更新（size/mtime_ns 改变）后，双向缓存自动失效并立即采集入库
-        self.write_codex_jsonl(bad_log.name, "sid-repaired-les", proj_dir, [("user", "修复后的燃烧室压力脉动频谱 REPAIRED_LOG_OK", "2026-06-01T03:00:00Z")])
-        rc3, res3, _ = self.run_cli(["sync"])
-        self.assertEqual(rc3, 0)
-        self.assertEqual(res3["status"], "ok")
-        rc_q, q_res, _ = self.run_cli(["search", "REPAIRED_LOG_OK"])
-        self.assertEqual(rc_q, 0)
-        self.assertEqual(q_res["count"], 1)
+        non_vhdx_side = "win" if os.name == "nt" else "linux"
+        with mock.patch.object(cae_history, "_detect_side", return_value=non_vhdx_side):
+            rc, _, _ = self.run_cli(["init", "--device", "statbox"])
+            self.assertEqual(rc, 0)
+            proj_dir = self.root / "les_combustor"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            bad_log = self.codex_dir / "sessions" / "rollout-2026-06-01T00-00-00-corrupt.jsonl"
+            bad_log.write_text("{not-json-at-all\n", encoding="utf-8")
+            self.write_codex_jsonl(
+                "rollout-2026-06-01T01-00-00-good.jsonl",
+                "sid-good-les",
+                proj_dir,
+                [("user", "大涡模拟火焰面收敛历史 LES_GOOD_SESSION", "2026-06-01T01:00:00Z")],
+            )
+            # 首次同步解析并登记损坏源文件的负向 stat 缓存，同时不影响健康会话入库
+            rc1, res1, _ = self.run_cli(["sync"])
+            self.assertEqual(rc1, 0)
+            self.assertTrue(res1["local_capture_ok"])
+            self.assertTrue(res1["local_index_ok"])
+            stat_cache = history_store.load_source_stat_cache(self.state_dir)
+            bad_sha = history_store.source_path_sha256(bad_log)
+            self.assertEqual(stat_cache[bad_sha]["kind"], "negative")
+            # 损坏文件未发生变化时，第二次同步命中负缓存直接跳过，不重复解析计错，顶层状态为 ok
+            rc2, res2, _ = self.run_cli(["sync"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(res2["status"], "ok")
+            self.assertEqual(res2["issues"], {})
+            # 定时同步验证：部分问题或离线后绝不写入 24h 退避锁（next_allowed_at 保持 None，下一轮立即可跑）
+            bad_log2 = self.codex_dir / "sessions" / "rollout-2026-06-01T02-00-00-corrupt2.jsonl"
+            bad_log2.write_text("<<<broken-line>>>\n", encoding="utf-8")
+            rc_sched1, sched_res1, _ = self.run_cli(["sync", "--scheduled", "--interval-minutes", "60"])
+            self.assertEqual(rc_sched1, 0)
+            self.assertEqual(sched_res1["status"], "partial")
+            self.assertNotIn("host_disk_unknown", sched_res1["issues"])
+            self.assertIn("malformed_record", sched_res1["issues"])
+            sched_state = json.loads((self.state_dir / "scheduler_state.json").read_text(encoding="utf-8"))
+            self.assertIsNone(sched_state["next_allowed_at"])
+            # 紧接着再次触发定时补扫：既不被 schedule_backoff 锁死，且坏文件已被负缓存吸收，直接返回 ok
+            rc_sched2, sched_res2, _ = self.run_cli(["sync", "--scheduled", "--interval-minutes", "60"])
+            self.assertEqual(rc_sched2, 0)
+            self.assertEqual(sched_res2["status"], "ok")
+            self.assertEqual(sched_res2["issues"], {})
+            # 当损坏日志文件被修复更新（size/mtime_ns 改变）后，双向缓存自动失效并立即采集入库
+            self.write_codex_jsonl(bad_log.name, "sid-repaired-les", proj_dir, [("user", "修复后的燃烧室压力脉动频谱 REPAIRED_LOG_OK", "2026-06-01T03:00:00Z")])
+            rc3, res3, _ = self.run_cli(["sync"])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(res3["status"], "ok")
+            rc_q, q_res, _ = self.run_cli(["search", "REPAIRED_LOG_OK"])
+            self.assertEqual(rc_q, 0)
+            self.assertEqual(q_res["count"], 1)
 
     def test_windows_task_xml_generation_and_mocked_registration(self) -> None:
         exe_str = r"C:\Program Files\Python314\python.exe"

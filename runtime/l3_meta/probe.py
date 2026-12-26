@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import contextlib
+import ntpath
 import os
 import shutil
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
 from runtime.l0_core import core
@@ -19,10 +20,54 @@ _CCSWITCH_DB_MAX_BYTES = 512 * 1024 * 1024
 _DEFAULT_WIN_PATHEXT = (".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msc")
 
 
-def _norm_dir_keys(path_obj: Path, *, is_windows: bool) -> set[str]:
+def _strip_win_ext_str(raw: str) -> str:
+    if raw.startswith("\\\\?\\"):
+        m = core._WIN_EXT_DRIVE_RE.match(raw)
+        if m and core.is_safe_path_string(raw):
+            return m.group(1)
+    return raw
+
+
+def _is_win_drive_or_unc_str(raw: str) -> bool:
+    s = _strip_win_ext_str(raw)
+    return bool(PureWindowsPath(s).drive) or s.startswith("\\\\")
+
+
+def _norm_win_str(s: str) -> str:
+    return (s.replace("\\", "/").rstrip("/") or "/").casefold()
+
+
+def _norm_dir_keys(
+    path_obj: str | Path,
+    *,
+    is_windows: bool,
+    base_cwd: str | Path | None = None,
+) -> set[str]:
     """计算目录的词法绝对路径与物理真实路径键集合，用于精确比对并拦截 CWD 及其重解析别名。"""
-    norm = (lambda s: s.replace("\\", "/").rstrip("/").casefold()) if is_windows else (lambda s: s.rstrip("/") or "/")
-    clean = core.strip_win_extended_drive(path_obj)
+    raw = _strip_win_ext_str(str(path_obj))
+    if is_windows and os.name != "nt":
+        if _is_win_drive_or_unc_str(raw):
+            return {_norm_win_str(ntpath.normpath(raw))}
+        if base_cwd is not None and _is_win_drive_or_unc_str(str(base_cwd)):
+            base_raw = _strip_win_ext_str(str(base_cwd))
+            joined = str(PureWindowsPath(base_raw) / PureWindowsPath(raw))
+            return {_norm_win_str(ntpath.normpath(joined))}
+        raw_posix = raw.replace("\\", "/")
+        if base_cwd is not None and not os.path.isabs(raw_posix):
+            clean = Path(str(base_cwd).replace("\\", "/")).expanduser() / raw_posix
+        else:
+            clean = Path(raw_posix).expanduser()
+        keys = {_norm_win_str(os.path.abspath(str(clean)))}
+        try:
+            keys.add(_norm_win_str(str(clean.resolve())))
+        except OSError:
+            pass
+        return keys
+
+    norm = _norm_win_str if is_windows else (lambda s: s.rstrip("/") or "/")
+    clean = core.strip_win_extended_drive(Path(raw).expanduser())
+    if base_cwd is not None and not clean.is_absolute():
+        clean = core.strip_win_extended_drive(Path(base_cwd).expanduser()) / clean
     keys = {norm(os.path.abspath(str(clean)))}
     try:
         resolved = core.strip_win_extended_drive(core.win_fs_path(clean).resolve())
@@ -50,22 +95,25 @@ def sanitize_windows_search_dirs(
     win = (os.name == "nt") if is_windows is None else bool(is_windows)
     source = os.environ.get("PATH", "") if raw_path is None else raw_path
     sep = ";" if (win and ";" in source) else os.pathsep
-    cwd_keys = _norm_dir_keys(cwd if cwd is not None else Path.cwd(), is_windows=win)
+    eff_cwd = cwd if cwd is not None else Path.cwd()
+    cwd_keys = _norm_dir_keys(eff_cwd, is_windows=win)
     out: list[str] = []
     seen: set[str] = set()
     for item in source.split(sep):
         cleaned = item.strip().strip('"').strip()
         if _is_relative_curdir_token(cleaned):
             continue
-        cand_dir = core.strip_win_extended_drive(Path(cleaned).expanduser())
-        dir_keys = _norm_dir_keys(cand_dir, is_windows=win)
+        dir_keys = _norm_dir_keys(cleaned, is_windows=win, base_cwd=eff_cwd)
         if dir_keys & cwd_keys:
             continue
         dedup_key = next(iter(sorted(dir_keys)))
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        out.append(str(cand_dir))
+        if win and os.name != "nt" and _is_win_drive_or_unc_str(cleaned):
+            out.append(_strip_win_ext_str(cleaned))
+        else:
+            out.append(str(core.strip_win_extended_drive(Path(cleaned).expanduser())))
     return out
 
 
@@ -77,8 +125,34 @@ def is_resolved_in_cwd(
 ) -> bool:
     """判断候选可执行文件的父目录（含解析后的真实父目录）是否落入当前工作目录 CWD。"""
     win = (os.name == "nt") if is_windows is None else bool(is_windows)
-    cwd_keys = _norm_dir_keys(cwd if cwd is not None else Path.cwd(), is_windows=win)
-    cand_path = core.strip_win_extended_drive(Path(candidate).expanduser())
+    eff_cwd: str | Path = cwd if cwd is not None else Path.cwd()
+    cwd_keys = _norm_dir_keys(eff_cwd, is_windows=win)
+    raw_cand = _strip_win_ext_str(str(candidate))
+
+    if win and os.name != "nt":
+        if _is_win_drive_or_unc_str(raw_cand):
+            parent_win = PureWindowsPath(ntpath.normpath(raw_cand)).parent
+            parent_keys = {_norm_win_str(ntpath.normpath(str(parent_win)))}
+            return bool(parent_keys & cwd_keys)
+        if _is_win_drive_or_unc_str(str(eff_cwd)):
+            base_win = PureWindowsPath(_strip_win_ext_str(str(eff_cwd)))
+            full_win = PureWindowsPath(ntpath.normpath(str(base_win / PureWindowsPath(raw_cand))))
+            parent_keys = {_norm_win_str(ntpath.normpath(str(full_win.parent)))}
+            return bool(parent_keys & cwd_keys)
+        cand_posix = Path(raw_cand.replace("\\", "/")).expanduser()
+        if not cand_posix.is_absolute():
+            cand_posix = Path(str(eff_cwd).replace("\\", "/")).expanduser() / cand_posix
+        parent_keys = _norm_dir_keys(cand_posix.parent, is_windows=True)
+        try:
+            resolved_file = cand_posix.resolve()
+            parent_keys.update(_norm_dir_keys(resolved_file.parent, is_windows=True))
+        except OSError:
+            pass
+        return bool(parent_keys & cwd_keys)
+
+    cand_path = core.strip_win_extended_drive(Path(raw_cand).expanduser())
+    if not cand_path.is_absolute():
+        cand_path = core.strip_win_extended_drive(Path(eff_cwd).expanduser()) / cand_path
     parent_keys = _norm_dir_keys(cand_path.parent, is_windows=win)
     try:
         resolved_file = core.strip_win_extended_drive(core.win_fs_path(cand_path).resolve())
@@ -168,9 +242,15 @@ def _windows_cwd_safe_env(*, cwd: Path | None = None) -> Iterator[None]:
             os.environ["NoDefaultCurrentDirectoryInExePath"] = old_nodef
 
 
-def _scrub_client_probe_cwd_hits(client_rec: dict[str, Any], *, cwd: Path | None = None) -> dict[str, Any]:
+def _scrub_client_probe_cwd_hits(
+    client_rec: dict[str, Any],
+    *,
+    cwd: Path | None = None,
+    is_windows: bool | None = None,
+) -> dict[str, Any]:
     """二次校验客户端探测结果，剔除任何父目录等于 Windows CWD 的伪造二进制记录。"""
-    if os.name != "nt" or not isinstance(client_rec, dict):
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if not win or not isinstance(client_rec, dict):
         return client_rec
     out = dict(client_rec)
     installs = out.get("cli_installations")
@@ -179,21 +259,29 @@ def _scrub_client_probe_cwd_hits(client_rec: dict[str, Any], *, cwd: Path | None
             it for it in installs
             if isinstance(it, dict)
             and it.get("path")
-            and not is_resolved_in_cwd(str(it["path"]), cwd=cwd, is_windows=True)
+            and not is_resolved_in_cwd(str(it["path"]), cwd=cwd, is_windows=win)
         ]
         out["cli_installations"] = safe_installs
     else:
         safe_installs = []
+
+    def _sync_installed(flag: bool) -> None:
+        out["installed"] = flag
+        if "cli_installed" in client_rec:
+            out["cli_installed"] = flag
+
     cli_path = out.get("cli_path")
-    if cli_path and is_resolved_in_cwd(str(cli_path), cwd=cwd, is_windows=True):
+    if cli_path and is_resolved_in_cwd(str(cli_path), cwd=cwd, is_windows=win):
         if safe_installs:
             out["cli_path"] = safe_installs[0].get("path")
             out["cli_version"] = safe_installs[0].get("version") or ""
-            out["cli_installed"] = True
+            _sync_installed(True)
         else:
             out["cli_path"] = None
             out["cli_version"] = ""
-            out["cli_installed"] = False
+            _sync_installed(False)
+    elif not cli_path and isinstance(installs, list) and installs and not safe_installs:
+        _sync_installed(False)
     return out
 
 

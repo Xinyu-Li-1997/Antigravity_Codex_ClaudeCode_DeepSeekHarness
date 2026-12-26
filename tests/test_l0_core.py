@@ -109,6 +109,42 @@ class TestL0Core(unittest.TestCase):
                 ext_short = Path("\\\\?\\" + os.path.normpath(str(short_f)))
                 self.assertEqual(core.strip_win_extended_drive(ext_short), short_f)
                 self.assertTrue(core.is_safe_local_path(ext_short))
+            else:
+                # POSIX 跨平台模拟合法 Windows 盘符路径正向通过，但严防 CWD 同名 'D:' 实体目录/软链绕过及词法越界
+                self.assertTrue(core.is_safe_local_path(Path("D:/ug_sim_root/agy/plugins/user-guard")))
+                self.assertFalse(core.is_reparse_or_link(Path("D:/ug_sim_root/agy/plugins/user-guard")))
+                with mock.patch.object(core.os, "open", side_effect=AssertionError("禁止在 POSIX 打开模拟盘符路径")):
+                    with self.assertRaises(FileNotFoundError):
+                        core.read_bounded_bytes(Path("D:/nonexistent.txt"), 64)
+                    self.assertIsNone(core.read_bounded_first_line(Path("D:/nonexistent.txt")))
+                for bad_win_sim in (
+                    Path("D:/ug_sim_root/../escape"),
+                    Path("D:/ug_sim_root/file.txt:ads"),
+                    Path("D:/ug_sim_root/CON/a.txt"),
+                    Path("D:/ug_sim_root/trailing. /a.txt"),
+                    Path("/tmp/D:/ug_sim_root"),
+                ):
+                    self.assertFalse(core.is_safe_local_path(bad_win_sim), str(bad_win_sim))
+                    self.assertTrue(core.is_reparse_or_link(bad_win_sim), str(bad_win_sim))
+                plain_cwd = root / "posix_drive_plain_cwd"
+                (plain_cwd / "D:").mkdir(parents=True, exist_ok=True)
+                (plain_cwd / "D:" / "short.txt").write_text("untrusted_entity", encoding="utf-8")
+                decoy_cwd = root / "posix_drive_symlink_cwd"
+                decoy_cwd.mkdir(parents=True, exist_ok=True)
+                (decoy_cwd / "D:").symlink_to(root)
+                old_cwd = os.getcwd()
+                try:
+                    for unsafe_cwd in (plain_cwd, decoy_cwd):
+                        os.chdir(unsafe_cwd)
+                        self.assertFalse(core.is_safe_local_path(Path("D:/short.txt")))
+                        self.assertFalse(core.is_safe_local_path(Path(r"D:\short.txt")))
+                        self.assertTrue(core.is_reparse_or_link(Path("D:/short.txt")))
+                        self.assertTrue(core.is_reparse_or_link(Path(r"D:\short.txt")))
+                        with self.assertRaises(ValueError):
+                            core.read_bounded_bytes(Path("D:/short.txt"), 64)
+                        self.assertIsNone(core.read_bounded_first_line(Path("D:/short.txt")))
+                finally:
+                    os.chdir(old_cwd)
 
     def test_edge_cases_fixture_extract_trailing_json_object(self) -> None:
         fixture = json.loads(EDGE_CASES_FIXTURE.read_text(encoding="utf-8"))
@@ -623,6 +659,11 @@ class TestL0Core(unittest.TestCase):
             )
             self.assertEqual(core.read_bounded_first_line(j_path), l1)
             self.assertIsNone(core.read_bounded_first_line(root))
+            hl_jsonl = root / "hl_stream.jsonl"
+            os.link(j_path, hl_jsonl)
+            self.assertIsNone(core.read_bounded_first_line(hl_jsonl))
+            hl_jsonl.unlink()
+            self.assertEqual(core.read_bounded_first_line(j_path), l1)
             # 4. 配置深度合并与本机回执状态目录（全部隔离在 TemporaryDirectory 内）
             prof = root / "fleet_profile.json"
             prof_local = root / "fleet_profile.local.json"

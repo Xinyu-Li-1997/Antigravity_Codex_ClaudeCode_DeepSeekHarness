@@ -1356,6 +1356,16 @@ def apply_plan(
     sandbox: bool = False,
     undo: ChangeSet | None = None,
 ) -> dict[str, Any]:
+    if os.name != "nt":
+        for cand in (
+            *plan.writes,
+            *(p for pair in plan.migrations for p in pair),
+            *plan.retire_files,
+            *plan.retire_dirs,
+        ):
+            cand_s = str(cand)
+            if core._WIN_DRIVE_ABS_RE.match(cand_s) or cand_s.startswith(("\\\\?\\", "\\??\\")):
+                raise ValueError(f"拒绝在 POSIX 文件系统落盘 Windows 盘符或扩展设备路径: {cand}")
     changes = _changes(plan)
     journal = undo if undo is not None else ChangeSet()
     backup_dir = None if dry_run else _backup(changes, sandbox)
