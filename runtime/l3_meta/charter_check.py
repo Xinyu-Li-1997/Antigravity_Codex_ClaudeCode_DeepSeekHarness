@@ -222,7 +222,9 @@ _PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
-    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("private_key_block", re.compile(
+        r"-----" + r"BEGIN[ \t]+(?:[A-Z0-9][A-Z0-9-]*[ \t]+)*PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?-----", re.I
+    )),
     ("real_sk_token", re.compile(r"(?<![A-Za-z0-9_-])(?i:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{24,})(?![A-Za-z0-9_-])")),
     ("github_pat_token", re.compile(r"(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})(?![A-Za-z0-9_-])")),
     ("cloud_api_token", re.compile(r"(?<![A-Za-z0-9_-])(?:AIza[0-9A-Za-z_-]{35}|(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_-])")),
@@ -248,7 +250,7 @@ _TEXT_EXTS = {
     ".py", ".md", ".tmpl", ".json", ".jsonl", ".tsv", ".lean",
     ".yml", ".yaml", ".ps1", ".sh", ".cff", ".toml", ".svg", ".html",
 }
-_PRIVACY_TEXT_EXTS = _TEXT_EXTS | {".log", ".txt", ".out", ".csv"}
+_PRIVACY_TEXT_EXTS = _TEXT_EXTS | {".log", ".txt", ".out", ".csv", ".ini", ".cfg", ".conf"}
 _EXTENSIONLESS_TEXT_FILES = frozenset({"NOTICE", "LICENSE", "VERSION"})
 _CLI_ENTRYPOINTS = (
     "install.py",
@@ -1454,7 +1456,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
         inj_hooks = render.render_hooks_json(
             "codex",
             "/opt/cae`id`/$HOME/python3.14",
-            Path("/home/lab/$(whoami)"),
+            Path("/home") / "lab" / "$(whoami)",
         )
     except TypeError:
         inj_hooks = {}
@@ -2005,18 +2007,21 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
                     ver_str = lres.get("lean_version") if isinstance(lres.get("lean_version"), str) else ""
                     tot = lres.get("total_cases")
                     pas = lres.get("passed_cases")
+                    case_issues = _check_h1_fixture_cases(repo, lres.get("cases"))
+                    issues.extend(case_issues)
                     if (
                         lres.get("ok") is not True
                         or not _is_exact_lean_436_version(ver_str)
                         or type(tot) is not int
-                        or tot < 21
+                        or tot != len(_H1_CASE_IDS)
+                        or type(pas) is not int
                         or pas != tot
                         or lres.get("anonymize_roundtrip_ok") is not True
                         or lres.get("forged_olean_blocked") is not True
                         or lres.get("failures") != []
                     ):
                         issues.append(f"Lean 4.36.0 夹具套件或隔离重编核验未达标: {str(lres)[:240]}")
-                    else:
+                    elif not case_issues:
                         fixture_case_count = tot
                         lean_verified = True
 
@@ -2026,6 +2031,81 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
         "lean_kernel_replayed": lean_verified,
         "fixture_case_count": fixture_case_count,
     }
+
+
+_H1_CASE_IDS = frozenset({
+    "atk_01_subtype", "atk_02_psigma", "atk_03_plift", "atk_04_indexed_inductive",
+    "atk_05_typeclass_decidable", "atk_06_sort_zero_proof", "atk_07_cmd_eval", "atk_08_cmd_macro",
+    "atk_09_tactic_run_tac", "atk_10_tactic_by_elab", "atk_11_term_set_option",
+    "atk_12_degenerate_singleton", "atk_13_degenerate_relation", "atk_14_inline_neg_gamma",
+    "atk_15_inline_phi", "atk_16_extra_axiom", "atk_17_cmd_cap_overflow", "atk_18_bundled_delta_def",
+    "pos_01_proved", "pos_02_independent_strict_delta", "pos_03_independent_equiv_delta",
+    "pos_04_premises_inconsistent", "pos_05_anonymize_init_guard",
+})
+
+
+def _check_h1_fixture_cases(repo: Path, cases: object) -> list[str]:
+    """清单与重放结果分别核对固定的 H1 名单，再按 case_id 逐项比对。"""
+    issues: list[str] = []
+
+    def index(rows: object, source: str) -> dict[str, dict[str, Any]]:
+        by_id: dict[str, dict[str, Any]] = {}
+        if not isinstance(rows, list):
+            issues.append(f"{source} 的 cases 必须为列表")
+            return by_id
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict) or not isinstance(row.get("case_id"), str):
+                issues.append(f"{source} 的 cases[{i}] 缺少合法 case_id")
+                continue
+            cid = row["case_id"]
+            if cid in by_id:
+                issues.append(f"{source} 重复 case_id [{cid}]")
+                continue
+            by_id[cid] = row
+        missing = sorted(_H1_CASE_IDS - by_id.keys())
+        extra = sorted(by_id.keys() - _H1_CASE_IDS)
+        if missing or extra:
+            issues.append(f"{source} 的 H1 夹具 ID 不符，缺少 {missing}，未登记 {extra}")
+        return by_id
+
+    actual = index(cases, "audit-lean --run-lean")
+    rel = "tests/fixtures/axioms/manifest.json"
+    try:
+        manifest = json.loads((repo / rel).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        issues.append(f"无法读取或解析 {rel} ({type(exc).__name__})")
+        return issues
+    expected = index(manifest.get("cases") if isinstance(manifest, dict) else None, rel)
+    for cid in sorted(expected.keys() & actual.keys()):
+        row, result = expected[cid], actual[cid]
+        if result.get("ok") is not True:
+            issues.append(f"H1 夹具 [{cid}] 的 ok 必须为 true")
+        if (
+            type(row.get("expected_rejection")) is not bool
+            or type(result.get("rejected")) is not bool
+            or result["rejected"] is not row["expected_rejection"]
+        ):
+            issues.append(f"H1 夹具 [{cid}] 的 rejected 与 expected_rejection 不符")
+        for field, expected_field in (
+            ("rejection_code", "rejection_code"),
+            ("claim_status", "expected_claim_status"),
+            ("delta_status", "expected_delta_status"),
+        ):
+            expected_value = row.get(expected_field)
+            if field == "claim_status" and row.get("expected_rejection") is True and expected_value == "REJECTED":
+                expected_value = "LOCK_BROKEN"
+            if field not in result or expected_field not in row or result[field] != expected_value:
+                issues.append(f"H1 夹具 [{cid}] 的 {field} 缺失或与清单不符")
+        for field, forbidden_key in (
+            ("claim_status", "forbidden_claim_statuses"),
+            ("delta_status", "forbidden_delta_statuses"),
+        ):
+            forbidden = row.get(forbidden_key)
+            if not isinstance(forbidden, list):
+                issues.append(f"H1 夹具 [{cid}] 的 {forbidden_key} 必须为列表")
+            elif result.get(field) in forbidden:
+                issues.append(f"H1 夹具 [{cid}] 的 {field} 命中 {forbidden_key}")
+    return issues
 
 
 def _check_terminology_and_retired_residue(repo: Path) -> dict[str, Any]:
@@ -2380,7 +2460,7 @@ def _check_version_and_asset_manifest(repo: Path) -> dict[str, Any]:
         unexpected_src_exts = sorted(src_exts - _ALLOWED_SOURCE_EXTS)
         if unexpected_src_exts:
             issues.append(f"asset-licenses.json source_extensions 含非源码扩展名: {unexpected_src_exts}")
-        listed = set(al.get("project_files") or []) | set((al.get("excluded_from_project_license") or {}).keys())
+        listed = set(al.get("project_files") or [])
         actual_non_src: set[str] = set()
         for p in repo.rglob("*"):
             if not p.is_file():
@@ -2391,28 +2471,39 @@ def _check_version_and_asset_manifest(repo: Path) -> dict[str, Any]:
                 continue
             actual_non_src.add(p.relative_to(repo).as_posix())
 
+        excluded_map = al.get("excluded_from_project_license", {})
+        if not isinstance(excluded_map, dict):
+            issues.append("asset-licenses.json 的 excluded_from_project_license 必须为 JSON 对象")
+        else:
+            for rel_path, meta in sorted(excluded_map.items()):
+                if not isinstance(meta, dict):
+                    issues.append(f"asset-licenses.json 排除项 [{rel_path}] 必须为含 sha256 的 JSON 对象")
+                    continue
+                expected_sha = meta.get("sha256")
+                if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                    issues.append(f"asset-licenses.json 排除项 [{rel_path}] 的 sha256 缺失或非 64 位小写十六进制字符串")
+                    continue
+                if rel_path not in actual_non_src:
+                    issues.append(f"asset-licenses.json 排除项 [{rel_path}] 不存在或不属于受管非源码文件")
+                    continue
+                try:
+                    actual_sha = hashlib.sha256((repo / rel_path).read_bytes()).hexdigest()
+                except OSError as exc:
+                    issues.append(f"asset-licenses.json 排除项 [{rel_path}] 无法读取以核对 sha256 ({type(exc).__name__})")
+                    continue
+                if actual_sha != expected_sha:
+                    issues.append(
+                        f"asset-licenses.json 摘要不一致 [{rel_path}]: 声明 {expected_sha[:12]} != 实测 {actual_sha[:12]}"
+                    )
+                else:
+                    listed.add(rel_path)
+
         missing = sorted(actual_non_src - listed)
         stale = sorted(listed - actual_non_src)
         if missing:
             issues.append(f"asset-licenses.json 漏登非源码文件: {missing}")
         if stale:
             issues.append(f"asset-licenses.json 含已不存在的废项: {stale}")
-
-        excluded_map = al.get("excluded_from_project_license") or {}
-        if isinstance(excluded_map, dict):
-            for rel_path, meta in sorted(excluded_map.items()):
-                if not isinstance(meta, dict):
-                    continue
-                expected_sha = str(meta.get("sha256") or "").strip().lower()
-                if not expected_sha:
-                    continue
-                target = repo / rel_path
-                if target.is_file():
-                    actual_sha = hashlib.sha256(target.read_bytes()).hexdigest().lower()
-                    if actual_sha != expected_sha:
-                        issues.append(
-                            f"asset-licenses.json 摘要不一致 [{rel_path}]: 声明 {expected_sha[:12]} != 实测 {actual_sha[:12]}"
-                        )
 
     tpl_dir = repo / "template"
     if tpl_dir.is_dir():
@@ -2437,7 +2528,6 @@ def _check_privacy_and_redaction(repo: Path) -> dict[str, Any]:
         "tests/fixtures/l1/wire_attacks.json",
         "tests/fixtures/l2/stream_and_r6_attacks.json",
         "tests/fixtures/l3/deploy_and_render_attacks.json",
-        "runtime/l3_meta/charter_check.py",
     }
     privacy_ignore = _IGNORE_DIRS - {".timestamps"}
     for f in sorted(repo.rglob("*")):

@@ -320,6 +320,32 @@
       }
     }
   ],
+  "slice_range_cases": {
+    "files": {
+      "a.txt": "首行\r\n甲😀\r\nZ尾",
+      "b.txt": "跳过\nβ",
+      "empty.txt": "",
+      "lf.txt": "X\n",
+      "a.txt#L1": "存在的畸形路径",
+      "a.txt#L1-L1junk": "存在的畸形路径"
+    },
+    "valid": [
+      {"specs": ["a.txt#L1-L1"], "selected": "首行\r\n"},
+      {"specs": ["a.txt#L2-L3", "b.txt#L2-L2"], "selected": "甲😀\r\nZ尾β"},
+      {"specs": ["lf.txt#L1-L1", "b.txt"], "selected": "X\n跳过\nβ"},
+      {"specs": ["large.txt#L2-L2"], "selected": "终😀"}
+    ],
+    "invalid": [
+      "", "   ", "   #L1-L1",
+      "a.txt#L", "a.txt#L1", "a.txt#L1-2", "a.txt#L1-L", "a.txt#L1-L1junk",
+      "a.txt#L1-L1 ", "a.txt#L1-L1\n", "a.txt#L1-L1#L1-L1", "#L1-L1",
+      "a.txt#L01-L2", "a.txt#L1-L02", "a.txt#L+1-L2", "a.txt#L1-L+2",
+      "a.txt#L-1-L2", "a.txt#L1-L-2", "a.txt#L１-L2", "a.txt#L0-L1",
+      "a.txt#L1-L0", "a.txt#L3-L2", "a.txt#L2-L4", "lf.txt#L2-L2",
+      "empty.txt#L1-L1", "missing.txt#L1-L1", "missing.txt"
+    ],
+    "forbidden": ["dir#L1-L1", "*.txt#L1-L1", "?.txt#L1-L1", "[ab].txt#L1-L1"]
+  },
   "r6_verify_vectors": [
     {
       "id": "out_of_bounds_line_citation",

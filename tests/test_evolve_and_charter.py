@@ -422,6 +422,108 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
             self.assertIn("windows_user_path", p_joined)
 
 class TestCharterFullAndLeanMasterCheck(_AllowlistedSkipTestCase):
+    def test_charter_h1_fixture_ids_and_results_offline(self) -> None:
+        manifest_rel = "tests/fixtures/axioms/manifest.json"
+        manifest = json.loads((REPO_ROOT / manifest_rel).read_bytes())
+        expected = manifest["cases"]
+        results = [
+            {
+                "case_id": row["case_id"], "ok": True, "rejected": row["expected_rejection"],
+                "rejection_code": row["rejection_code"],
+                "claim_status": (
+                    "LOCK_BROKEN"
+                    if row["expected_rejection"] is True and row["expected_claim_status"] == "REJECTED"
+                    else row["expected_claim_status"]
+                ),
+                "delta_status": row["expected_delta_status"],
+            }
+            for row in expected
+        ]
+        self.assertEqual(len(results), 23)
+        verify = {"ok": True, "lean_version": "4.36.0", "auditor_self_check": True}
+        audit = {
+            "ok": True, "lean_version": "4.36.0", "total_cases": 23, "passed_cases": 23,
+            "anonymize_roundtrip_ok": True, "forged_olean_blocked": True, "failures": [],
+        }
+
+        def run(cmd, cwd, timeout):
+            payload = audit if "--run-lean" in cmd else verify
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), ""), ""
+
+        with tempfile.TemporaryDirectory(prefix="test-charter-h1-") as tmp:
+            repo = Path(tmp)
+            for rel in ("template/skills/cae-axioms/lean/KernelMetaAudit.lean", "runtime/axioms/meta_audit.py"):
+                (repo / rel).parent.mkdir(parents=True)
+                shutil.copyfile(REPO_ROOT / rel, repo / rel)
+            path = repo / manifest_rel
+            path.parent.mkdir(parents=True)
+
+            def check(rows, cases):
+                path.write_bytes(json.dumps({**manifest, "cases": rows}).encode("utf-8"))
+                audit["cases"] = cases
+                with (
+                    mock.patch.object(Path, "home", return_value=repo),
+                    mock.patch.object(charter_check.shutil, "which", return_value="lean"),
+                    mock.patch.object(charter_check, "_has_cli_token", return_value=True),
+                    mock.patch.object(charter_check, "_run_checked_subprocess", side_effect=run),
+                ):
+                    return charter_check._check_axioms_and_lean_single_source(repo)
+
+            good = check(expected, results[::-1])
+            self.assertTrue(good["ok"], good["issues"])
+            self.assertEqual(good["fixture_case_count"], 23)
+            for source, rows in (("manifest", expected), ("audit", results)):
+                renamed = {**rows[0], "case_id": "atk_01_unregistered"}
+                for defect, changed in (
+                    ("missing", rows[1:]), ("duplicate", rows + [rows[0]]),
+                    ("extra", rows + [renamed]), ("renamed", [renamed, *rows[1:]]),
+                ):
+                    with self.subTest(source=source, defect=defect):
+                        bad = check(changed, results) if source == "manifest" else check(expected, changed)
+                        self.assertFalse(bad["ok"])
+                        self.assertFalse(bad["lean_kernel_replayed"])
+                        self.assertIn("atk_01_", str(bad["issues"]))
+                key = "expected_rejection" if source == "manifest" else "rejected"
+                for value, flag in (("false", True), (1, True), (0, False), (None, False)):
+                    with self.subTest(field=key, value=value):
+                        i = next(i for i, row in enumerate(rows) if row[key] is flag)
+                        changed = rows.copy()
+                        changed[i] = {**rows[i], key: value}
+                        bad = check(changed, results) if source == "manifest" else check(expected, changed)
+                        self.assertFalse(bad["ok"])
+                        self.assertIn("rejected", str(bad["issues"]))
+                        if source == "manifest" and flag:
+                            self.assertIn("claim_status", str(bad["issues"]))
+            for cid in ("atk_01_subtype", "atk_17_cmd_cap_overflow", "atk_18_bundled_delta_def"):
+                with self.subTest(both_renamed=cid):
+                    def rename(rows):
+                        return [{**row, "case_id": "unknown"} if row["case_id"] == cid else row for row in rows]
+                    bad = check(rename(expected), rename(results))
+                    self.assertFalse(bad["ok"])
+                    self.assertIn(cid, str(bad["issues"]))
+            for key, value in (
+                ("ok", 1), ("rejected", False), ("rejection_code", None),
+                ("claim_status", "INDEPENDENT"), ("claim_status", "REJECTED"), ("delta_status", "UNWITNESSED"),
+            ):
+                with self.subTest(field=key, value=value):
+                    bad = check(expected, [{**results[0], key: value}, *results[1:]])
+                    self.assertFalse(bad["ok"])
+                    self.assertIn(results[0]["case_id"], str(bad["issues"]))
+            for field in ("claim_status", "delta_status"):
+                with self.subTest(forbidden=field):
+                    index = next(i for i, row in enumerate(results) if row["case_id"] == "pos_02_independent_strict_delta")
+                    changed = expected.copy()
+                    changed[index] = {**expected[index], f"forbidden_{field}es": [results[index][field]]}
+                    bad = check(changed, results)
+                    self.assertFalse(bad["ok"])
+                    self.assertIn(results[index]["case_id"], str(bad["issues"]))
+
+    def test_charter_private_key_headers_offline(self) -> None:
+        pattern = dict(charter_check._PRIVACY_PATTERNS)["private_key_block"]
+        for label in ("RSA-PSS PRIVATE KEY", "ECDSA-SK\tPRIVATE KEY"):
+            with self.subTest(label=label):
+                self.assertRegex("-----" + f"BEGIN {label}-----", pattern)
+
     def test_charter_norm4_fails_closed_without_lean_and_verifies_real_lean_436(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-nolean-home-") as fake_home:
             with (
@@ -434,7 +536,7 @@ class TestCharterFullAndLeanMasterCheck(_AllowlistedSkipTestCase):
         norm4 = charter_check._check_axioms_and_lean_single_source(REPO_ROOT)
         self.assertTrue(norm4["ok"], norm4["issues"])
         self.assertTrue(norm4["lean_kernel_replayed"])
-        self.assertGreaterEqual(norm4["fixture_case_count"], 21)
+        self.assertEqual(norm4["fixture_case_count"], 23)
 
     def test_charter_master_check_all_eight_norms(self) -> None:
         report = charter_check.verify_charter(REPO_ROOT)

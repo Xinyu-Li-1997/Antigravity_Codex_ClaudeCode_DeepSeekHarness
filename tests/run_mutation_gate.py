@@ -22,7 +22,7 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MUTATION_SPECS_REL = Path("tests/fixtures/mutation/mutation_specs.json")
-MAX_TESTS_DIR_LINES = 9500
+MAX_TEST_PY_LINES = 7500
 MIN_EXPECTED_MUTANTS = 14
 _SUBPROCESS_TIMEOUT_SEC = 240
 _COPY_IGNORE_NAMES = frozenset({
@@ -189,8 +189,17 @@ def _scan_unexpected_skips(tests_dir: Path) -> list[str]:
     return unexpected
 
 
-def _count_tests_dir_lines(tests_dir: Path) -> int:
-    return sum(len(p.read_bytes().splitlines()) for p in sorted(tests_dir.rglob("*")) if p.is_file() and "__pycache__" not in p.parts)
+def _count_tests_dir_lines(tests_dir: Path) -> tuple[int, int]:
+    total_test_py_lines = static_fixture_lines = 0
+    for p in tests_dir.rglob("*"):
+        if "__pycache__" in p.parts or not p.is_file():
+            continue
+        line_count = len(p.read_bytes().splitlines())
+        if p.match("*.py"):
+            total_test_py_lines += line_count
+        else:
+            static_fixture_lines += line_count
+    return total_test_py_lines, static_fixture_lines
 
 
 def _targeted_command(domain: str, verification_cmd: list[str]) -> list[str]:
@@ -243,7 +252,7 @@ def _cmd_assert_zero_survivors() -> int:
     specs = json.loads((REPO_ROOT / MUTATION_SPECS_REL).read_text(encoding="utf-8"))
     mutants: list[dict[str, Any]] = list(specs.get("mutants") or [])
     unexpected_skip_list = _scan_unexpected_skips(REPO_ROOT / "tests")
-    total_lines = _count_tests_dir_lines(REPO_ROOT / "tests")
+    total_test_py_lines, static_fixture_lines = _count_tests_dir_lines(REPO_ROOT / "tests")
     results: list[dict[str, Any]] = []
     invalid_count = 0
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="uguard_mut_", ignore_cleanup_errors=(os.name == "nt"))
@@ -333,8 +342,15 @@ def _cmd_assert_zero_survivors() -> int:
     survived_count = sum(1 for r in results if r["status"] != "KILLED")
     survival_rate = (survived_count / total_mutants) if total_mutants > 0 else 1.0
     unexpected_skips = len(unexpected_skip_list)
-    ok = total_mutants >= MIN_EXPECTED_MUTANTS and invalid_count == 0 and survived_count == 0 and survival_rate == 0.0 and unexpected_skips == 0 and total_lines <= MAX_TESTS_DIR_LINES
-    print(json.dumps({"ok": ok, "total_mutants": total_mutants, "killed_count": total_mutants - survived_count, "survived_count": survived_count, "invalid_mutants": invalid_count, "mutation_survival_rate": survival_rate, "unexpected_skips": unexpected_skips, "unexpected_skip_tests": unexpected_skip_list, "total_tests_dir_lines": total_lines, "max_tests_dir_lines": MAX_TESTS_DIR_LINES, "mutants": results}, ensure_ascii=False, indent=2))
+    ok = total_mutants >= MIN_EXPECTED_MUTANTS and invalid_count == 0 and survived_count == 0 and survival_rate == 0.0 and unexpected_skips == 0 and total_test_py_lines <= MAX_TEST_PY_LINES
+    print(json.dumps({
+        "ok": ok, "total_mutants": total_mutants, "killed_count": total_mutants - survived_count,
+        "survived_count": survived_count, "invalid_mutants": invalid_count, "mutation_survival_rate": survival_rate,
+        "unexpected_skips": unexpected_skips, "unexpected_skip_tests": unexpected_skip_list,
+        "total_test_py_lines": total_test_py_lines, "max_test_py_lines": MAX_TEST_PY_LINES,
+        "static_fixture_lines": static_fixture_lines, "total_tests_dir_lines": total_test_py_lines + static_fixture_lines,
+        "mutants": results,
+    }, ensure_ascii=False, indent=2))
     return 0 if ok else 1
 
 

@@ -42,10 +42,11 @@ _CURSOR_PERSIST_STRIDE = 16384
 _PHASE_STATE_BYTES = 64 * 1024
 _CONSTRAINT_HINT_RE = re.compile(r"(?:不要|严禁|禁止|必须|务必|别|注意|一并|所有|全部|不是|不能|不得|？|\?)")
 _PEM_KEY_BLOCK_RE = re.compile(
-    r"-----BEGIN"
-    + r"(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*?(?:-----END"
-    + r"(?: [A-Z0-9]+)* PRIVATE KEY-----|\Z)"
+    r"-----BEGIN[ \t]+(?P<label>(?:[A-Z0-9][A-Z0-9-]*[ \t]+)*PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?)-----"
+    r".*?(?:(?P<end>-----END[ \t]+(?P=label)-----)|\Z)",
+    re.I | re.S,
 )
+_BEARER_TOKEN_RE = re.compile(r"(\bBearer[ \t]+)[A-Za-z0-9._~+/=-]{16,}", re.I | re.ASCII)
 _STD_SECRET_TOKEN_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{16,}"
@@ -65,21 +66,40 @@ _PASSWD_KV_RE = re.compile(
     r"((?:[\"']?(?:密码|口令)|(?<![A-Za-z0-9_])[\"']?(?:password|passwd))(?![A-Za-z0-9_])[\"']?"
     r"[ \t]*(?:[：:]|=(?!=))[ \t]*)"
     r"(?!<REDACTED_SECRET>|[\"']<REDACTED_SECRET>[\"'])"
-    r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[A-Za-z_][A-Za-z0-9_.]*\([^()\r\n]*\)|[^\s\"',;})\]>，。；！？、]+)",
+    r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[A-Za-z_][A-Za-z0-9_.]*\([^()\r\n]*\)|[^\s\"',;})\]>，。；！？、]+|[\"'])",
     re.I,
 )
-_CODE_COLON_KEYWORDS = frozenset({
-    "str", "bytes", "int", "float", "bool", "list", "dict", "set", "tuple",
-    "any", "none", "optional[str]", "pass", "return", "break", "continue", "raise", "...",
-})
-_GENERIC_TYPE_BASES = frozenset({"list", "dict", "set", "tuple", "optional"})
+_PASSWORD_COLON_RE = re.compile(r"(?:password|passwd)[ \t]*:[ \t]*", re.I)
+_PASSWORD_QUOTED_RE = re.compile(r"""(?:"[^"\r\n]*"?|'[^'\r\n]*'?|`[^`\r\n]*`?)""")
+_PASSWORD_VALUE_END_RE = re.compile(r"[\s,;})\]>，。；！？、]|\Z")
+_PYTHON_TYPE = r"(?:str|bytes|int|float|bool|(?:typing\.)?Any|None|Path)"
+_PYTHON_UNION = rf"{_PYTHON_TYPE}(?: \| {_PYTHON_TYPE})*"
+_PYTHON_GENERIC_RE = re.compile(
+    r"(?:(?:typing|collections\.abc)\.)?"
+    r"(?:Optional|Union|Literal|Annotated|Final|ClassVar|Sequence|Mapping|Iterable|Callable|list|dict|set|tuple|frozenset)"
+)
+_PYTHON_ARGUMENT = rf"(?:{_PYTHON_UNION}|\.\.\.)"
+_PYTHON_ARGUMENTS_RE = re.compile(rf"{_PYTHON_ARGUMENT}(?: , {_PYTHON_ARGUMENT})*")
+_PYTHON_LITERAL = r"""(?:True|False|None|-?[0-9]+|"[^"\r\n]*"|'[^'\r\n]*')"""
+_PYTHON_LITERALS_RE = re.compile(rf"{_PYTHON_LITERAL}(?: , {_PYTHON_LITERAL})*")
+_PYTHON_COLON_VALUE_RE = re.compile(rf"""{_PYTHON_UNION}(?: = (?:None|\.\.\.|""|''))?""")
+_COLON_PART_RE = re.compile(
+    r"""[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[\[\],|=]|[^\s"'\[\],|=;})>，。；！？、`]+)"""
+)
+_PYTHON_TYPE_END_RE = re.compile(r"[ \t]*(?:[,)\r\n]|\Z)|[ \t]+#")
+_INLINE_TYPE_END_RE = re.compile(r"`(?=\s|[,.;:!?，。；：！？、)\]}]|\Z)")
+_PROSE_TYPE_EXAMPLE_RE = re.compile(
+    rf"(?<=类型(?:注解|标注)[ \t])(?:password|passwd)[ \t]*:[ \t]*{_PYTHON_TYPE}(?=[ \t]+[\u4e00-\u9fff])"
+)
 _RECEIPT_STEM_RE = re.compile(r"^\d{8}_\d{6}_([A-Za-z0-9_-]+)_([A-Za-z0-9_-]+)$")
 _HELD_PHASE_LOCKS = threading.local()
 _PHASE_THREAD_LOCKS_GUARD = threading.Lock()
 _PHASE_THREAD_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 
+_SECRET_PARAM = r"(?:password|passwd|api[_-]?key|(?:client[_-])?secret|(?:access[_-])?token)"
+_URL_QUERY_SECRET_RE = re.compile(rf"([?&]{_SECRET_PARAM}=)[^\s&#\"'`<>]+", re.I)
 _CLI_PASSWD_ARG_RE = re.compile(
-    r"((?:\bsshpass[ \t]+-p|(?<![A-Za-z0-9_-])--(?:password|passwd|api[_-]?key|secret|token))[ \t]+)"
+    rf"((?:(?<![A-Za-z0-9_-])sshpass[ \t]+-p|(?<![A-Za-z0-9_-])--{_SECRET_PARAM})(?:[ \t]+|=))"
     r"(?!<REDACTED_SECRET>|[\"']<REDACTED_SECRET>[\"'])"
     r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"',;})\]>]+)",
     re.I,
@@ -108,14 +128,94 @@ _REJECT_VERDICT_TOKENS = frozenset({
 })
 
 
+def _password_token_end(match: re.Match[str], parsed_end: int, inline: bool) -> int:
+    """跨过已解析的类型前缀和引号内的空白，只保留词元末尾未配对的句读。"""
+    text, pos = match.string, match.start(2)
+    end = pos
+    closing = {"(": ")", "[": "]", "{": "}"}
+    brackets: list[str] = []
+    while pos < len(text):
+        char = text[pos]
+        if char in "\r\n" or (pos >= parsed_end and char.isspace() and not inline):
+            break
+        if char == "`" and inline:
+            inline = False
+        elif quoted := _PASSWORD_QUOTED_RE.match(text, pos):
+            # 缺少闭合引号时，匹配一直延伸到本行末尾。
+            pos = end = quoted.end()
+            continue
+        elif char in closing:
+            brackets.append(closing[char])
+        elif char in ")]}":
+            if not brackets or brackets[-1] != char:
+                pos += 1
+                continue
+            brackets.pop()
+        elif char in ",;，。；！？、" or char.isspace():
+            pos += 1
+            continue
+        pos += 1
+        end = pos
+    return end
+
+
+def _password_colon_value(match: re.Match[str], inline: bool) -> tuple[int, bool]:
+    """确定完整值的末尾，逐层核对泛型参数后再核对联合类型和默认值。"""
+    text, end = match.string, match.start(2)
+    parts: list[str] = []
+    stack: list[tuple[str, list[str]]] = []
+    valid = True
+    while token := _COLON_PART_RE.match(text, end):
+        word = token[1]
+        if not stack:
+            if word in (",", "]"):
+                break
+            if token.start(1) > end and word not in ("|", "=", "[") and parts[-1] not in ("|", "="):
+                break
+        end = token.end()
+        if word == "[":
+            name = parts.pop() if parts else ""
+            # Callable 的首个参数可以是方括号包围的参数类型列表。
+            if not _PYTHON_GENERIC_RE.fullmatch(name) and not (not name and stack and stack[-1][0] == "Callable"):
+                valid = False
+            stack.append((name.rsplit(".", 1)[-1], parts))
+            parts = []
+        elif word == "]":
+            args = " ".join(parts)
+            name, parts = stack.pop()
+            rule = _PYTHON_LITERALS_RE if name == "Literal" else _PYTHON_ARGUMENTS_RE
+            if (name or args) and not rule.fullmatch(args):
+                valid = False
+            # 已核对的泛型在外层只占一个类型位置。
+            parts.append("Any")
+        else:
+            parts.append(word)
+    start = match.start()
+    if valid and not stack and _PYTHON_COLON_VALUE_RE.fullmatch(" ".join(parts)):
+        if inline:
+            if _INLINE_TYPE_END_RE.match(text, end):
+                return end, True
+        elif _PYTHON_TYPE_END_RE.match(text, end) or _PROSE_TYPE_EXAMPLE_RE.match(text, start):
+            return end, True
+    # 运算符后的未闭合引号和反引号不会被类型解析器接收。
+    if stack or (parts and parts[-1] in ("|", "=")):
+        while end < len(text) and text[end] in " \t":
+            end += 1
+    return _password_token_end(match, max(end, match.end()), inline), False
+
+
 def mask_sensitive_user_text(text: str) -> str:
-    """对用户文本中的高置信度私钥块、标准 API 令牌、URL 口令段、命令行口令参数与显式口令键值做窄域掩码。"""
+    """按单条记录或单个字段脱敏，未闭合私钥只掩蔽到本字符串末尾。"""
     if not isinstance(text, str) or not text:
         return ""
-    out = _PEM_KEY_BLOCK_RE.sub(REDACTED_SECRET_TOKEN, text)
-    out = _URL_USERINFO_PASS_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}\3", out)
-    out = _STD_SECRET_TOKEN_RE.sub(REDACTED_SECRET_TOKEN, out)
+    out = _PEM_KEY_BLOCK_RE.sub(
+        lambda m: REDACTED_SECRET_TOKEN + ("" if m["end"] else "[UNCLOSED_PRIVATE_KEY]"), text
+    )
+    out = _BEARER_TOKEN_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}", out)
     out = _CLI_PASSWD_ARG_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}", out)
+    out = _URL_USERINFO_PASS_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}\3", out)
+    out = _URL_QUERY_SECRET_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}", out)
+    out = _STD_SECRET_TOKEN_RE.sub(REDACTED_SECRET_TOKEN, out)
     out = _EXPECT_SEND_PASS_RE.sub(rf'\1"{REDACTED_SECRET_TOKEN}\\r"', out)
 
     def _replace_kv(match: re.Match[str]) -> str:
@@ -139,14 +239,22 @@ def mask_sensitive_user_text(text: str) -> str:
             return f"{prefix}{qch}{REDACTED_SECRET_TOKEN}{qch}{tail}"
         if "(" in raw_val and raw_val.endswith(")"):
             return match.group(0)
-        low_val = raw_val.strip().lower()
-        if ":" in prefix and (
-            low_val in _CODE_COLON_KEYWORDS or low_val.split("[", 1)[0] in _GENERIC_TYPE_BASES
-        ):
-            return match.group(0)
         return f"{prefix}{REDACTED_SECRET_TOKEN}{tail}"
 
-    return _PASSWD_KV_RE.sub(_replace_kv, out)
+    chunks: list[str] = []
+    pos = 0
+    while match := _PASSWD_KV_RE.search(out, pos):
+        chunks.append(out[pos:match.start()])
+        inline = match.start() > 0 and out[match.start() - 1] == "`"
+        if _PASSWORD_COLON_RE.fullmatch(match[1]) and match[2][0] not in "\"'":
+            pos, annotation = _password_colon_value(match, inline)
+            chunks.append(out[match.start():pos] if annotation else match[1] + REDACTED_SECRET_TOKEN)
+        else:
+            pos = match.end()
+            if match[2] in ('"', "'") or "`" in match[2] or not _PASSWORD_VALUE_END_RE.match(out, pos):
+                pos = _password_token_end(match, pos, inline)
+            chunks.append(_replace_kv(match) if pos == match.end() else match[1] + REDACTED_SECRET_TOKEN)
+    return "".join(chunks) + out[pos:]
 
 
 def _clip(text: str, limit: int, ratio: float = 0.55) -> str:
@@ -744,7 +852,7 @@ def load_recent_receipt_objects(
         except OSError:
             return 0.0
 
-    def _json_priority(p: Path) -> tuple[int, float]:
+    def _json_priority(p: Path) -> tuple[int, float, str]:
         ln = p.name.lower()
         if ln.endswith(".final.json"):
             rank = 4
@@ -754,9 +862,9 @@ def load_recent_receipt_objects(
             rank = 2
         else:
             rank = 3
-        return (rank, _safe_mtime_path(p))
+        return (rank, _safe_mtime_path(p), p.name.lower())
 
-    disk_entries: list[tuple[float, dict[str, Any]]] = []
+    disk_entries: list[tuple[float, str, dict[str, Any]]] = []
     valid_json_bases: set[str] = set()
     invalid_json_bases: set[str] = set()
     for fp in sorted(json_files, key=_json_priority, reverse=True):
@@ -786,9 +894,9 @@ def load_recent_receipt_objects(
             continue
         valid_json_bases.add(base_key)
         norm = _normalize_receipt_dict(data, default_id=stem_clean)
-        disk_entries.append((_safe_mtime_path(fp), norm))
+        disk_entries.append((_safe_mtime_path(fp), stem_clean.lower(), norm))
 
-    for _mt, norm in sorted(disk_entries, key=lambda kv: kv[0], reverse=True):
+    for _mt, _stem, norm in sorted(disk_entries, key=lambda kv: (kv[0], kv[1]), reverse=True):
         rid_key = os.path.normcase(norm["receipt_id"])
         if rid_key not in seen_ids:
             seen_ids.add(rid_key)
@@ -796,7 +904,7 @@ def load_recent_receipt_objects(
         if len(results) >= max_items:
             break
 
-    orphan_lines: list[tuple[float, str]] = []
+    orphan_lines: list[tuple[float, str, str]] = []
     for base_key, (base_raw, sfp) in stream_map.items():
         if base_key in valid_json_bases:
             continue
@@ -804,9 +912,9 @@ def load_recent_receipt_objects(
         target = m_stem.group(1) if m_stem else "subagent"
         rid = m_stem.group(2) if m_stem else base_raw
         reason = "回执超限或损坏，回退流日志" if base_key in invalid_json_bases else "中断无终态回执"
-        orphan_lines.append((_safe_mtime_path(sfp), f"- [{target}] {rid} ({reason}): 流日志 {sfp.name}"))
-    orphan_lines.sort(key=lambda kv: kv[0], reverse=True)
-    return results[:max_items], [ln for _mt, ln in orphan_lines[:max_items]]
+        orphan_lines.append((_safe_mtime_path(sfp), base_key, f"- [{target}] {rid} ({reason}): 流日志 {sfp.name}"))
+    orphan_lines.sort(key=lambda kv: (kv[0], kv[1]), reverse=True)
+    return results[:max_items], [ln for _mt, _base_key, ln in orphan_lines[:max_items]]
 
 
 def _receipt_alert_badges(data: dict[str, Any]) -> list[str]:
@@ -843,7 +951,7 @@ def build_top_receipt_alert(receipts: list[dict[str, Any]], max_chars: int = 900
         badges = _receipt_alert_badges(data)
         if not badges:
             continue
-        rid = str(data.get("receipt_id") or "unknown-receipt").strip()
+        rid = mask_sensitive_user_text(str(data.get("receipt_id") or "unknown-receipt").strip())
         code = data.get("exit_code")
         badge_str = " / ".join(badges) + (f" | exit_code={code}" if type(code) is int else "")
         raw_sum = str(data.get("summary") or data.get("error_detail") or data.get("final_text") or "").strip()
@@ -888,8 +996,10 @@ def _format_receipts_section(
 ) -> str:
     rendered_items: list[str] = []
     for data in receipts[:max_items]:
-        target = str(data.get("target") or data.get("client") or data.get("preset") or "subagent")
-        rid = str(data.get("receipt_id") or "unknown-receipt")
+        target = mask_sensitive_user_text(
+            str(data.get("target") or data.get("client") or data.get("preset") or "subagent")
+        )
+        rid = mask_sensitive_user_text(str(data.get("receipt_id") or "unknown-receipt"))
         raw_status = str(data.get("status") or "").strip().lower()
         if raw_status in ("running", "started"):
             pid = data.get("pid")
@@ -905,7 +1015,7 @@ def _format_receipts_section(
     for orphan in orphan_lines:
         if len(rendered_items) >= max_items:
             break
-        rendered_items.append(orphan)
+        rendered_items.append(mask_sensitive_user_text(orphan))
     if not rendered_items or max_chars <= 0:
         return ""
     lines: list[str] = ["### 近期子代理回执"]
@@ -930,19 +1040,28 @@ def collect_recent_receipts(
     return _format_receipts_section(receipts, orphan_lines, max_items=max_items, max_chars=max_chars)
 
 
+def _mask_user_records(records: list[dict[str, str]]) -> list[dict[str, str]]:
+    """合并或拼接前逐条处理正文、题干和元数据，私钥边界不跨字段。"""
+    return [
+        {key: mask_sensitive_user_text(value) for key, value in row.items()}
+        for row in records
+    ]
+
+
 def _format_user_window(records: list[dict[str, str]], limit: int) -> str:
     """预算足够时保留原文；预算不足时优先保住尾轮与关键约束。"""
     if not records or limit <= 0:
         return ""
     title = "### 本会话用户原话\n"
-    bodies = [mask_sensitive_user_text(r["content"]) for r in records]
+    records = _mask_user_records(records)
+    bodies = [r["content"] for r in records]
     headers: list[str] = []
     questions: dict[int, str] = {}
     for i, row in enumerate(records, 1):
         source = row.get("source", "")
         headers.append(f"\n#### 轮次 {i}" + (f"（{source}）" if source else "") + "\n")
         if row.get("question"):
-            questions[i - 1] = "题目（仅供核对） " + mask_sensitive_user_text(row["question"]) + "\n"
+            questions[i - 1] = "题目（仅供核对） " + row["question"] + "\n"
     room = limit - len(title)
     if sum(map(len, headers)) + sum(map(len, bodies)) + sum(map(len, questions.values())) <= room:
         return title + "".join(h + questions.get(i, "") + bodies[i] for i, h in enumerate(headers))
@@ -1057,30 +1176,12 @@ def resolve_user_words(
     tp_path = transcript.resolve_payload_transcript_path(payload, client=client)
     records: list[dict[str, str]] = []
     if tp_path is not None:
-        records = transcript.extract_user_words_from_jsonl(tp_path, sid)
-        for record in records:
-            record["content"] = mask_sensitive_user_text(record["content"])
-            if "question" in record:
-                record["question"] = mask_sensitive_user_text(record["question"])
-    recorded = [
-        {**r, "content": mask_sensitive_user_text(str(r.get("content") or ""))}
-        for r in (load_recorded_user_words(state_dir, sid) if sid else [])
-    ]
+        records = _mask_user_records(transcript.extract_user_words_from_jsonl(tp_path, sid))
+    recorded = _mask_user_records(load_recorded_user_words(state_dir, sid)) if sid else []
     if client == "codex" and tp_path is not None and sid:
         prior_raw = transcript.extract_codex_prior_shard_user_words(tp_path, sid)
         if prior_raw:
-            prior_masked = [
-                {
-                    **r,
-                    "content": mask_sensitive_user_text(str(r.get("content") or "")),
-                    **(
-                        {"question": mask_sensitive_user_text(str(r["question"]))}
-                        if "question" in r
-                        else {}
-                    ),
-                }
-                for r in prior_raw
-            ]
+            prior_masked = _mask_user_records(prior_raw)
             rec_iter = iter(r["content"] for r in recorded)
             prior_covered = all(any(p["content"] == x for x in rec_iter) for p in prior_masked)
             if not prior_covered:
@@ -1096,16 +1197,7 @@ def resolve_user_words(
 
     if not records and not recorded and client == "codex" and sid:
         rollout_words = transcript.extract_codex_rollout_user_words(sid)
-        if rollout_words:
-            records = [
-                {**r, "content": mask_sensitive_user_text(str(r.get("content") or ""))}
-                for r in rollout_words
-            ]
-        else:
-            records = [
-                {**r, "content": mask_sensitive_user_text(str(r.get("content") or ""))}
-                for r in transcript.extract_codex_sqlite_user_words(sid)
-            ]
+        records = _mask_user_records(rollout_words or transcript.extract_codex_sqlite_user_words(sid))
 
     stamp = ""
     if turn_key and (any(map(current, recorded[:-1])) or any(map(current, records[:-1]))):
@@ -1380,7 +1472,7 @@ def _agy_inject(text: str, *, user_markdown: str = "") -> dict[str, Any]:
         return {}
     msg: dict[str, Any] = {"systemMessage": text}
     if user_markdown:
-        msg["metadata"] = {"user_markdown": user_markdown}
+        msg["metadata"] = {"user_markdown": mask_sensitive_user_text(user_markdown)}
     return {"injectSteps": [{"systemMessage": msg}]}
 
 

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import copy
 import datetime
@@ -34,6 +35,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from typing import Any, Sequence
 
@@ -3563,6 +3565,111 @@ def _ensure_receipt_contract(
     return out
 
 
+def _slice_byte_limit(audit_mode: bool) -> int:
+    return 122_880 if audit_mode else 245_760
+
+
+def _is_directory(path: Path) -> bool:
+    if not core.is_safe_path_string(path):
+        return False
+    fs_target = core.win_fs_path(core.strip_win_extended_drive(path))
+    return fs_target.exists() and fs_target.is_dir()
+
+
+def _input_file_stat(path: Path) -> os.stat_result:
+    if not core.is_safe_local_path(path):
+        raise ValueError(f"输入文件路径不安全: {path}")
+    st = core.win_fs_path(path).lstat()
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(f"输入路径是目录: {path}")
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError(f"输入须为无硬链接的普通文件: {path}")
+    return st
+
+
+def _parse_flat_slice(item: str | Path) -> tuple[str, int, int | None] | None:
+    raw = str(item or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("分片文件名不能为空，且不得含 NUL 字符")
+    if re.search(r"[*?]|\[[^\]]+\]", raw) or raw.endswith(("/", "\\")):
+        return None
+    name, start, end = str(item), 1, None
+    if "#L" in name:
+        match = re.fullmatch(r"(.+)#L([1-9][0-9]*)-L([1-9][0-9]*)", name)
+        if not match or "#L" in match[1]:
+            raise ValueError(f"分片行段格式非法: {item}")
+        name, start, end = match[1], int(match[2]), int(match[3])
+        if start > end:
+            raise ValueError(f"分片行段起点超过终点: {item}")
+    name = name.strip()
+    if not name:
+        raise ValueError("分片文件名不能为空")
+    if name.endswith(("/", "\\")):
+        return None
+    return name, start, end
+
+
+def _preflight_slice_files(
+    slice_files: Sequence[str | Path] | None, *, cwd: Path,
+) -> list[tuple[Path, int, int | None]] | None:
+    """纯预检不打开分片文件，旧平铺部署沿用相同的拒绝顺序。"""
+    if slice_budget is not None:
+        return slice_budget.preflight_slice_files(slice_files, cwd=cwd)
+    base_cwd = core.strip_win_extended_drive(cwd)
+    wildcard_rejected = False
+    files = []
+    for item in slice_files or ():
+        spec = _parse_flat_slice(item)
+        if spec is None:
+            wildcard_rejected = True
+            continue
+        name, start, end = spec
+        path = core.strip_win_extended_drive(base_cwd / name)
+        if _is_directory(path):
+            wildcard_rejected = True
+            continue
+        files.append((path, start, end))
+    return None if wildcard_rejected else files
+
+
+def _read_flat_slice(path: Path, start: int, end: int | None, add: Callable[[str, int], bool]) -> None:
+    """旧平铺部署逐块计入选中行。add 返回 False 时停止读取。"""
+    anchor = _input_file_stat(path)
+    if end is not None and end > anchor.st_size:
+        raise ValueError(f"分片行段超出文件: {path}")
+
+    def check_identity(st: os.stat_result) -> None:
+        if (not os.path.samestat(anchor, st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_size != anchor.st_size or st.st_mtime_ns != anchor.st_mtime_ns):
+            raise ValueError(f"分片文件读取期间发生变化: {path}")
+
+    target = core.win_fs_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    with os.fdopen(os.open(target, flags), "rb") as fp:
+        check_identity(os.fstat(fp.fileno()))
+        read = fp.read if end is None else fp.readline
+        line, new_line = 0, True
+        over_limit = False
+        while block := read(64 * 1024):
+            if new_line:
+                line += 1
+            new_line = block.endswith(b"\n")
+            if line >= start and not over_limit:
+                over_limit = not add(decoder.decode(block), len(block))
+            # 超限后只核对终行是否存在，停止解码与计量。
+            if over_limit and (end is None or line == end):
+                break
+            if new_line and line == end:
+                break
+        else:
+            if end is not None and line < end:
+                raise ValueError(f"分片行段超出文件: {path}")
+            add(decoder.decode(b"", final=True), 0)
+        check_identity(os.fstat(fp.fileno()))
+    check_identity(target.lstat())
+
+
 def _eval_slice_budget_check(
     prompt: str,
     *,
@@ -3582,25 +3689,40 @@ def _eval_slice_budget_check(
             slice_files=slice_files,
             cwd=cwd,
         )
-    max_b = 122_880 if audit_mode else 245_760
-    max_tok = int(0.40 * effective_net_window_tokens)
-    wildcard_bad = False
-    chunks = [prompt] if prompt else []
-    for item in (slice_files or ()):
-        s = str(item or "").strip()
-        if not s or "*" in s or "?" in s or s.endswith(("/", "\\")):
-            wildcard_bad = True
+    max_b = _slice_byte_limit(audit_mode)
+    max_tok = effective_net_window_tokens * 2 // 5
+    raw_b = asc_b = bmp = astral = est_tok = 0
+
+    def add(text: str, size: int) -> bool:
+        nonlocal raw_b, asc_b, bmp, astral, est_tok
+        raw_b += size
+        if text.isascii():
+            asc_b += len(text)
+        else:
+            for ch in text:
+                if ch.isascii():
+                    asc_b += 1
+                elif ord(ch) <= 0xFFFF:
+                    bmp += 1
+                else:
+                    astral += 1
+        est_tok = math.ceil((asc_b / 3.2 + bmp * 1.15 + astral * 3.0) * 1.35)
+        return raw_b <= max_b and est_tok <= max_tok
+
+    files = _preflight_slice_files(slice_files, cwd=cwd)
+    wildcard_bad = files is None
+    for offset in range(0, len(prompt), 64 * 1024):
+        part = core.sanitize_surrogates(prompt[offset:offset + 64 * 1024])
+        if not add(part, len(part.encode("utf-8"))):
             break
-        p = Path(s)
-        rp = core.strip_win_extended_drive((p if p.is_absolute() else (cwd / p)).resolve())
-        if core.win_fs_path(rp).is_dir():
+    if files is not None:
+        try:
+            for path, start, end in files:
+                if raw_b > max_b or est_tok > max_tok:
+                    break
+                _read_flat_slice(path.absolute(), start, end, add)
+        except IsADirectoryError:
             wildcard_bad = True
-            break
-        chunks.append(core.read_bounded_bytes(rp, max_b * 2).decode("utf-8", errors="replace"))
-    combined = core.sanitize_surrogates("\n".join(chunks))
-    raw_b = len(combined.encode("utf-8"))
-    asc_b = sum(1 for ch in combined if ord(ch) < 128)
-    est_tok = math.ceil((asc_b / 3.2 + (len(combined) - asc_b) * 1.15) * 1.35)
     viol: str | None = None
     if wildcard_bad:
         viol = "directory_wildcard_forbidden"
@@ -3614,6 +3736,8 @@ def _eval_slice_budget_check(
         "within_budget": viol is None,
         "est_tokens": est_tok,
         "raw_utf8_bytes": raw_b,
+        "ascii_bytes": asc_b,
+        "non_ascii_chars": bmp + astral,
         "max_tokens_allowed": max_tok,
         "max_raw_utf8_bytes": max_b,
         "fanout_ok": 1 <= fanout <= 6,
@@ -3852,6 +3976,35 @@ def run_peer(
         else catalog.resolve_effective_net_window(canon, resolved_model)
     )
 
+    if _PROMPT_AT_WILDCARD_RE.search(prompt):
+        return _reject_early(
+            4,
+            "directory_wildcard_forbidden",
+            "禁止在派单指令中使用目录或文件通配符注入，请显式列举目标文件白名单",
+            model_info,
+        )
+    try:
+        budget_check = _eval_slice_budget_check(
+            prompt,
+            effective_net_window_tokens=eff_net_window,
+            audit_mode=bool(audit_mode),
+            fanout=int(fanout),
+            slice_files=slice_files,
+            cwd=cwd.expanduser(),
+        )
+    except (OSError, ValueError) as exc:
+        return _reject_early(2, "invalid_arguments", str(exc), model_info)
+    if not budget_check["within_budget"]:
+        viol_kind = str(budget_check.get("violated_constraint") or "slice_budget_exceeded")
+        b_err = "directory_wildcard_forbidden" if viol_kind == "directory_wildcard_forbidden" else "slice_budget_exceeded"
+        return _reject_early(
+            4,
+            b_err,
+            f"分片预检未通过 ({viol_kind}): est_tokens={budget_check['est_tokens']}/{budget_check['max_tokens_allowed']}, "
+            f"raw_utf8_bytes={budget_check['raw_utf8_bytes']}/{budget_check['max_raw_utf8_bytes']}",
+            {**model_info, "slice_budget": budget_check},
+        )
+
     if dry_run:
         dry_res: dict[str, Any] = {
             "ok": True,
@@ -3937,35 +4090,6 @@ def run_peer(
 
     if not prompt.strip():
         return _reject_early(2, "empty_prompt", "后台跨端调用必须提供非空指令", model_info)
-
-    if _PROMPT_AT_WILDCARD_RE.search(prompt):
-        return _reject_early(
-            4,
-            "directory_wildcard_forbidden",
-            "禁止在派单指令中使用目录或文件通配符注入，请显式列举目标文件白名单",
-            model_info,
-        )
-    try:
-        budget_check = _eval_slice_budget_check(
-            prompt,
-            effective_net_window_tokens=eff_net_window,
-            audit_mode=bool(audit_mode),
-            fanout=int(fanout),
-            slice_files=slice_files,
-            cwd=work_dir,
-        )
-    except (FileNotFoundError, ValueError) as exc:
-        return _reject_early(2, "invalid_arguments", str(exc), model_info)
-    if not budget_check["within_budget"]:
-        viol_kind = str(budget_check.get("violated_constraint") or "slice_budget_exceeded")
-        b_err = "directory_wildcard_forbidden" if viol_kind == "directory_wildcard_forbidden" else "slice_budget_exceeded"
-        return _reject_early(
-            4,
-            b_err,
-            f"分片预检未通过 ({viol_kind}): est_tokens={budget_check['est_tokens']}/{budget_check['max_tokens_allowed']}, "
-            f"raw_utf8_bytes={budget_check['raw_utf8_bytes']}/{budget_check['max_raw_utf8_bytes']}",
-            {**model_info, "slice_budget": budget_check},
-        )
 
     tmp_dsh_dir: Path | None = None
     rid = uuid.uuid4().hex[:8]
@@ -5114,6 +5238,66 @@ def run_peer(
             raise
 
 
+class _PromptOnce(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise argparse.ArgumentError(self, "提示词来源只能指定一次")
+        setattr(namespace, self.dest, values)
+
+
+class _PromptTooLarge(ValueError):
+    """提示词本身已超出分片字节上限。"""
+
+
+def _read_peer_prompt(args: argparse.Namespace, headless: bool) -> str:
+    limit = _slice_byte_limit(args.audit)
+    if args.prompt_file is not None:
+        path = Path(args.cwd).expanduser() / args.prompt_file
+        if not core.is_safe_local_path(path):
+            raise ValueError(f"输入文件路径不安全: {path}")
+        target = core.win_fs_path(path.absolute())
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        # 无 O_NOFOLLOW 时，用不跟随软链的路径身份核对打开的句柄。
+        anchor = None if nofollow else target.lstat()
+        if anchor is not None and (not stat.S_ISREG(anchor.st_mode) or anchor.st_nlink != 1):
+            raise ValueError(f"输入须为无硬链接的普通文件: {path}")
+        flags = os.O_RDONLY | nofollow | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(target, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError(f"输入须为无硬链接的普通文件: {path}")
+            if anchor is not None and not os.path.samestat(st, anchor):
+                raise ValueError(f"输入文件打开时身份发生变化: {path}")
+            if st.st_size > limit:
+                raise _PromptTooLarge
+            raw = bytearray()
+            while chunk := os.read(fd, min(16 * 1024, limit + 1 - len(raw))):
+                raw.extend(chunk)
+                if len(raw) > limit:
+                    raise _PromptTooLarge
+        finally:
+            os.close(fd)
+        return raw.decode("utf-8")
+    if args.prompt is None:
+        if args.dry_run or not headless or sys.stdin is None or sys.stdin.isatty():
+            return ""
+    elif args.prompt != "-":
+        if len(args.prompt) > limit or len(args.prompt.encode("utf-8")) > limit:
+            raise _PromptTooLarge
+        return args.prompt
+
+    if sys.stdin is None:
+        raise ValueError("标准输入不可用")
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    raw = bytearray()
+    while chunk := stream.read(min(16 * 1024, limit + 1 - len(raw))):
+        raw.extend(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
+        if len(raw) > limit:
+            raise _PromptTooLarge
+    return raw.decode("utf-8")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="五客户端跨端调用与离线临时选型卡")
     p.add_argument("--discover", action="store_true", help="探测五端 CLI、模型目录与只读凭据状态")
@@ -5124,13 +5308,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", default="review", choices=tuple(PRESETS.keys()))
     p.add_argument("--model", default="")
     p.add_argument("--effort", default="")
-    p.add_argument("--prompt", default=None)
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--prompt", action=_PromptOnce, help="指令文本，传入 - 时从标准输入读取 UTF-8")
+    source.add_argument("--prompt-file", action=_PromptOnce, metavar="PATH", help="相对于 --cwd 的 UTF-8 指令文件")
     p.add_argument("--timeout", type=float, default=0)
     p.add_argument("--dsh-auth", default="auto", choices=("auto", "native", "saved", "account"))
     p.add_argument("--verify-cmd", default="", help="可写跨端任务结束后在工作目录执行的确定性自检命令")
     p.add_argument("--allow-write", action="append", default=[], help="可写模式下允许修改的相对路径通配模式（可重复指定），越界拒绝并回滚")
     p.add_argument("--isolated-candidate", action="store_true", help="调用方确认独占隔离候选目录，允许在检测到违规时回滚全部工作树改动")
-    p.add_argument("--slice-file", dest="slice_files", action="append", default=[], help="待纳入窗口比例与字节上限预检的分片文件路径（禁目录与通配符）")
+    p.add_argument("--slice-file", dest="slice_files", action="append", default=[], help="分片文件 path 或 path#L起行-L止行（可重复，禁目录与通配符）")
     p.add_argument("--audit", action="store_true", help="启用独立审查体积上限模式（UTF-8 原始字节上限收紧至 120 KiB）")
     p.add_argument("--fanout", type=int, default=1, help="主会话单轮并发子任务数（上限 6）")
     p.add_argument("--context-window", type=int, default=0, help="可选显式指定目标模型净上下文窗口 Token 数")
@@ -5162,14 +5348,24 @@ def main(argv: list[str] | None = None) -> int:
         print("请指定 --target <agy|codex|claude|dsh|opencode>，或使用 --card / --discover", file=sys.stderr)
         return 2
     eff_headless, _, _ = apply_preset(args.preset, headless=args.headless, readonly=args.readonly, skills=args.skills)
-    if args.prompt is not None:
-        prompt = args.prompt
-    elif args.dry_run or not eff_headless:
-        prompt = ""
-    elif sys.stdin is not None and not sys.stdin.isatty():
-        prompt = sys.stdin.read()
-    else:
-        prompt = ""
+    try:
+        prompt = _read_peer_prompt(args, eff_headless)
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, _PromptTooLarge):
+            rc, error, reason = 4, "slice_budget_exceeded", f"提示词超过 {_slice_byte_limit(args.audit)} 字节"
+            if args.slice_files:
+                try:
+                    files = _preflight_slice_files(args.slice_files, cwd=Path(args.cwd).expanduser())
+                except (OSError, ValueError) as invalid:
+                    rc, error, reason = 2, "invalid_arguments", str(invalid)
+                else:
+                    if files is None:
+                        error, reason = "directory_wildcard_forbidden", "分片文件白名单不得含目录或通配符"
+        else:
+            rc, error, reason = 2, "invalid_arguments", str(exc)
+        failure = {"ok": False, "error": error, "error_code": error, "reason": reason, "exit_code": rc}
+        print(json.dumps(failure, ensure_ascii=False))
+        return rc
     code: int | None = None
     committed_sig_rc: int | None = None
     prev_signals: dict[int, Any] = {}

@@ -3,12 +3,14 @@
 """仓库卫生校验：install.ps1 UTF-8 BOM 与其余受管文件无 BOM 纯 LF 校验、Markdown 零断链、单源 VERSION、资产清单与全仓脱敏。"""
 from __future__ import annotations
 import ast
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -59,6 +61,16 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertFalse(charter_check.is_in_ignored_dir(("tmp_handoff",), _IGNORE_DIRS))
         self.assertTrue(charter_check.is_in_ignored_dir(("tmp_handoff", "note.md"), _IGNORE_DIRS))
         self.assertTrue(charter_check.is_in_ignored_dir(("tmp_handoff",), _IGNORE_DIRS, is_dir=True))
+
+    def test_equivalence_checker_self_test(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "tests/check_test_equivalence.py", "--self-test"],
+            cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(report["groups"]), 7)
 
     def test_python_314_baseline_and_syntax(self) -> None:
         self.assertGreaterEqual(sys.version_info[:2], (3, 14), "测试须在 Python 3.14+ 环境下运行")
@@ -148,6 +160,58 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertEqual(res["version"], repo_ver)
         citation = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
         self.assertRegex(citation, r'(?m)^date-released:\s*"\d{4}-\d{2}-\d{2}"\s*$')
+
+    def test_excluded_assets_require_sha256(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-asset-sha-") as tmp:
+            repo = Path(tmp)
+            files = ["CHARTER.md", "VERSION", "CHANGELOG.md", "CITATION.cff", "template/user-guard/plugin.json"]
+            for rel in files:
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO_ROOT / rel, repo / rel)
+            target = repo / "external.txt"
+            target.write_bytes(b"external\n")
+            sha = hashlib.sha256(target.read_bytes()).hexdigest()
+
+            def check(exclusions):
+                data = {"project_files": [*files, "asset-licenses.json"], "excluded_from_project_license": exclusions}
+                (repo / "asset-licenses.json").write_bytes(json.dumps(data).encode("utf-8"))
+                return charter_check._check_version_and_asset_manifest(repo)
+
+            good = check({target.name: {"sha256": sha}})
+            self.assertTrue(good["ok"], good["issues"])
+            for meta in ({}, None, {"sha256": 0}, {"sha256": sha.upper()}, {"sha256": sha + " "},
+                         {"sha256": sha[:-1]}, {"sha256": "g" * 64}, {"sha256": "0" * 64}):
+                with self.subTest(meta=meta):
+                    bad = check({target.name: meta})
+                    self.assertFalse(bad["ok"])
+                    self.assertIn(target.name, str(bad["issues"]))
+                    if meta == {}:
+                        self.assertIn("sha256", str(bad["issues"]))
+            for invalid in (None, [], [target.name]):
+                with self.subTest(exclusions=invalid):
+                    self.assertIn("excluded_from_project_license", str(check(invalid)["issues"]))
+            missing = check({target.name: {"sha256": sha}, "absent.txt": {"sha256": sha}})
+            self.assertFalse(missing["ok"])
+            self.assertIn("absent.txt", str(missing["issues"]))
+
+    def test_privacy_scans_config_and_charter_checker(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-privacy-") as tmp:
+            repo = Path(tmp)
+            checker = "runtime/l3_meta/charter_check.py"
+            (repo / checker).parent.mkdir(parents=True)
+            shutil.copyfile(REPO_ROOT / checker, repo / checker)
+            clean = charter_check._check_privacy_and_redaction(repo)
+            self.assertTrue(clean["ok"], clean["issues"])
+            headers = {
+                "managed.ini": "PRIVATE KEY", "managed.cfg": "RSA PRIVATE KEY",
+                "managed.conf": "pgp private key block", checker: "OPENSSH PRIVATE KEY",
+            }
+            for rel, header in headers.items():
+                with (repo / rel).open("a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(f"-----BEGIN {header}-----\n")
+            bad = charter_check._check_privacy_and_redaction(repo)
+            self.assertFalse(bad["ok"])
+            self.assertCountEqual(bad["issues"], [f"脱敏违规 [{rel}]: private_key_block" for rel in headers])
 
     def test_markdown_relative_links_and_static_svgs_zero_broken(self) -> None:
         self.assertLessEqual(len((REPO_ROOT / "AGENTS.md").read_bytes()), 3584)

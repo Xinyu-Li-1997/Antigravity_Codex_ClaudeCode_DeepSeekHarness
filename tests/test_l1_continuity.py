@@ -734,6 +734,93 @@ class TestL1Continuity(unittest.TestCase):
             self.assertNotIn(fake_proj_sk.encode("utf-8"), raw_disk_bytes)
             self.assertIn(recovery.REDACTED_SECRET_TOKEN.encode("utf-8"), raw_disk_bytes)
 
+    def test_private_key_masking_per_record(self) -> None:
+        mask, tag = recovery.mask_sensitive_user_text, recovery.REDACTED_SECRET_TOKEN
+        for label in ("openssh private key", "PGP PRIVATE KEY BLOCK", "RSA-PSS SHA-256 PRIVATE KEY"):
+            block = f"-----begin {label}-----\nhidden\n-----end {label.upper()}-----"
+            self.assertEqual(mask(f"前文{block}后文"), f"前文{tag}后文")
+        broken = "-----BEGIN" + " RSA PRIVATE KEY-----\nhidden\n-----END EC PRIVATE KEY-----\nhidden-tail"
+        marker = tag + "[UNCLOSED_PRIVATE_KEY]"
+        self.assertEqual(mask(broken + "\n-----END RSA PRIVATE KEY-----"), tag)
+        window = recovery._format_user_window([
+            {"source": "--token=hidden", "question": broken, "content": "首轮" + broken},
+            {"content": "独立后轮"},
+        ], 1024)
+        self.assertIn("首轮" + marker, window)
+        self.assertEqual(window.count(marker), 2)
+        self.assertIn("独立后轮", window)
+        self.assertNotIn("hidden", window)
+        receipts = [{"receipt_id": broken, "target": "--secret=hidden", "exit_code": 5, "summary": "保留摘要"}]
+        for text in (recovery.build_top_receipt_alert(receipts), recovery._format_receipts_section(receipts, [broken])):
+            self.assertIn(marker, text)
+            self.assertIn("保留摘要", text)
+            self.assertNotIn("hidden", text)
+
+    def test_credential_masking_and_python_annotations(self) -> None:
+        mask, tag = recovery.mask_sensitive_user_text, recovery.REDACTED_SECRET_TOKEN
+        for prefix in ("Authorization: Bearer ", "Bearer "):
+            self.assertEqual(mask(prefix + "Ab9-" * 4), prefix + tag)
+        short = "Bearer " + "x" * 15
+        self.assertEqual(mask(short), short)
+        options = ("api-key", "token", "password", "secret", "client-secret", "access-token")
+        for name in options:
+            for sep in ("=", " "):
+                prefix = f"--{name}{sep}"
+                self.assertEqual(mask(prefix + "demo"), prefix + tag)
+        query = "?token=demo&api_key=demo&password=demo&secret=demo&access_token=demo&client_secret=demo&keep=1#ok"
+        self.assertEqual(mask(query), query.replace("demo", tag))
+        hints = ("password: typing.Optional[str]", "password: tuple[str, int]", "password: str | None",
+                 "passwd: Annotated[str, ...]", "password: Sequence[str]")
+        for hint in hints:
+            self.assertEqual(mask(hint), hint)
+            self.assertEqual(mask(f"`{hint}`"), f"`{hint}`")
+        for pair in ('"password": "MySecret"', "password=MySecret", "password: MyS3cret!99"):
+            self.assertEqual(mask(pair), pair.replace("MySecret", tag).replace("MyS3cret!99", tag))
+
+    def test_password_annotation_boundaries_and_sshpass(self) -> None:
+        mask, tag = recovery.mask_sensitive_user_text, recovery.REDACTED_SECRET_TOKEN
+        for value in (
+            "pass:S3cret!99", "str=MyS3cret!99", "str = 'MyS3cret!99'",
+            "int|MyS3cret!99", "pass`S3cret!99",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(mask("password: " + value), "password: " + tag)
+        self.assertEqual(mask("执行sshpass -p Secret"), "执行sshpass -p " + tag)
+        signature = "def f(password: typing.Optional[str] = None, passwd: tuple[str, int] | None = None)"
+        self.assertEqual(mask(signature), signature)
+
+    def test_password_quoted_token_boundaries(self) -> None:
+        mask, tag = recovery.mask_sensitive_user_text, recovery.REDACTED_SECRET_TOKEN
+        for text in (
+            "password: Optional[str]`S3cret!99",
+            "`password: str | None`S3cret!99",
+            "password: int | pass`S3cret!99",
+            "password: str = `S3cret!99",
+            'password: str = "S3cret!99',
+        ):
+            with self.subTest(text=text):
+                masked = mask(text)
+                self.assertNotIn("S3cret", masked)
+                self.assertEqual(masked, text[:text.index(": ") + 2] + tag)
+        for quote in ("'", '"', "`"):
+            with self.subTest(quote=quote):
+                self.assertEqual(mask(f"password: str = {quote}a b{quote}S3cret!99)， 后文"), f"password: {tag})， 后文")
+                self.assertEqual(mask(f"password: str = {quote}a b S3cret!99\r\n下行"), f"password: {tag}\r\n下行")
+                self.assertEqual(mask(f"password={quote}a b{quote}S3cret!99 后文"), f"password={tag} 后文")
+                self.assertEqual(mask(f"password: {quote}a b S3cret!99\n下行"), f"password: {tag}\n下行")
+        self.assertEqual(mask('password="a",passwd="b"'), f'password="{tag}",passwd="{tag}"')
+        example = "保留 `password: str | None` 与 def f(password: Optional[str] = None):"
+        self.assertEqual(mask(example), example)
+        for sep in ",.;:!?，。；：！？、)]}":
+            hint = f"`password: str`{sep}后文"
+            self.assertEqual(mask(hint), hint)
+
+    def test_credentials_after_chinese_text(self) -> None:
+        mask, tag = recovery.mask_sensitive_user_text, recovery.REDACTED_SECRET_TOKEN
+        self.assertEqual(mask("请求Bearer Tok_Abcdef1234567890"), "请求Bearer " + tag)
+        self.assertEqual(mask("参数--api-key=Key_9876543210abcdef"), "参数--api-key=" + tag)
+        self.assertEqual(mask("地址https://api.local/run?token=UrlTok_123456789"), "地址https://api.local/run?token=" + tag)
+
     def test_compaction_and_saturation_recovery_coordinator_duty_reminder(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-l1-coord-duty-") as tmp:
             root = Path(tmp).resolve()

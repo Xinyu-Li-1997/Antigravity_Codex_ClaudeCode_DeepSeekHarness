@@ -6,10 +6,14 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import math
+import os
 import re
+import stat
 import sys
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -34,35 +38,143 @@ AUDIT_MAX_RAW_UTF8_BYTES: int = 122_880  # 120 KiB
 DEFAULT_MAX_FANOUT: int = 6
 DEFAULT_MAX_RECEIPT_BYTES: int = 4096
 _GLOB_BRACKET_RE = re.compile(r"\[[^\]]+\]")
+_LINE_RANGE_RE = re.compile(r"(.+)#L([1-9][0-9]*)-L([1-9][0-9]*)")
+_BLOCK_BYTES = 64 * 1024
+
+
+class _Counts:
+    def __init__(self, text: str) -> None:
+        clean = core.sanitize_surrogates(text if isinstance(text, str) else str(text or ""))
+        self.raw = self.ascii = self.bmp = self.astral = 0
+        self.add(clean, len(clean.encode("utf-8")))
+
+    def add(self, text: str, size: int) -> None:
+        self.raw += size
+        if text.isascii():
+            self.ascii += len(text)
+            return
+        for ch in text:
+            if ch.isascii():
+                self.ascii += 1
+            elif ord(ch) <= 0xFFFF:
+                self.bmp += 1
+            else:
+                self.astral += 1
+
+    def weight(self) -> float:
+        return (self.ascii / 3.2 + self.bmp * 1.15 + self.astral * 3.0) * 1.35
+
+    def result(self) -> tuple[int, int, int, int]:
+        return math.ceil(self.weight()), self.raw, self.ascii, self.bmp + self.astral
 
 
 def estimate_tokens(text: str) -> tuple[int, int, int, int]:
     """按保守确定性上界估算输入 Token 数，返回 (est_tokens, raw_utf8_bytes, ascii_bytes, non_ascii_chars)。"""
-    clean = core.sanitize_surrogates(text if isinstance(text, str) else str(text or ""))
-    raw_utf8_bytes = len(clean.encode("utf-8"))
-    ascii_bytes = sum(1 for ch in clean if ord(ch) < 128)
-    non_ascii_chars = len(clean) - ascii_bytes
-    est_tokens = math.ceil((ascii_bytes / 3.2 + non_ascii_chars * 1.15) * 1.35)
-    return est_tokens, raw_utf8_bytes, ascii_bytes, non_ascii_chars
+    return _Counts(text).result()
+
+
+def _parse_file(item: str | Path) -> tuple[str, int, int | None]:
+    raw = str(item)
+    if not raw.partition("#L")[0].strip():
+        raise ValueError("分片文件名不能为空")
+    if "#L" not in raw:
+        return raw, 1, None
+    match = _LINE_RANGE_RE.fullmatch(raw)
+    if not match or "#L" in match[1]:
+        raise ValueError(f"分片行段格式非法: {item}")
+    start, end = int(match[2]), int(match[3])
+    if start > end:
+        raise ValueError(f"分片行段起点超过终点: {item}")
+    return match[1], start, end
+
+
+def _count_file(path: Path, start: int, end: int | None, counts: _Counts,
+                byte_limit: int, token_limit: int) -> None:
+    if not core.is_safe_local_path(path):
+        raise ValueError(f"分片文件路径不安全: {path}")
+    target = core.win_fs_path(path)
+    anchor = target.lstat()
+    if not stat.S_ISREG(anchor.st_mode) or anchor.st_nlink != 1:
+        raise ValueError(f"目标须为无硬链接的普通文件: {path}")
+    if end is not None and end > anchor.st_size:
+        raise ValueError(f"分片行段超出文件: {path}")
+
+    def check_identity(current: os.stat_result) -> None:
+        if (not os.path.samestat(current, anchor) or current.st_nlink != 1
+                or not stat.S_ISREG(current.st_mode) or current.st_size != anchor.st_size
+                or current.st_mtime_ns != anchor.st_mtime_ns):
+            raise ValueError(f"分片文件读取期间发生变化: {path}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    with os.fdopen(os.open(target, flags), "rb") as fp:
+        check_identity(os.fstat(fp.fileno()))
+        # 限长 readline 可能只返回行的一部分，只有读到 LF 才推进实际行号。
+        read = fp.read if end is None else fp.readline
+        line, last_seen = 1, 0
+        over_limit = False
+        while block := read(_BLOCK_BYTES):
+            last_seen = line
+            if line >= start and not over_limit:
+                counts.add(decoder.decode(block), len(block))
+                over_limit = counts.raw > byte_limit or counts.weight() > token_limit
+            # 超限即停止计量，若尚未见到终行，只核对其是否存在。
+            if over_limit and (end is None or line == end):
+                break
+            if end is not None and block.endswith(b"\n"):
+                if line == end:
+                    break
+                line += 1
+        else:
+            if fp.tell() != anchor.st_size:
+                raise ValueError(f"分片文件读取长度发生变化: {path}")
+            if end is not None and last_seen < end:
+                raise ValueError(f"分片行段超出文件: {path}")
+            counts.add(decoder.decode(b"", final=True), 0)
+        check_identity(os.fstat(fp.fileno()))
+    check_identity(target.lstat())
+
+
+def _has_wildcard(raw: str) -> bool:
+    return (not raw or "*" in raw or "?" in raw or _GLOB_BRACKET_RE.search(raw) is not None
+            or raw.endswith(("/", "\\")))
+
+
+def _is_directory(target: Path) -> bool:
+    if not core.is_safe_path_string(target):
+        return False
+    fs_target = core.win_fs_path(core.strip_win_extended_drive(target))
+    return fs_target.exists() and fs_target.is_dir()
 
 
 def has_directory_wildcard(path_spec: str | Path, *, cwd: Path | None = None) -> bool:
     """检查分片文件白名单项是否夹带通配符或直接指向目录。"""
-    raw = str(path_spec or "").strip()
-    if not raw:
-        return True
-    if "*" in raw or "?" in raw or _GLOB_BRACKET_RE.search(raw):
-        return True
-    if raw.endswith(("/", "\\")):
-        return True
-    base = core.strip_win_extended_drive(cwd or Path.cwd())
-    cand = Path(raw)
-    target = cand if cand.is_absolute() else (base / cand)
-    if core.is_safe_path_string(target):
-        fs_target = core.win_fs_path(core.strip_win_extended_drive(target))
-        if fs_target.exists() and fs_target.is_dir():
-            return True
-    return False
+    raw = str(path_spec or "").partition("#L")[0].strip()
+    return _has_wildcard(raw) or _is_directory(core.strip_win_extended_drive(cwd or Path.cwd()) / raw)
+
+
+def preflight_slice_files(
+    slice_files: Sequence[str | Path] | None, *, cwd: Path | None = None,
+) -> list[tuple[Path, int, int | None]] | None:
+    """只检查路径和行段语法。遇到目录或通配符仍核验其余项，最后返回 None。"""
+    base_cwd = core.strip_win_extended_drive(cwd or Path.cwd())
+    wildcard_rejected = False
+    files = []
+    for item in slice_files or ():
+        raw = str(item or "").strip()
+        if not raw or "\x00" in raw:
+            raise ValueError("分片文件名不能为空，且不得含 NUL 字符")
+        if _has_wildcard(raw):
+            wildcard_rejected = True
+            continue
+        name, start, end = _parse_file(item)
+        name = name.strip()
+        path = core.strip_win_extended_drive(base_cwd / name)
+        if name.endswith(("/", "\\")) or _is_directory(path):
+            wildcard_rejected = True
+            continue
+        files.append((path, start, end))
+    return None if wildcard_rejected else files
 
 
 def evaluate_slice_budget(
@@ -83,53 +195,33 @@ def evaluate_slice_budget(
     """核验单个子代理分片的 Token 比例与原始 UTF-8 字节双约束，以及父节点扇出与单份回执体积上限。"""
     if type(effective_net_window_tokens) is not int or effective_net_window_tokens <= 0:
         raise ValueError(f"effective_net_window_tokens 必须为正整数: {effective_net_window_tokens!r}")
-    if not isinstance(token_budget_ratio, (int, float)) or isinstance(token_budget_ratio, bool) or not (0.0 < float(token_budget_ratio) <= 1.0):
-        raise ValueError(f"token_budget_ratio 必须在 (0, 1] 区间内: {token_budget_ratio!r}")
+    if type(token_budget_ratio) not in (int, float) or not 0 < token_budget_ratio <= DEFAULT_TOKEN_BUDGET_RATIO:
+        raise ValueError(f"token_budget_ratio 必须在 (0, {DEFAULT_TOKEN_BUDGET_RATIO}] 区间内: {token_budget_ratio!r}")
+    cap = AUDIT_MAX_RAW_UTF8_BYTES if audit_mode else DEFAULT_MAX_RAW_UTF8_BYTES
+    eff_max_bytes = cap if max_raw_utf8_bytes is None else max_raw_utf8_bytes
+    if type(eff_max_bytes) is not int or not 0 < eff_max_bytes <= cap:
+        raise ValueError(f"max_raw_utf8_bytes 必须为 1 到 {cap} 的整数")
+    if type(max_fanout) is not int or not 0 < max_fanout <= DEFAULT_MAX_FANOUT:
+        raise ValueError(f"max_fanout 必须为 1 到 {DEFAULT_MAX_FANOUT} 的整数")
+    if type(max_receipt_bytes) is not int or not 0 <= max_receipt_bytes <= DEFAULT_MAX_RECEIPT_BYTES:
+        raise ValueError(f"max_receipt_bytes 必须为 0 到 {DEFAULT_MAX_RECEIPT_BYTES} 的整数")
+    max_tokens_allowed = int(Fraction(str(token_budget_ratio)) * effective_net_window_tokens)
 
-    eff_max_bytes = (
-        (AUDIT_MAX_RAW_UTF8_BYTES if audit_mode else DEFAULT_MAX_RAW_UTF8_BYTES)
-        if max_raw_utf8_bytes is None
-        else int(max_raw_utf8_bytes)
-    )
-    max_tokens_allowed = int(float(token_budget_ratio) * effective_net_window_tokens)
-
-    wildcard_rejected = False
-    oversize_file_bytes = 0
-    chunks: list[str] = [payload_text] if payload_text else []
-    base_cwd = core.strip_win_extended_drive(cwd or Path.cwd())
-
-    if slice_files:
-        read_cap = max(eff_max_bytes * 2, 1024 * 1024)
-        for item in slice_files:
-            if has_directory_wildcard(item, cwd=base_cwd):
-                wildcard_rejected = True
+    files = preflight_slice_files(slice_files, cwd=cwd)
+    counts = _Counts(payload_text)
+    if files is not None:
+        for path, start, end in files:
+            if counts.raw > eff_max_bytes or counts.weight() > max_tokens_allowed:
                 break
-            p = Path(item)
-            resolved = core.strip_win_extended_drive((p if p.is_absolute() else (base_cwd / p)).resolve())
-            if not core.is_safe_local_path(resolved):
-                raise ValueError(f"分片文件路径不安全: {item}")
-            fs_res = core.win_fs_path(resolved)
-            if not fs_res.is_file():
-                raise FileNotFoundError(f"分片文件不存在: {item}")
-            fsize = int(fs_res.lstat().st_size)
-            if fsize > read_cap:
-                oversize_file_bytes += fsize
-            else:
-                raw_data = core.read_bounded_bytes(resolved, read_cap)
-                chunks.append(raw_data.decode("utf-8", errors="replace"))
-
-    combined = "\n".join(chunks)
-    est_tokens, raw_utf8_bytes, ascii_bytes, non_ascii_chars = estimate_tokens(combined)
-    if oversize_file_bytes > 0:
-        raw_utf8_bytes += oversize_file_bytes
-        est_tokens += math.ceil((oversize_file_bytes / 3.2) * 1.35)
+            _count_file(path.absolute(), start, end, counts, eff_max_bytes, max_tokens_allowed)
+    est_tokens, raw_utf8_bytes, ascii_bytes, non_ascii_chars = counts.result()
 
     eff_receipt_bytes = int(receipt_bytes)
     if receipt_text is not None:
         txt_bytes = len(core.sanitize_surrogates(receipt_text).encode("utf-8"))
         eff_receipt_bytes = max(eff_receipt_bytes, txt_bytes)
 
-    wildcard_ok = not wildcard_rejected
+    wildcard_ok = files is not None
     bytes_ok = 0 <= raw_utf8_bytes <= eff_max_bytes
     token_ok = 0 <= est_tokens <= max_tokens_allowed
     fanout_ok = type(fanout) is int and 1 <= fanout <= max_fanout
@@ -235,7 +327,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--window-tokens", type=int, default=200_000, help="目标模型有效净上下文窗口 Token 数")
     p.add_argument("--ratio", type=float, default=DEFAULT_TOKEN_BUDGET_RATIO, help="分片占净窗口比例上限（默认 0.40）")
     p.add_argument("--text", default="", help="直接传入待估算的提示词或分片文本")
-    p.add_argument("--file", dest="files", action="append", default=[], help="待纳入预算的分片文件路径（可重复指定）")
+    p.add_argument("--file", dest="files", action="append", default=[], help="文件路径或 path#L起始行-L结束行（含首尾，可重复指定）")
     p.add_argument("--fanout", type=int, default=1, help="主会话单轮并发子任务数（上限 6）")
     p.add_argument("--receipt-bytes", type=int, default=0, help="单份子代理回执 UTF-8 字节数（上限 4096）")
     return p

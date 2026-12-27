@@ -394,6 +394,160 @@ class TestL2Interop(unittest.TestCase):
         self.assertEqual(token_over["est_tokens"], 6750)
         self.assertEqual(token_over["max_tokens_allowed"], 4000)
 
+    def _slice_workspace(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=REPO_ROOT))); self.enterContext(contextlib.chdir(root))
+        self.enterContext(mock.patch.dict(os.environ, HOME=str(root), USERPROFILE=str(root), UGUARD_PEER_DEPTH="0", CAE_HARNESS_DEPTH="0"))
+        self.enterContext(mock.patch.object(tempfile, "tempdir", str(root)))
+        self.enterContext(mock.patch.object(catalog, "probe_auth_readiness", return_value={"ready": True, "hint": "ok"}))
+        self.enterContext(mock.patch.object(catalog, "resolve_model_and_effort", return_value=("gpt-6.3-astra", "max", "profile")))
+        exe = self._make_mock_cli(root, "mock_stdin", ("import pathlib, sys\n" "expected = pathlib.Path('prompt.txt').read_text(encoding='utf-8')\n"
+            "if expected != sys.stdin.read() or '指令' in ' '.join(sys.argv): sys.exit(9)\n"
+            "print('{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"DONE\"}}')\n"))
+        self.enterContext(mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe, "version": ""}))
+        cases = json.loads(ATTACKS_FIXTURE.read_text(encoding="utf-8"))["slice_range_cases"]
+        for name, data in cases["files"].items(): Path(name).write_bytes(data.encode())
+        Path("dir").mkdir(); Path("large.txt").write_bytes(b"x" * (2 ** 20 + 1) + "\n终😀".encode())
+        return cases
+    def _slice_cli(self, main, args, stdin=b""):
+        with (io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8") as stream,
+              mock.patch.object(sys, "stdin", stream), contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO())):
+            try: code = main(args)
+            except SystemExit as exc: code = exc.code
+            self.assertLessEqual(stream.buffer.tell(), 122_881 if "--audit" in args else 245_761); return code, out.getvalue().strip()
+    def _slice_backend(self, flat): return mock.patch.object(peer_agent, "slice_budget", None) if flat else contextlib.nullcontext()
+
+    def test_slice_ranges_raw_bytes_and_flat_fallback(self) -> None:
+        import math; cases = self._slice_workspace()
+        for case in cases["valid"]:
+            specs, expected = case["specs"], "P" + case["selected"]
+            ascii_count = sum(c.isascii() for c in expected); astral = sum(ord(c) > 0xFFFF for c in expected)
+            bmp = len(expected) - ascii_count - astral; tokens = math.ceil((ascii_count / 3.2 + bmp * 1.15 + astral * 3.0) * 1.35)
+            args = ["--text", "P"] + [arg for spec in specs for arg in ("--file", spec)]
+            with self.subTest(specs=specs, mode="cli"):
+                rc, out = self._slice_cli(slice_budget.main, args); self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out)["raw_utf8_bytes"], len(expected.encode()))
+            for flat in (False, True):
+                with self.subTest(specs=specs, flat=flat), self._slice_backend(flat):
+                    report = peer_agent._eval_slice_budget_check("P", effective_net_window_tokens=200_000, audit_mode=True,
+                                                                 fanout=1, slice_files=specs, cwd=Path.cwd(),)
+                    self.assertTrue(report["within_budget"])
+                    self.assertEqual((report["raw_utf8_bytes"], report["est_tokens"]), (len(expected.encode()), tokens))
+    def test_slice_range_rejections_before_launch(self) -> None:
+        cases = self._slice_workspace()
+        with self.subTest(spec="VERSION#L1-L2", flat=True), mock.patch.object(peer_agent, "slice_budget", None), self.assertRaises(ValueError):
+            peer_agent._eval_slice_budget_check(prompt="", effective_net_window_tokens=1, audit_mode=False, fanout=1,
+                                                slice_files=["VERSION#L1-L2"], cwd=Path(__file__).resolve().parents[1],)
+        Path("cap.txt").write_bytes(b"A" * 122_880)
+        exact = slice_budget.evaluate_slice_budget("P", slice_files=["a.txt#L2-L2", "b.txt#L2-L2"], max_raw_utf8_bytes=12, audit_mode=True)
+        self.assertTrue(exact["within_budget"]); self.assertEqual(exact["raw_utf8_bytes"], 12)
+        for spec in cases["invalid"]:
+            expected = FileNotFoundError if spec.partition("#")[0] == "missing.txt" else ValueError
+            with self.subTest(spec=spec), self.assertRaises(expected): slice_budget.evaluate_slice_budget(slice_files=[spec])
+        checks = [(2, "invalid_arguments", [s]) for s in cases["invalid"]]; checks += [(4, "directory_wildcard_forbidden", [s]) for s in cases["forbidden"]]
+        checks += [(4, "slice_budget_exceeded", ["cap.txt#L1-L1", "missing.txt"])]; checks += [(2, "invalid_arguments", ["cap.txt#L1-L1", "a.txt#L3-L2"]),
+                   (4, "directory_wildcard_forbidden", ["cap.txt#L1-L1", "*.txt"])]; checks += [(2, "invalid_arguments", ["cap.txt#L1-L2"])]
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("拒单不得启动子进程")):
+            for code, error, specs in checks:
+                args = [arg for spec in specs for arg in ("--file", spec)]
+                with self.subTest(specs=specs, mode="cli"): self.assertEqual(self._slice_cli(slice_budget.main, ["--text", "P", "--audit", *args])[0], code)
+                args = [arg for spec in specs for arg in ("--slice-file", spec)]
+                for flat in (False, True):
+                    with self.subTest(specs=specs, flat=flat), self._slice_backend(flat):
+                        rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", "--prompt", "P", "--audit", *args])
+                        self.assertEqual(rc, code); rec = json.loads(out); self.assertEqual((rec["exit_code"], rec["error_code"]), (code, error))
+    _slice_preflight_cases = [("a.txt#L3-L2", 2, "invalid_arguments"), ("*.txt", 4, "directory_wildcard_forbidden"),
+                              ("dir", 4, "directory_wildcard_forbidden"), ("dir#L1-L1", 4, "directory_wildcard_forbidden")]
+    def test_slice_preflight_over_window(self) -> None:
+        self._slice_workspace(); prompt = "hello world"
+        for spec, code, error in self._slice_preflight_cases:
+            with self.subTest(spec=spec, mode="cli"):
+                if spec in ("dir", "dir#L1-L1"): self.assertTrue(slice_budget.has_directory_wildcard(spec))
+                rc, out = self._slice_cli(slice_budget.main, ["--text", prompt, "--window-tokens", "10", "--file", spec]); self.assertEqual(rc, code)
+                if code == 4: self.assertEqual(json.loads(out)["violated_constraint"], error)
+            for flat in (False, True):
+                with self._slice_backend(flat):
+                    with self.subTest(spec=spec, flat=flat, mode="api"):
+                        opts = dict(effective_net_window_tokens=10, audit_mode=False, fanout=1, slice_files=[spec], cwd=Path.cwd())
+                        if code == 2:
+                            with self.assertRaises(ValueError): peer_agent._eval_slice_budget_check(prompt, **opts)
+                        else: report = peer_agent._eval_slice_budget_check(prompt, **opts); self.assertEqual(report["violated_constraint"], error)
+                    with self.subTest(spec=spec, flat=flat, mode="peer"):
+                        rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", "--prompt", prompt, "--context-window", "10", "--slice-file", spec])
+                        self.assertEqual((rc, json.loads(out)["error_code"]), (code, error))
+    def test_slice_caps_and_astral_tokens(self) -> None:
+        evaluate = slice_budget.evaluate_slice_budget; self.assertEqual(slice_budget.estimate_tokens("😀")[:2], (5, 4))
+        self.assertEqual(evaluate(effective_net_window_tokens=10**309)["max_tokens_allowed"], 4 * 10**308)
+        caps = [("token_budget_ratio", 0.4, False), ("max_raw_utf8_bytes", 245_760, False),
+                ("max_raw_utf8_bytes", 122_880, True), ("max_fanout", 6, False), ("max_receipt_bytes", 4096, False)]
+        for key, cap, audit in caps:
+            self.assertTrue(evaluate(audit_mode=audit, **{key: cap})["within_budget"])
+            for bad in (-1, 0, 0.401 if key == "token_budget_ratio" else cap + 1):
+                if key == "max_receipt_bytes" and bad == 0: continue
+                with self.subTest(key=key, bad=bad, audit=audit), self.assertRaises(ValueError): evaluate(audit_mode=audit, **{key: bad})
+        tight = dict(max_raw_utf8_bytes=4, max_fanout=1, max_receipt_bytes=0, token_budget_ratio=0.25)
+        self.assertTrue(evaluate("😀", effective_net_window_tokens=20, **tight)["within_budget"])
+        for text, extra, reason in [("😀", {"effective_net_window_tokens": 19}, "token_window_ratio_cap"), ("😀a", {}, "raw_utf8_bytes_cap"),
+                                    ("a", {"fanout": 2}, "parent_fanout_cap"), ("a", {"receipt_bytes": 1}, "single_receipt_bytes_cap"),]:
+            self.assertEqual(evaluate(text, **tight, **extra)["violated_constraint"], reason)
+
+    def test_prompt_sources_headless_stdin(self) -> None:
+        self._slice_workspace(); long_text = "中文指令\n" * 7000 + "结束"
+        for mode, text in [("text", "指令甲"), ("stdin", long_text), ("file", long_text)]:
+            Path("prompt.txt").write_bytes(text.encode())
+            args = ["--prompt-file", "prompt.txt"] if mode == "file" else ["--prompt", "-" if mode == "stdin" else text]
+            with self.subTest(mode=mode):
+                rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", "--headless", "--timeout", "10",
+                    "--slice-file", "a.txt#L2-L3", *args], text.encode() if mode == "stdin" else b"")
+                self.assertEqual((rc, out.partition("\n")[0]), (0, "DONE"))
+    def test_prompt_input_errors_and_bounds(self) -> None:
+        self._slice_workspace(); Path("bad.txt").write_bytes(b"\xff")
+        errors = [(["--prompt", value, "--prompt-file", "a.txt"], b"x") for value in ("text", "-")]
+        errors += [(["--prompt-file", name], b"") for name in ("missing.txt", "dir", "bad.txt", "a\x00b")]
+        errors += [(["--prompt", "-", "--prompt", "text"], b"x"), (["--prompt-file", "a.txt", "--prompt-file", "b.txt"], b"")]
+        errors.append((["--prompt", "-"], b"\xff"))
+        with mock.patch.object(peer_agent, "run_peer") as run:
+            for args, data in errors:
+                with self.subTest(args=args): self.assertEqual(self._slice_cli(peer_agent.main, ["--target", "codex", *args], data)[0], 2)
+            for flags, cap in [([], 245_760), (["--audit"], 122_880)]:
+                Path("big.txt").write_bytes("中".encode() * (cap // 3) + b"x")
+                for args, data in [(["--prompt", "-"], b"x" * 500_000), (["--prompt-file", "big.txt"], b""),
+                                   (["--prompt", "中" * (cap // 3 + 1)], b"")]:
+                    with self.subTest(source=args[0], stdin=bool(data), cap=cap):
+                        rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", *flags, *args], data); self.assertEqual(rc, 4)
+                        self.assertEqual(json.loads(out)["error_code"], "slice_budget_exceeded")
+                        for flat in (False, True):
+                            for spec, code, error in self._slice_preflight_cases:
+                                with self.subTest(spec=spec, flat=flat), self._slice_backend(flat):
+                                    rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", *flags, *args, "--slice-file", spec], data)
+                                    self.assertEqual((rc, json.loads(out)["error_code"]), (code, error))
+            run.assert_not_called()
+    def test_prompt_file_symlink_rejected(self) -> None:
+        import stat; self._slice_workspace(); link = Path("link.txt")
+        try: link.symlink_to("a.txt")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314: raise
+            # Windows 未授予建链权限时，仅模拟可读文件的软链元数据。
+            link.write_bytes(b"ok"); lstat = Path.lstat
+            def link_stat(path): st = lstat(path); return os.stat_result((stat.S_IFLNK, *st[1:])) if path.name == link.name else st
+            self.enterContext(mock.patch.object(Path, "lstat", link_stat))
+        with mock.patch.object(peer_agent, "run_peer") as run:
+            rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", "--prompt-file", link.name])
+            self.assertEqual((rc, json.loads(out)["error_code"]), (2, "invalid_arguments")); run.assert_not_called()
+    def test_prompt_file_growth_after_fstat(self) -> None:
+        self._slice_workspace(); limit = 122_880; path = Path("growing.txt"); path.write_bytes(b"x" * limit)
+        fstat, read = os.fstat, os.read; reads = []
+        def grow(fd):
+            st = fstat(fd)
+            with path.open("ab") as fp: fp.write(b"xx")
+            return st
+        def track_read(fd, size): chunk = read(fd, size); reads.append((fd, len(chunk))); return chunk
+        with (mock.patch.object(peer_agent, "run_peer") as run, mock.patch.object(os, "open", wraps=os.open) as opened,
+              mock.patch.object(os, "fstat", side_effect=grow) as checked, mock.patch.object(os, "read", side_effect=track_read)):
+            rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", "--audit", "--prompt-file", path.name])
+            self.assertEqual((rc, json.loads(out)["error_code"]), (4, "slice_budget_exceeded")); opened.assert_called_once()
+            self.assertEqual({fd for fd, _ in reads}, {checked.call_args.args[0]})
+            self.assertEqual(sum(size for _, size in reads), limit + 1); run.assert_not_called()
+
     def test_fixture_r6_verify_vectors_and_cli_selftest(self) -> None:
         report = r6_verify.run_self_test(ATTACKS_FIXTURE)
         self.assertTrue(report["ok"], report)
