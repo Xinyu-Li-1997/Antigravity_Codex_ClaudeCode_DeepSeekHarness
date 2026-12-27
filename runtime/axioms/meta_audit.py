@@ -358,15 +358,16 @@ def default_axiom_lock_config() -> dict[str, Any]:
     }
 
 
-def _parse_axiom_lock_config(cfg_path: Path) -> tuple[bool, dict[str, Any], str]:
+def _parse_axiom_lock_config(cfg_path: Path, *, raw_bytes: bytes | None = None) -> tuple[bool, dict[str, Any], str]:
     try:
-        raw = json.loads(core.read_bounded_bytes(cfg_path, 256 * 1024).decode("utf-8-sig"))
+        cfg_bytes = raw_bytes if raw_bytes is not None else core.read_bounded_bytes(cfg_path, 256 * 1024)
+        raw = json.loads(cfg_bytes.decode("utf-8-sig"))
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         return False, {}, f"读取 .cae/axiom_lock.json 失败: {exc}"
     if not isinstance(raw, dict):
         return False, {}, ".cae/axiom_lock.json 根节点须为 JSON 对象"
     target = str(raw.get("target") or "phi").strip()
-    if not _TARGET_IDENT_RE.match(target):
+    if not _TARGET_IDENT_RE.match(target) or target in ("Gamma", "Γ"):
         return False, {}, f"非法 target 标识符: {target!r}"
     assume_c = raw.get("assume_consistent", False)
     if not isinstance(assume_c, bool):
@@ -428,7 +429,12 @@ def _lock_project_impl(
 
     if not core.win_fs_path(cfg_path).exists():
         core.atomic_write_json(cfg_path, default_axiom_lock_config(), reject_hardlink=True)
-    ok_cfg, parsed_cfg, cfg_err = _parse_axiom_lock_config(cfg_path)
+    try:
+        cfg_bytes = core.read_bounded_bytes(cfg_path, 256 * 1024)
+        ax_bytes = core.read_bounded_bytes(axioms_path, 8 * 1024 * 1024)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "exit_code": 1, "error": f"读取待加锁文件失败: {exc}"}
+    ok_cfg, parsed_cfg, cfg_err = _parse_axiom_lock_config(cfg_path, raw_bytes=cfg_bytes)
     if not ok_cfg:
         return {"ok": False, "exit_code": 1, "error": cfg_err}
 
@@ -440,16 +446,20 @@ def _lock_project_impl(
 
     # 先在隔离沙盒内对待锁定 project_axioms.lean 执行完整文法与编译校验
     with tempfile.TemporaryDirectory(prefix="cae-lock-check-") as tmp:
+        staged_ax = Path(tmp) / "StagedAxioms.lean"
         empty_claim = Path(tmp) / "EmptyClaim.lean"
+        core.atomic_write_bytes(staged_ax, ax_bytes, reject_hardlink=True)
         core.atomic_write_text(empty_claim, "import Init\nimport ProjectAxioms\n", reject_hardlink=True)
         pre_check = audit_claim(
-            axioms_path=axioms_path,
+            axioms_path=staged_ax,
             claim_path=empty_claim,
             target=parsed_cfg["target"],
             project_root=None,
             require_lock=False,
             lean_cmd=lean_cmd,
             kernel_lean_path=k_path,
+            _precompiled_aud=aud,
+            _axioms_bytes=ax_bytes,
         )
     if pre_check.get("rejected"):
         return {
@@ -458,7 +468,8 @@ def _lock_project_impl(
             "error": f"project_axioms.lean 未通过内核预检 ({pre_check.get('rejection_code')}): {pre_check.get('detail', '')}",
         }
 
-    axioms_sha = _sha256_file(axioms_path)
+    axioms_sha = hashlib.sha256(ax_bytes).hexdigest()
+    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
     challenge = "".join(secrets.choice(_CHALLENGE_ALPHABET) for _ in range(8))
     try:
         answer = tty_io(challenge) if tty_io is not None else _prompt_tty_challenge(challenge, root, axioms_sha)
@@ -482,9 +493,9 @@ def _lock_project_impl(
         "lean_version": PINNED_LEAN_VERSION,
         "lean_executable": str(lean_exe_path),
         "fingerprints": {
-            "project_axioms_sha256": _sha256_file(axioms_path),
-            "axiom_lock_config_sha256": _sha256_file(cfg_path),
-            "kernel_meta_audit_sha256": _sha256_file(k_path),
+            "project_axioms_sha256": axioms_sha,
+            "axiom_lock_config_sha256": cfg_sha,
+            "kernel_meta_audit_sha256": str(aud["auditor_sha256"]),
             "meta_audit_py_sha256": _sha256_file(meta_py_path),
             "lean_binary_sha256": _sha256_file(lean_exe_path),
         },
@@ -528,6 +539,9 @@ def lock_project_cli(
     return 0
 
 
+_UNSET = object()
+
+
 def verify_project_lock(
     project_root: Path | None,
     axioms_path: Path,
@@ -535,6 +549,8 @@ def verify_project_lock(
     kernel_lean_path: Path,
     lean_exe: str,
     require_lock: bool = False,
+    axioms_bytes: bytes | None | object = _UNSET,
+    auditor_sha256: str | None = None,
 ) -> dict[str, Any]:
     if project_root is None:
         if require_lock:
@@ -608,6 +624,16 @@ def verify_project_lock(
             "exempt_nd_fields": [],
         }
 
+    if axioms_bytes is None:
+        return {
+            "ok": False,
+            "lock_status": "LOCK_BROKEN",
+            "rejection_code": "SOURCE_READ_FAILED",
+            "detail": "读取公理基准文件失败，无法校验仓外公理锁摘要",
+            "assume_consistent": False,
+            "exempt_nd_fields": [],
+        }
+
     cfg_path = root / ".cae" / "axiom_lock.json"
     if not core.is_safe_local_path(cfg_path) or not core.win_fs_path(cfg_path).is_file():
         return {
@@ -624,10 +650,21 @@ def verify_project_lock(
     meta_py_resolved = Path(__file__).resolve()
     mismatched: list[str] = []
     try:
+        cfg_bytes = core.read_bounded_bytes(cfg_path, 256 * 1024)
+        ax_sha = (
+            hashlib.sha256(axioms_bytes).hexdigest()
+            if isinstance(axioms_bytes, (bytes, bytearray))
+            else _sha256_file(axioms_path)
+        )
+        kma_sha = (
+            auditor_sha256
+            if auditor_sha256 is not None
+            else _sha256_file(kernel_lean_path)
+        )
         actual_fps = {
-            "project_axioms_sha256": _sha256_file(axioms_path),
-            "axiom_lock_config_sha256": _sha256_file(cfg_path),
-            "kernel_meta_audit_sha256": _sha256_file(kernel_lean_path),
+            "project_axioms_sha256": ax_sha,
+            "axiom_lock_config_sha256": hashlib.sha256(cfg_bytes).hexdigest(),
+            "kernel_meta_audit_sha256": kma_sha,
             "meta_audit_py_sha256": _sha256_file(meta_py_resolved),
             "lean_binary_sha256": _sha256_file(lean_exe_resolved),
         }
@@ -659,7 +696,7 @@ def verify_project_lock(
             "exempt_nd_fields": [],
         }
 
-    ok_cfg, parsed_cfg, cfg_err = _parse_axiom_lock_config(cfg_path)
+    ok_cfg, parsed_cfg, cfg_err = _parse_axiom_lock_config(cfg_path, raw_bytes=cfg_bytes)
     if not ok_cfg:
         return {
             "ok": False,
@@ -826,6 +863,8 @@ def audit_claim(
     require_lock: bool = False,
     lean_cmd: str = "",
     kernel_lean_path: Path | None = None,
+    _precompiled_aud: dict[str, Any] | None = None,
+    _axioms_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """在全新临时目录隔离重编源码并执行 KernelMetaAudit 元逻辑核验与证书格判定。"""
     clean_claim = core.strip_win_extended_drive(Path(claim_path)).expanduser().absolute()
@@ -866,7 +905,7 @@ def audit_claim(
         }
 
     k_path = kernel_lean_path or default_kernel_lean_path()
-    aud = ensure_compiled_auditor(k_path, lean_cmd=lean_cmd)
+    aud = _precompiled_aud if _precompiled_aud is not None else ensure_compiled_auditor(k_path, lean_cmd=lean_cmd)
     if not aud.get("ok"):
         return {
             "ok": False,
@@ -880,15 +919,36 @@ def audit_claim(
         }
     tc = aud["toolchain"]
 
+    ax_bytes: bytes | None = _axioms_bytes
+    ax_read_err: Exception | None = None
+    if ax_bytes is None:
+        try:
+            ax_bytes = core.read_bounded_bytes(clean_ax, 8 * 1024 * 1024)
+        except (OSError, ValueError) as exc:
+            ax_read_err = exc
+
     lock_info = verify_project_lock(
         eff_root,
         clean_ax,
         kernel_lean_path=k_path,
         lean_exe=tc["lean_executable"],
         require_lock=require_lock,
+        axioms_bytes=ax_bytes,
+        auditor_sha256=str(aud["auditor_sha256"]),
     )
     lock_status = str(lock_info["lock_status"])
     if not lock_info["ok"]:
+        if ax_bytes is None and lock_info.get("rejection_code") == "SOURCE_READ_FAILED":
+            return {
+                "ok": False,
+                "rejected": True,
+                "rejection_code": "SOURCE_READ_FAILED",
+                "claim_status": "LOCK_BROKEN",
+                "delta_status": None,
+                "lock_status": "LOCK_BROKEN",
+                "detail": str(ax_read_err or lock_info.get("detail") or "读取公理基准文件失败"),
+                "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+            }
         return {
             "ok": False,
             "rejected": True,
@@ -901,7 +961,20 @@ def audit_claim(
             "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
         }
 
-    eff_target = (target.strip() if target.strip() else str(lock_info.get("target") or "phi")).strip()
+    raw_target = target.strip()
+    locked_target = str(lock_info.get("target") or "phi").strip()
+    if lock_status == "LOCKED_VERIFIED" and raw_target and raw_target != locked_target:
+        return {
+            "ok": False,
+            "rejected": True,
+            "rejection_code": "LOCK_TARGET_MISMATCH",
+            "claim_status": "LOCK_BROKEN",
+            "delta_status": None,
+            "lock_status": "LOCK_BROKEN",
+            "detail": f"显式传入的目标命题 {raw_target!r} 与已加锁配置 {locked_target!r} 不一致",
+            "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+        }
+    eff_target = raw_target if raw_target else locked_target
     if not _TARGET_IDENT_RE.match(eff_target):
         return {
             "ok": False,
@@ -917,8 +990,18 @@ def audit_claim(
     exempt_fields: list[str] = list(lock_info.get("exempt_nd_fields") or [])
     assume_consistent = bool(lock_info.get("assume_consistent", False))
 
+    if ax_bytes is None:
+        return {
+            "ok": False,
+            "rejected": True,
+            "rejection_code": "SOURCE_READ_FAILED",
+            "claim_status": "LOCK_BROKEN",
+            "delta_status": None,
+            "lock_status": lock_status,
+            "detail": str(ax_read_err or "读取公理基准文件失败"),
+            "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+        }
     try:
-        ax_bytes = core.read_bounded_bytes(clean_ax, 8 * 1024 * 1024)
         cl_bytes = core.read_bounded_bytes(clean_claim, 8 * 1024 * 1024)
     except (OSError, ValueError) as exc:
         return {
@@ -1288,7 +1371,7 @@ def run_fixture_suite(
     kernel_lean_path: Path | None = None,
     lean_cmd: str = "",
 ) -> dict[str, Any]:
-    """加载 manifest.json 全部 21 个红队与正向夹具，执行 Lean 4.36.0 内核重放、pos_05 匿名化往返及伪造 .olean 隔离拦截校验。"""
+    """加载 manifest.json 全部红队与正向夹具，执行 Lean 4.36.0 内核重放、pos_05 匿名化往返及伪造 .olean 隔离拦截校验。"""
     manifest_path = fixtures_dir / "manifest.json"
     if not core.is_safe_local_path(manifest_path) or not core.win_fs_path(manifest_path).is_file():
         return {"ok": False, "error": f"缺少夹具清单: {manifest_path}"}

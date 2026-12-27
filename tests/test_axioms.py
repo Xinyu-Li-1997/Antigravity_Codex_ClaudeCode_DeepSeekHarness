@@ -121,7 +121,7 @@ class TestZeroDomainAxiomEngine(unittest.TestCase):
         self.assertEqual(st_proc.returncode, 0, st_proc.stdout + st_proc.stderr)
         st_json = json.loads(st_proc.stdout)
         self.assertTrue(st_json["ok"])
-        self.assertEqual(st_json["total_cases"], 21)
+        self.assertEqual(st_json["total_cases"], 23)
         run_proc = subprocess.run(
             [sys.executable, "-B", "-X", "utf8", str(AXIOMS_CLI), "audit-lean", "--run-lean"],
             cwd=REPO_ROOT,
@@ -134,8 +134,8 @@ class TestZeroDomainAxiomEngine(unittest.TestCase):
         self.assertEqual(run_proc.returncode, 0, run_proc.stdout + run_proc.stderr)
         run_json = json.loads(run_proc.stdout)
         self.assertTrue(run_json["ok"], run_json.get("failures"))
-        self.assertEqual(run_json["total_cases"], 21)
-        self.assertEqual(run_json["passed_cases"], 21)
+        self.assertEqual(run_json["total_cases"], 23)
+        self.assertEqual(run_json["passed_cases"], 23)
         self.assertTrue(run_json["anonymize_roundtrip_ok"])
         self.assertTrue(run_json["forged_olean_blocked"])
         self.assertEqual(run_json["failures"], [])
@@ -647,6 +647,119 @@ class TestZeroDomainAxiomEngine(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(drift_chk.returncode, 1)
+
+    def test_t1_b1_1_lock_toctou_and_compiler_trust_axioms(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-t1-b1-1-") as tmp:
+            with self.subTest("C1_lock_toctou"):
+                proj = Path(tmp) / "proj"
+                (proj / ".cae").mkdir(parents=True)
+                ax_p, cfg_p, cl_p = proj / ".cae" / "project_axioms.lean", proj / ".cae" / "axiom_lock.json", proj / "Claim.lean"
+                orig_ax = b"import Init\nstructure Ctx where\n  X : Type\n  x0 : X\ndef Gamma (c : Ctx) : Prop := c.x0 = c.x0\ndef phi (_c : Ctx) : Prop := False\n"
+                tamp_ax = orig_ax.replace(b"False", b"True")
+                ax_p.write_bytes(orig_ax)
+                cfg_p.write_text('{"schema_version":"1.0","target":"phi","assume_consistent":true,"exempt_nd_fields":[]}\n', encoding="utf-8")
+                cl_p.write_text("import Init\nimport ProjectAxioms\nnamespace Claim\ntheorem proved : ∀ (c : Ctx), Gamma c → phi c := fun _ _ => True.intro\nend Claim\n", encoding="utf-8")
+                self.assertTrue(meta_audit._lock_project_impl(proj, kernel_lean_path=KERNEL_LEAN, tty_io=lambda ch: ch)["ok"])
+                real_read, ax_resolved, ax_reads = meta_audit.core.read_bounded_bytes, core.strip_win_extended_drive(ax_p.resolve()), 0
+                def _toctou_read(path: Path, max_bytes: int) -> bytes:
+                    nonlocal ax_reads
+                    if core.strip_win_extended_drive(Path(path).resolve()) == ax_resolved:
+                        ax_reads += 1
+                        return orig_ax if ax_reads == 1 else tamp_ax
+                    return real_read(path, max_bytes)
+                with mock.patch.object(meta_audit.core, "read_bounded_bytes", side_effect=_toctou_read):
+                    toctou_rep = meta_audit.audit_claim(claim_path=cl_p, project_root=proj, require_lock=True, kernel_lean_path=KERNEL_LEAN)
+                self.assertTrue(ax_reads == 1 or toctou_rep["claim_status"] == "LOCK_BROKEN", (ax_reads, toctou_rep))
+                self.assertTrue(toctou_rep["rejected"], toctou_rep)
+                self.assertNotEqual((toctou_rep["lock_status"], toctou_rep["claim_status"]), ("LOCKED_VERIFIED", "PROVED_RELATIVE"))
+            with self.subTest("C2_compiler_trust_axioms"):
+                nd_ax, nd_cl = Path(tmp) / "NdAx.lean", Path(tmp) / "NdCl.lean"
+                nd_ax.write_text("import Init\nstructure Ctx where\n  X : Type\n  x0 : X\ndef Gamma (c : Ctx) : Prop := c.x0 = c.x0\ndef phi (_c : Ctx) : Prop := 10 + 20 = 30\n", encoding="utf-8")
+                nd_cl.write_text("import Init\nimport ProjectAxioms\nnamespace Claim\ntheorem aux : 10 + 20 = 30 := by native_decide\ntheorem proved : ∀ (c : Ctx), Gamma c → phi c := fun _ _ => aux\nend Claim\n", encoding="utf-8")
+                nd_rep = meta_audit.audit_claim(axioms_path=nd_ax, claim_path=nd_cl, kernel_lean_path=KERNEL_LEAN)
+                self.assertTrue(nd_rep["rejected"] and nd_rep["rejection_code"] == "FORBIDDEN_EXTRA_AXIOM", nd_rep)
+                k_src = KERNEL_LEAN.read_text(encoding="utf-8")
+                self.assertIn("Lean.ofReduceBool", k_src)
+                self.assertIn("Lean.trustCompiler", k_src)
+            with self.subTest("C3_bundled_delta_unwitnessed_and_valid"):
+                c3a_ax, c3a_cl, c3b_cl = Path(tmp) / "C3aAx.lean", Path(tmp) / "C3aCl.lean", Path(tmp) / "C3bCl.lean"
+                c3a_ax.write_text(
+                    "import Init\nstructure Ctx where\n  X : Type\n  x0 : X\n  x1 : X\n  x2 : X\n  x3 : X\n"
+                    "def Gamma (c : Ctx) : Prop := c.x0 = c.x1\ndef phi (c : Ctx) : Prop := c.x0 = c.x2 ∨ c.x0 = c.x3\n",
+                    encoding="utf-8",
+                )
+                c3a_cl.write_text(
+                    "import Init\nimport ProjectAxioms\ndef ND (c : Ctx) : Prop := ∃ (a b : c.X), a ≠ b\n"
+                    "def aux (c : Ctx) : Prop := (c.x1 = c.x2) ∧ (c.x0 = c.x0)\nnamespace Claim\ndef delta : Ctx → Prop := aux\n"
+                    "theorem model_pos : ∃ (c : Ctx), ND c ∧ Gamma c ∧ phi c := ⟨{ X := Bool, x0 := true, x1 := true, x2 := true, x3 := true }, ⟨true, false, Bool.noConfusion⟩, rfl, Or.inl rfl⟩\n"
+                    "theorem model_neg : ∃ (c : Ctx), ND c ∧ Gamma c ∧ ¬ phi c := ⟨{ X := Bool, x0 := true, x1 := true, x2 := false, x3 := false }, ⟨true, false, Bool.noConfusion⟩, rfl, fun h => Or.elim h Bool.noConfusion Bool.noConfusion⟩\n"
+                    "theorem cond_proof : ∀ (c : Ctx), Gamma c → Claim.delta c → phi c := fun _ hg hd => Or.inl (Eq.trans hg hd.1)\n"
+                    "theorem delta_t1_1 : ∃ (c : Ctx), ND c ∧ Gamma c ∧ (c.x0 = c.x0) ∧ ¬ phi c := ⟨{ X := Bool, x0 := true, x1 := true, x2 := false, x3 := false }, ⟨true, false, Bool.noConfusion⟩, rfl, rfl, fun h => Or.elim h Bool.noConfusion Bool.noConfusion⟩\n"
+                    "theorem delta_t2 : ∃ (c : Ctx), ND c ∧ Gamma c ∧ Claim.delta c := ⟨{ X := Bool, x0 := true, x1 := true, x2 := true, x3 := true }, ⟨true, false, Bool.noConfusion⟩, rfl, ⟨rfl, rfl⟩⟩\n"
+                    "theorem delta_t3 : ∃ (c : Ctx), ND c ∧ Gamma c ∧ phi c ∧ ¬ Claim.delta c := ⟨{ X := Bool, x0 := true, x1 := true, x2 := false, x3 := true }, ⟨true, false, Bool.noConfusion⟩, rfl, Or.inr rfl, fun hd => Bool.noConfusion hd.1⟩\nend Claim\n",
+                    encoding="utf-8",
+                )
+                r3a = meta_audit.audit_claim(axioms_path=c3a_ax, claim_path=c3a_cl, kernel_lean_path=KERNEL_LEAN)
+                self.assertEqual((r3a["rejected"], r3a["delta_conjunct_count"], r3a["claim_status"], r3a["delta_status"]), (False, 2, "INDEPENDENT", "UNWITNESSED"), r3a)
+                pos02_dir = REPO_ROOT / "tests" / "fixtures" / "axioms" / "cases" / "pos_02_independent_strict_delta"
+                pos02_cl = (pos02_dir / "Claim.lean").read_text(encoding="utf-8").replace(
+                    "namespace Claim", "def aux1 (c : Ctx) : Prop := (c.x1 = c.x2) ∧ (c.x2 = c.x3)\nnamespace Claim", 1
+                ).replace("def delta (c : Ctx) : Prop := (c.x1 = c.x2) ∧ (c.x2 = c.x3)", "def delta : Ctx → Prop := aux1", 1)
+                c3b_cl.write_text(pos02_cl, encoding="utf-8")
+                r3b = meta_audit.audit_claim(axioms_path=pos02_dir / "ProjectAxioms.lean", claim_path=c3b_cl, kernel_lean_path=KERNEL_LEAN)
+                self.assertEqual((r3b["rejected"], r3b["delta_conjunct_count"], r3b["claim_status"], r3b["delta_status"]), (False, 2, "INDEPENDENT", "STRICT_SUFFICIENT"), r3b)
+            with self.subTest("C4_whnf_delta_id_and_let"):
+                for tag, rhs in (("id", "id (aux c)"), ("let", "let h : Prop := aux c; h")):
+                    (Path(tmp) / f"w_{tag}.lean").write_text(c3a_cl.read_text(encoding="utf-8").replace("def delta : Ctx → Prop := aux", f"def delta (c : Ctx) : Prop := {rhs}", 1), encoding="utf-8")
+                    w_rep = meta_audit.audit_claim(axioms_path=c3a_ax, claim_path=Path(tmp) / f"w_{tag}.lean", kernel_lean_path=KERNEL_LEAN)
+                    self.assertEqual((w_rep["rejected"], w_rep.get("delta_conjunct_count"), w_rep.get("delta_status")), (False, 2, "UNWITNESSED"), w_rep)
+            with self.subTest("C5_cfg_and_auditor_single_read"):
+                cfg_res, kma_res, orig_cfg, counts = core.strip_win_extended_drive(cfg_p.resolve()), core.strip_win_extended_drive(KERNEL_LEAN.resolve()), cfg_p.read_bytes(), {}
+                def _single_read(path: Path, max_bytes: int) -> bytes:
+                    rp = core.strip_win_extended_drive(Path(path).resolve())
+                    counts[rp] = counts.get(rp, 0) + 1
+                    return b"{corrupt" if (rp == cfg_res and counts[rp] > 1) else (orig_cfg if rp == cfg_res else real_read(path, max_bytes))
+                with mock.patch.object(meta_audit.core, "read_bounded_bytes", side_effect=_single_read):
+                    s_rep = meta_audit.audit_claim(claim_path=cl_p, project_root=proj, require_lock=True, kernel_lean_path=KERNEL_LEAN)
+                self.assertEqual((counts.get(cfg_res), counts.get(kma_res), s_rep["lock_status"]), (1, 1, "LOCKED_VERIFIED"), (counts, s_rep))
+            with self.subTest("C6_lock_target_and_gamma_alias"):
+                cl_self, amb_ax = proj / "ClaimSelf.lean", Path(tmp) / "AmbAx.lean"
+                cl_self.write_text("import Init\nimport ProjectAxioms\nnamespace Claim\ntheorem proved : ∀ (c : Ctx), Gamma c → Gamma c := fun _ h => h\nend Claim\n", encoding="utf-8")
+                amb_ax.write_text("import Init\nstructure Ctx where\n  X : Type\ndef Gamma (_c : Ctx) : Prop := True\ndef Γ (_c : Ctx) : Prop := True\ndef phi (_c : Ctx) : Prop := True\n", encoding="utf-8")
+                ov_rep = meta_audit.audit_claim(claim_path=cl_self, project_root=proj, target="Gamma", require_lock=True, kernel_lean_path=KERNEL_LEAN)
+                self.assertEqual((ov_rep["rejected"], ov_rep["rejection_code"], ov_rep["claim_status"], ov_rep["lock_status"]), (True, "LOCK_TARGET_MISMATCH", "LOCK_BROKEN", "LOCK_BROKEN"), ov_rep)
+                self.assertEqual(meta_audit.audit_claim(axioms_path=nd_ax, claim_path=cl_self, target="Gamma", kernel_lean_path=KERNEL_LEAN)["rejection_code"], "MISSING_OR_INVALID_TARGET")
+                self.assertEqual(meta_audit.audit_claim(axioms_path=amb_ax, claim_path=cl_self, kernel_lean_path=KERNEL_LEAN)["rejection_code"], "MISSING_OR_INVALID_GAMMA")
+            with self.subTest("C7_namespace_echo_isolation"):
+                ns_ax, ns_cl = Path(tmp) / "NsAx.lean", Path(tmp) / "NsCl.lean"
+                ns_ax.write_text("import Init\nstructure Ctx where\n  X : Type\n  x0 : X\ndef Gamma (c : Ctx) : Prop := c.x0 = c.x0\ndef phi (c : Ctx) : Prop := c.x0 = c.x0\nnamespace Fake\ndef Gamma (_c : Ctx) : Prop := False\ndef phi (_c : Ctx) : Prop := False\nend Fake\n", encoding="utf-8")
+                ns_cl.write_text("import Init\nimport ProjectAxioms\ndef Claim.delta (c : Ctx) : Prop := c.x0 = c.x0\nnamespace Fake\ndef delta (_c : Ctx) : Prop := False\nend Fake\n", encoding="utf-8")
+                ns_echo = meta_audit.audit_claim(axioms_path=ns_ax, claim_path=ns_cl, kernel_lean_path=KERNEL_LEAN)["echoed_definitions"]
+                self.assertTrue("c.x0 = c.x0" in ns_echo["Gamma"] and "False" not in ns_echo["Gamma"] and "False" not in ns_echo["phi"] and "def Claim.delta" in ns_echo["delta"], ns_echo)
+            with self.subTest("C8_b1_1_blind_review_five_edges"):
+                sec_ax, bad_end, priv_ax, prot_cl, ig1_cl, ig2_cl, ov_cl, b4096, b4097 = (Path(tmp) / n for n in ("Sec.lean", "End.lean", "Priv.lean", "Prot.lean", "Ig1.lean", "Ig2.lean", "Ov.lean", "B6.lean", "B7.lean"))
+                sec_txt = "import Init\nstructure Ctx where\n  X : Type\n  x0 : X\nnamespace Fake\nsection A.B\ndef p (c : Ctx) : Prop := c.x0 = c.x0\nend A.B\ndef Gamma (_c : Ctx) : Prop := False\nend Fake\ndef Gamma (c : Ctx) : Prop := c.x0 = c.x0\ndef phi (c : Ctx) : Prop := c.x0 = c.x0\n"
+                sec_ax.write_text(sec_txt, encoding="utf-8"); bad_end.write_text(sec_txt.replace("end A.B", "end B.A", 1), encoding="utf-8"); sec_rep = meta_audit.audit_claim(axioms_path=sec_ax, claim_path=ns_cl, kernel_lean_path=KERNEL_LEAN)
+                self.assertEqual((sec_rep["rejected"], "c.x0 = c.x0" in sec_rep["echoed_definitions"]["Gamma"], "False" in sec_rep["echoed_definitions"]["Gamma"], meta_audit.audit_claim(axioms_path=bad_end, claim_path=ns_cl, kernel_lean_path=KERNEL_LEAN)["rejection_code"]), (False, True, False, "PARSE_ERROR"))
+                priv_ax.write_text("import Init\nstructure Ctx where\n  X : Type\nprivate def Gamma (_c : Ctx) : Prop := True\ndef Gamma (_c : Ctx) : Prop := False\ndef phi (_c : Ctx) : Prop := False\n", encoding="utf-8")
+                prot_cl.write_text("import Init\nimport ProjectAxioms\nnamespace Claim\nprotected theorem proved : ∀ (c : Ctx), Gamma c → phi c := fun _ h => h\nend Claim\n", encoding="utf-8")
+                self.assertEqual((meta_audit.audit_claim(axioms_path=priv_ax, claim_path=ns_cl, kernel_lean_path=KERNEL_LEAN)["rejection_code"], meta_audit.audit_claim(axioms_path=ns_ax, claim_path=prot_cl, kernel_lean_path=KERNEL_LEAN)["rejection_code"]), ("FORBIDDEN_DECL_ATTRIBUTE", "FORBIDDEN_DECL_ATTRIBUTE"))
+                for p, pre, rhs in ((ig1_cl, "def ig (_ : Prop) : Prop := True\n", "ig (phi c)"), (ig2_cl, "def w (c : Ctx) : Prop := (fun (_ : Prop) => True) (phi c)\n", "w c"), (ov_cl, "def c200 (c : Ctx) : Prop := " + " ∧ ".join(["(c.x0 = c.x0)"] * 200) + "\n", "c200 c ∧ c200 c ∧ c200 c")):
+                    p.write_text(f"import Init\nimport ProjectAxioms\n{pre}namespace Claim\ndef delta (c : Ctx) : Prop := {rhs}\ntheorem cond_proof : ∀ (c : Ctx), Gamma c → Claim.delta c → phi c := fun _ h _ => h\nend Claim\n", encoding="utf-8")
+                self.assertEqual([(r["t0_ok"], r["t0_reason"], r["delta_status"]) for r in (meta_audit.audit_claim(axioms_path=ns_ax, claim_path=p, kernel_lean_path=KERNEL_LEAN) for p in (ig1_cl, ig2_cl, ov_cl))], [(False, "DELTA_REFERENCES_GAMMA_OR_TARGET", "REJECTED"), (False, "DELTA_REFERENCES_GAMMA_OR_TARGET", "REJECTED"), (False, "DELTA_EXPANSION_BOUND_EXCEEDED", "REJECTED")])
+                c4096 = "import Init\nimport ProjectAxioms\nopen Nat\n" + ("section S end S " * 2046) + "\nnamespace Claim\ntheorem proved : ∀ (c : Ctx), Gamma c → phi c := fun _ h => h\nend Claim\n"; b4096.write_text(c4096, encoding="utf-8"); b4097.write_text(c4096.replace("open Nat\n", "open Nat\nopen Nat\n", 1), encoding="utf-8")
+                self.assertEqual((meta_audit.audit_claim(axioms_path=ns_ax, claim_path=b4096, kernel_lean_path=KERNEL_LEAN)["rejected"], meta_audit.audit_claim(axioms_path=ns_ax, claim_path=b4097, kernel_lean_path=KERNEL_LEAN)["rejection_code"]), (False, "COMMAND_BUDGET_EXCEEDED"))
+                nd_res, f_seen = core.strip_win_extended_drive(nd_ax.resolve()), []
+                with mock.patch.object(meta_audit.core, "read_bounded_bytes", side_effect=lambda p, m: (_ for _ in ()).throw(OSError("io")) if (core.strip_win_extended_drive(Path(p).resolve()) in (ax_resolved, nd_res) and (f_seen.append(core.strip_win_extended_drive(Path(p).resolve())) or f_seen.count(f_seen[-1]) == 1)) else real_read(p, m)):
+                    r_lk, r_nl = meta_audit.audit_claim(claim_path=cl_p, project_root=proj, require_lock=True, kernel_lean_path=KERNEL_LEAN), meta_audit.audit_claim(axioms_path=nd_ax, claim_path=cl_p, require_lock=True, kernel_lean_path=KERNEL_LEAN)
+                self.assertEqual((f_seen.count(ax_resolved), r_lk["rejection_code"], r_lk["lock_status"], r_nl["rejection_code"], r_nl["lock_status"]), (1, "SOURCE_READ_FAILED", "LOCK_BROKEN", "MISSING_PROJECT_LOCK", "LOCK_BROKEN"))
+            with self.subTest("C9_t0_indirect_beta_discard_and_lock_single_read"):
+                ig3_cl, ig4_cl, lk_cnt = Path(tmp) / "Ig3.lean", Path(tmp) / "Ig4.lean", {}; ig3_cl.write_text("import Init\nimport ProjectAxioms\ndef ig (_ q : Prop) : Prop := q\ndef a (c : Ctx) : Prop := phi c\ndef b (c : Ctx) : Prop := a c\nnamespace Claim\ndef delta (c : Ctx) : Prop := ig (b c) (c.x1 = c.x2)\ntheorem cond_proof : ∀ (c : Ctx), Gamma c → Claim.delta c → phi c := fun _ hg hd => Or.inl (Eq.trans hg hd)\nend Claim\n", encoding="utf-8"); ig4_cl.write_text(ig3_cl.read_text(encoding="utf-8").replace("def a (c : Ctx) : Prop := phi c", "theorem th : True := trivial\ndef a (_c : Ctx) : Prop := let _ := th; True"), encoding="utf-8")
+                def _lk_read(p: Path, m: int) -> bytes:
+                    rp = core.strip_win_extended_drive(Path(p).resolve()); lk_cnt[rp] = lk_cnt.get(rp, 0) + 1; return b"@@@" if (rp in (kma_res, ax_resolved, cfg_res) and lk_cnt[rp] > 1) else real_read(p, m)
+                with mock.patch.object(meta_audit.core, "read_bounded_bytes", side_effect=_lk_read):
+                    lk_rep = meta_audit._lock_project_impl(proj, kernel_lean_path=KERNEL_LEAN, tty_io=lambda ch: ch)
+                self.assertEqual(([(r["t0_ok"], r["t0_reason"], r["delta_status"]) for p in (ig3_cl, ig4_cl) for r in (meta_audit.audit_claim(axioms_path=c3a_ax, claim_path=p, kernel_lean_path=KERNEL_LEAN),)], (lk_rep["ok"], lk_cnt.get(kma_res), lk_cnt.get(ax_resolved), lk_cnt.get(cfg_res), "StagedAxioms.lean" in {p.name for p in lk_cnt})), ([(False, "DELTA_REFERENCES_GAMMA_OR_TARGET", "REJECTED"), (False, "DELTA_CONTAINS_NON_INIT_CONSTANT", "REJECTED")], (True, 1, 1, 1, False)))
 
 if __name__ == "__main__":
     unittest.main()

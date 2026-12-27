@@ -17,6 +17,7 @@ import sys
 import tempfile
 import tomllib
 from typing import Any
+import unicodedata
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
 
@@ -92,6 +93,17 @@ CLIENT_EXCLUSIVE_TOOL_BLEED_RULES: dict[str, tuple[str, ...]] = {
     ),
 }
 
+CLAUDE_ALLOWED_TOP_KEYS: frozenset[str] = frozenset({
+    "name",
+    "description",
+    "tools",
+    "disallowedTools",
+    "model",
+    "permissionMode",
+    "maxTurns",
+    "omitClaudeMd",
+})
+CLAUDE_ALLOWED_READONLY_TOOLS: frozenset[str] = frozenset({"Read", "Grep", "Glob"})
 CLAUDE_REQUIRED_DISALLOWED_TOOLS: frozenset[str] = frozenset({
     "Write",
     "Edit",
@@ -101,6 +113,13 @@ CLAUDE_REQUIRED_DISALLOWED_TOOLS: frozenset[str] = frozenset({
     "Agent",
     "WebFetch",
     "WebSearch",
+})
+OPENCODE_ALLOWED_TOP_KEYS: frozenset[str] = frozenset({
+    "name",
+    "description",
+    "mode",
+    "hidden",
+    "permission",
 })
 
 CLEAN_CARD_FORBIDDEN_CFD_TERMS: tuple[str, ...] = (
@@ -580,6 +599,193 @@ def _split_frontmatter_and_body(raw_text: str) -> tuple[str, str]:
     return norm[4:end_idx], norm[end_idx + 5:]
 
 
+def _has_forbidden_yaml_char(text: str) -> bool:
+    return any(
+        ch not in ("\t", "\n")
+        and (
+            unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+            or (ch.isspace() and ch not in (" ", "\t", "\n"))
+        )
+        for ch in text
+    )
+
+
+_YAML_DQ_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+_YAML_PLAIN_FORBIDDEN_INITIAL: frozenset[str] = frozenset("|>[{}]&*!%@`\"',#")
+
+
+def _decode_yaml_double_quoted(s_atom: str) -> str | None:
+    if len(s_atom) < 2 or s_atom[0] != '"' or s_atom[-1] != '"':
+        return None
+    out: list[str] = []
+    idx = 1
+    closed = False
+    n_len = len(s_atom)
+    while idx < n_len:
+        ch = s_atom[idx]
+        if ch == '"':
+            if idx != n_len - 1:
+                return None
+            closed = True
+            break
+        if ch == "\\":
+            idx += 1
+            if idx >= n_len:
+                return None
+            esc = s_atom[idx]
+            if esc in _YAML_DQ_ESCAPES:
+                out.append(_YAML_DQ_ESCAPES[esc])
+                idx += 1
+            elif esc in ("x", "u", "U"):
+                width = 2 if esc == "x" else (4 if esc == "u" else 8)
+                hex_part = s_atom[idx + 1 : idx + 1 + width]
+                if len(hex_part) != width or any(c not in _HEX_CHARS for c in hex_part):
+                    return None
+                cp = int(hex_part, 16)
+                if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                    return None
+                out.append(chr(cp))
+                idx += 1 + width
+            else:
+                return None
+        else:
+            out.append(ch)
+            idx += 1
+    if not closed:
+        return None
+    decoded = "".join(out)
+    if any(c in ("\r", "\n", "\t") for c in decoded) or _has_forbidden_yaml_char(decoded):
+        return None
+    return decoded
+
+
+def _decode_yaml_single_quoted(s_atom: str) -> str | None:
+    if re.fullmatch(r"'(?:''|[^'])*'", s_atom) is None:
+        return None
+    decoded = s_atom[1:-1].replace("''", "'")
+    if any(c in ("\r", "\n", "\t") for c in decoded) or _has_forbidden_yaml_char(decoded):
+        return None
+    return decoded
+
+
+def _unquote_yaml_atom(raw_atom: str) -> str:
+    s_atom = raw_atom.strip(" \t")
+    if s_atom.startswith('"'):
+        decoded = _decode_yaml_double_quoted(s_atom)
+        return decoded if decoded is not None else s_atom
+    if s_atom.startswith("'"):
+        decoded = _decode_yaml_single_quoted(s_atom)
+        return decoded if decoded is not None else s_atom
+    return s_atom
+
+
+def _is_invalid_yaml_scalar(raw_val: str) -> bool:
+    s_val = raw_val.strip(" \t")
+    if not s_val:
+        return False
+    if s_val[0] == '"':
+        return _decode_yaml_double_quoted(s_val) is None
+    if s_val[0] == "'":
+        return _decode_yaml_single_quoted(s_val) is None
+    if s_val == "~" or s_val[0] in _YAML_PLAIN_FORBIDDEN_INITIAL or re.match(r"^[-?:](?:[ \t]|$)", s_val) or s_val.lower() in ("null", ".nan", ".inf", "+.inf", "-.inf"):
+        return True
+    return re.search(r"(?:[ \t]#|:(?:[ \t]|$))", s_val) is not None
+
+
+def _strip_yaml_inline_comment(raw_line: str) -> tuple[str, bool]:
+    """剥离 YAML 单行中位于闭合单双引号外部的行内注释，并返回引号是否正常闭合。"""
+    in_single = False
+    in_double = False
+    escaped = False
+    at_token_start = True
+    seen_kv_colon = False
+    bracket_depth = 0
+    idx = 0
+    n_len = len(raw_line)
+    while idx < n_len:
+        ch = raw_line[idx]
+        if escaped:
+            escaped = False
+            idx += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            idx += 1
+            continue
+        if in_single:
+            if ch == "'":
+                if idx + 1 < n_len and raw_line[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_single = False
+            idx += 1
+            continue
+        if ch in (" ", "\t"):
+            idx += 1
+            continue
+        if ch == "#" and (idx == 0 or raw_line[idx - 1] in (" ", "\t")):
+            return raw_line[:idx].rstrip(" \t"), True
+        if at_token_start and ch in ('"', "'"):
+            if ch == '"':
+                in_double = True
+            else:
+                in_single = True
+            at_token_start = False
+            idx += 1
+            continue
+        if at_token_start and ch == "[":
+            bracket_depth += 1
+            idx += 1
+            continue
+        if bracket_depth > 0 and ch == "]":
+            bracket_depth -= 1
+            at_token_start = False
+            idx += 1
+            continue
+        if bracket_depth > 0 and ch == ",":
+            at_token_start = True
+            idx += 1
+            continue
+        if (
+            not seen_kv_colon
+            and bracket_depth == 0
+            and ch == ":"
+            and (idx + 1 == n_len or raw_line[idx + 1] in (" ", "\t"))
+        ):
+            seen_kv_colon = True
+            at_token_start = True
+            idx += 1
+            continue
+        at_token_start = False
+        idx += 1
+    if in_single or in_double or escaped:
+        return raw_line.rstrip(" \t"), False
+    return raw_line.rstrip(" \t"), True
+
+
 def _check_readonly_cards_contracts(
     client: str,
     plat: str,
@@ -649,31 +855,262 @@ def _check_readonly_cards_contracts(
 
         elif client == "claude":
             fm, _ = _split_frontmatter_and_body(ctxt)
-            m_dis = re.search(r"(?m)^disallowedTools:\s*(.+)$", fm)
-            dis_set = (
-                {tok.strip().strip("\"'[]") for tok in m_dis.group(1).split(",") if tok.strip()}
-                if m_dis
-                else set()
-            )
+            cl_kv: dict[str, str] = {}
+            dup_cl_keys: list[str] = []
+            bad_cl_lines = _has_forbidden_yaml_char(fm)
+            for raw_ln in fm.split("\n"):
+                clean_ln, quotes_ok = _strip_yaml_inline_comment(raw_ln)
+                if not quotes_ok:
+                    bad_cl_lines = True
+                    continue
+                if not clean_ln.strip(" \t"):
+                    continue
+                if clean_ln[0] in (" ", "\t"):
+                    bad_cl_lines = True
+                    continue
+                m_top = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t]+(.+?)[ \t]*$", clean_ln)
+                if not m_top:
+                    bad_cl_lines = True
+                    continue
+                k_top, v_top = m_top.group(1), m_top.group(2)
+                if not (k_top in ("tools", "disallowedTools") and v_top.startswith("[") and v_top.endswith("]")):
+                    if _is_invalid_yaml_scalar(v_top):
+                        bad_cl_lines = True
+                if k_top in cl_kv:
+                    dup_cl_keys.append(k_top)
+                cl_kv[k_top] = v_top
+            if bad_cl_lines:
+                issues.append(f"Claude 卡片 frontmatter 存在非法缩进、空值或未闭合引号 ({plat}/{mode_tag}/{crel})")
+            if dup_cl_keys:
+                issues.append(
+                    f"Claude 卡片 frontmatter 存在重复顶层键 {sorted(set(dup_cl_keys))} ({plat}/{mode_tag}/{crel})"
+                )
+
+            def _parse_claude_tools(raw_val: str) -> tuple[set[str], bool]:
+                s_raw = raw_val.strip(" \t")
+                if not s_raw:
+                    return set(), False
+                if s_raw.startswith("[") and s_raw.endswith("]"):
+                    inner = s_raw[1:-1].strip(" \t")
+                    if not inner or "[" in inner or "]" in inner:
+                        return set(), False
+                    raw_tokens = inner.split(",")
+                    allow_quoted_item = True
+                else:
+                    if s_raw[0] in ('"', "'") or s_raw[-1] in ('"', "'") or "[" in s_raw or "]" in s_raw:
+                        return set(), False
+                    raw_tokens = s_raw.split(",")
+                    allow_quoted_item = False
+                parsed: set[str] = set()
+                for raw_tok in raw_tokens:
+                    tok = raw_tok.strip(" \t")
+                    if not tok:
+                        return set(), False
+                    if tok[0] in ('"', "'") or tok[-1] in ('"', "'"):
+                        if not allow_quoted_item:
+                            return set(), False
+                        dec = (
+                            _decode_yaml_double_quoted(tok)
+                            if tok[0] == '"'
+                            else (_decode_yaml_single_quoted(tok) if tok[0] == "'" else None)
+                        )
+                        if dec is None:
+                            return set(), False
+                        tok = dec
+                    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", tok):
+                        return set(), False
+                    parsed.add(tok)
+                return parsed, bool(parsed)
+
+            dis_set, dis_ok = _parse_claude_tools(cl_kv.get("disallowedTools", ""))
             missing_dis = sorted(CLAUDE_REQUIRED_DISALLOWED_TOOLS - dis_set)
-            if missing_dis:
-                issues.append(f"Claude 卡片 disallowedTools 缺少禁用项 {missing_dis} ({plat}/{mode_tag}/{crel})")
-            if not re.search(r"(?m)^maxTurns:\s*35\s*$", fm):
+            if not dis_ok or missing_dis:
+                issues.append(f"Claude 卡片 disallowedTools 格式非法或缺少禁用项 {missing_dis} ({plat}/{mode_tag}/{crel})")
+            if "tools" not in cl_kv:
+                issues.append(f"Claude 卡片必须显式声明 tools 受控白名单 ({plat}/{mode_tag}/{crel})")
+            else:
+                tool_set, tools_ok = _parse_claude_tools(cl_kv["tools"])
+                extra_tools = sorted(tool_set - CLAUDE_ALLOWED_READONLY_TOOLS)
+                if not tools_ok or not tool_set or extra_tools:
+                    issues.append(
+                        f"Claude 只读卡片 tools 格式非法或含未授权工具 {extra_tools} ({plat}/{mode_tag}/{crel})"
+                    )
+            extra_cl_top = sorted(set(cl_kv) - CLAUDE_ALLOWED_TOP_KEYS)
+            if extra_cl_top:
+                issues.append(f"Claude 卡片 frontmatter 含未授权顶层键 {extra_cl_top} ({plat}/{mode_tag}/{crel})")
+            raw_nm = cl_kv.get("name", "").strip(" \t")
+            unq_nm = _unquote_yaml_atom(raw_nm)
+            if "name" not in cl_kv or not unq_nm or unq_nm != unq_nm.strip() or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", unq_nm):
+                issues.append(f"Claude 卡片必须声明合法非空顶层 name ({plat}/{mode_tag}/{crel})")
+            if "description" in cl_kv and _unquote_yaml_atom(cl_kv["description"]).strip(" \t") == "":
+                issues.append(f"Claude 卡片顶层 description 不得为空 ({plat}/{mode_tag}/{crel})")
+            if "model" in cl_kv:
+                unq_md = _unquote_yaml_atom(cl_kv["model"])
+                if not unq_md or unq_md != unq_md.strip():
+                    issues.append(f"Claude 卡片顶层 model 不得为空或含首尾空白 ({plat}/{mode_tag}/{crel})")
+            if cl_kv.get("maxTurns", "").strip(" \t") != "35":
                 issues.append(f"Claude 卡片 maxTurns 必须为 35 ({plat}/{mode_tag}/{crel})")
+            raw_pm = cl_kv.get("permissionMode", "").strip(" \t")
+            if not raw_pm or _unquote_yaml_atom(raw_pm) != "dontAsk":
+                issues.append(f"Claude 卡片必须显式声明 permissionMode: dontAsk ({plat}/{mode_tag}/{crel})")
+            if "omitClaudeMd" in cl_kv and cl_kv["omitClaudeMd"].strip(" \t") not in ("true", "false"):
+                issues.append(f"Claude 卡片 omitClaudeMd 必须为布尔字面量 ({plat}/{mode_tag}/{crel})")
+            if stem == "readonly-clean" and cl_kv.get("omitClaudeMd", "").strip(" \t") != "true":
+                issues.append(f"Claude readonly-clean.md 须声明 omitClaudeMd: true ({plat}/{mode_tag})")
 
         elif client == "opencode":
             fm, _ = _split_frontmatter_and_body(ctxt)
-            if re.search(r"(?m)^permissions\s*:", fm):
+            top_keys_seen: set[str] = set()
+            top_raw_kv: dict[str, str] = {}
+            dup_top_keys: set[str] = set()
+            perm_order: list[str] = []
+            perm_vals: dict[str, list[str]] = {}
+            read_items: list[tuple[int, str, str]] = []
+            in_perm = False
+            sub_map_key: str | None = None
+            legacy_oc_array = False
+            bad_oc_syntax = _has_forbidden_yaml_char(fm)
+            for lno, raw_ln in enumerate(fm.split("\n")):
+                clean_ln, quotes_ok = _strip_yaml_inline_comment(raw_ln)
+                if not quotes_ok:
+                    bad_oc_syntax = True
+                    continue
+                if not clean_ln.strip(" \t"):
+                    continue
+                if re.match(r"^[ \t]*-[ \t]+(?:action|resource|effect)[ \t]*:", clean_ln):
+                    legacy_oc_array = True
+                if "\t" in clean_ln[: len(clean_ln) - len(clean_ln.lstrip(" \t"))]:
+                    bad_oc_syntax = True
+                    continue
+                indent = len(clean_ln) - len(clean_ln.lstrip(" "))
+                stripped = clean_ln.strip(" \t")
+                m_kv = re.match(
+                    r'^("(?:\\.|[^"\\])*"|\'(?:\'\'|[^\'])*\'|(?![-?:](?:[ \t]|$))[^:# \t"\',\[\]{}&*!|>%@`](?:[^:#]|:(?![ \t]|$)|(?<![ \t])#)*?)[ \t]*:(?:$|[ \t]+(.*?)[ \t]*$)',
+                    stripped,
+                )
+                if m_kv:
+                    raw_k = m_kv.group(1).strip(" \t")
+                    unq_k = _unquote_yaml_atom(raw_k)
+                    if (raw_k.startswith(('"', "'")) and _is_invalid_yaml_scalar(raw_k)) or not unq_k.strip(" \t") or unq_k != unq_k.strip():
+                        bad_oc_syntax = True
+                if indent == 0:
+                    if not m_kv:
+                        bad_oc_syntax = True
+                        in_perm = False
+                        sub_map_key = None
+                        continue
+                    tk = _unquote_yaml_atom(m_kv.group(1))
+                    raw_tv = (m_kv.group(2) or "").strip(" \t")
+                    if _is_invalid_yaml_scalar(raw_tv):
+                        bad_oc_syntax = True
+                    if tk in top_keys_seen:
+                        dup_top_keys.add(tk)
+                    top_keys_seen.add(tk)
+                    top_raw_kv[tk] = raw_tv
+                    if tk == "permission":
+                        if raw_tv != "":
+                            bad_oc_syntax = True
+                        in_perm = raw_tv == ""
+                    else:
+                        if raw_tv == "" or (tk == "hidden" and raw_tv not in ("true", "false")):
+                            bad_oc_syntax = True
+                        in_perm = False
+                    sub_map_key = None
+                    continue
+                if not in_perm:
+                    bad_oc_syntax = True
+                    continue
+                if indent == 2 and m_kv:
+                    raw_v = (m_kv.group(2) or "").strip(" \t")
+                    if _is_invalid_yaml_scalar(raw_v):
+                        bad_oc_syntax = True
+                    k, v = _unquote_yaml_atom(m_kv.group(1)), _unquote_yaml_atom(raw_v)
+                    perm_order.append(k)
+                    if raw_v == "":
+                        if k != "read":
+                            bad_oc_syntax = True
+                        sub_map_key = k
+                    else:
+                        sub_map_key = None
+                        perm_vals.setdefault(k, []).append(v)
+                elif indent == 4 and sub_map_key == "read" and m_kv:
+                    raw_v = (m_kv.group(2) or "").strip(" \t")
+                    if raw_v == "" or _is_invalid_yaml_scalar(raw_v):
+                        bad_oc_syntax = True
+                    k, v = _unquote_yaml_atom(m_kv.group(1)), _unquote_yaml_atom(raw_v)
+                    if v == "":
+                        bad_oc_syntax = True
+                    read_items.append((lno, k, v))
+                else:
+                    bad_oc_syntax = True
+                    sub_map_key = None
+
+            if "permissions" in top_keys_seen:
                 issues.append(f"OpenCode 卡片禁止使用已废弃键 permissions，须使用 permission 对象 ({plat}/{mode_tag}/{crel})")
-            if not re.search(r"(?m)^permission\s*:", fm):
+            if "permission" not in top_keys_seen:
                 issues.append(f"OpenCode 卡片缺少 permission 权限对象声明 ({plat}/{mode_tag}/{crel})")
-            if re.search(r"(?m)^\s*-\s*action\s*:", fm) or ("resource:" in fm and "effect:" in fm):
+            if legacy_oc_array:
                 issues.append(f"OpenCode 卡片禁止使用旧版 action/resource/effect 数组结构 ({plat}/{mode_tag}/{crel})")
-            for sec_pat in ("*.env*", "*.pem", "*.key"):
-                if sec_pat not in fm:
-                    issues.append(f"OpenCode 卡片缺少敏感文件拦截规则 {sec_pat} ({plat}/{mode_tag}/{crel})")
-            if stem == "readonly-clean" and not re.search(r'(?m)^\s*"?skill"?\s*:\s*"?deny"?\s*$', fm):
-                issues.append(f"OpenCode readonly-clean.md 必须在 permission 对象中拒绝 skill ({plat}/{mode_tag})")
+            if bad_oc_syntax:
+                issues.append(f"OpenCode 卡片 frontmatter 或 permission 缩进结构非法 ({plat}/{mode_tag}/{crel})")
+            if dup_top_keys:
+                issues.append(
+                    f"OpenCode 卡片 frontmatter 存在重复顶层键 {sorted(dup_top_keys)} ({plat}/{mode_tag}/{crel})"
+                )
+            extra_oc_top = sorted(top_keys_seen - OPENCODE_ALLOWED_TOP_KEYS)
+            if extra_oc_top:
+                issues.append(
+                    f"OpenCode 卡片 frontmatter 含未授权顶层键 {extra_oc_top} ({plat}/{mode_tag}/{crel})"
+                )
+            if "mode" not in top_raw_kv or _unquote_yaml_atom(top_raw_kv["mode"]) not in ("all", "subagent", "primary"):
+                issues.append(f"OpenCode 卡片必须声明合法顶层 mode ({plat}/{mode_tag}/{crel})")
+            if "description" not in top_raw_kv or _unquote_yaml_atom(top_raw_kv["description"]).strip(" \t") == "":
+                issues.append(f"OpenCode 卡片必须声明非空顶层 description ({plat}/{mode_tag}/{crel})")
+            if "name" in top_raw_kv and _unquote_yaml_atom(top_raw_kv["name"]) != stem:
+                issues.append(f"OpenCode 卡片顶层 name 须与文件名 {stem} 一致 ({plat}/{mode_tag}/{crel})")
+            if stem == "readonly-clean" and top_raw_kv.get("hidden") != "true":
+                issues.append(f"OpenCode readonly-clean.md 须声明 hidden: true ({plat}/{mode_tag})")
+
+            expected_perm_keys = {"*", "read", "grep", "glob", "edit", "bash", "webfetch", "task", "skill"}
+            if len(perm_order) != len(set(perm_order)):
+                issues.append(f"OpenCode 只读卡片 permission 存在重复键 ({plat}/{mode_tag}/{crel})")
+            if set(perm_order) != expected_perm_keys:
+                issues.append(
+                    f"OpenCode 只读卡片 permission 键集合必须严格匹配受控白名单: actual={sorted(set(perm_order))} ({plat}/{mode_tag}/{crel})"
+                )
+            if not perm_order or perm_order[0] != "*" or perm_vals.get("*") != ["deny"]:
+                issues.append(f'OpenCode 只读卡片 permission 首项必须为 "*": deny ({plat}/{mode_tag}/{crel})')
+            for deny_tool in ("grep", "edit", "bash", "webfetch", "task"):
+                if perm_vals.get(deny_tool) != ["deny"]:
+                    issues.append(f"OpenCode 只读卡片必须在 permission 对象中显式拒绝 {deny_tool} ({plat}/{mode_tag}/{crel})")
+            if perm_vals.get("glob") != ["allow"]:
+                issues.append(f"OpenCode 只读卡片必须在 permission 对象中显式声明 glob: allow ({plat}/{mode_tag}/{crel})")
+            expected_skill = ["deny"] if stem == "readonly-clean" else ["allow"]
+            if perm_vals.get("skill") != expected_skill:
+                issues.append(
+                    f"OpenCode {stem}.md 必须在 permission 对象中声明 skill: {expected_skill[0]} ({plat}/{mode_tag}/{crel})"
+                )
+
+            read_keys = [k for _, k, _ in read_items]
+            if len(read_keys) != len(set(read_keys)):
+                issues.append(f"OpenCode 卡片 read 块存在重复键 ({plat}/{mode_tag}/{crel})")
+            if not read_items or read_items[0][1] != "*" or read_items[0][2] != "allow":
+                issues.append(f'OpenCode 卡片 read 块首项须为 "*": allow ({plat}/{mode_tag}/{crel})')
+                star_idx: int | None = None
+            else:
+                star_idx = read_items[0][0]
+            for sec_pat in ("*.env", "*.env.*", "*.env*", "*.pem", "*.key", "*.vtk", "*.cgns", "*.h5"):
+                pat_entries = [(i, v) for i, k, v in read_items if k == sec_pat]
+                if len(pat_entries) != 1 or pat_entries[0][1] != "deny":
+                    issues.append(f"OpenCode 卡片缺少敏感或巨型文件拦截规则 {sec_pat}: deny ({plat}/{mode_tag}/{crel})")
+                elif star_idx is not None and pat_entries[0][0] <= star_idx:
+                    issues.append(f'OpenCode 卡片 read 块中 "*": allow 须严格位于 {sec_pat}: deny 之前 ({plat}/{mode_tag}/{crel})')
+            for idx_pos, (_, rk, rv) in enumerate(read_items):
+                if idx_pos == 0 and rk == "*" and rv == "allow":
+                    continue
+                if rv == "deny" or (rk == "*.env.example" and rv == "allow"):
+                    continue
+                issues.append(f"OpenCode 卡片 read 块存在未授权放行或非拒绝项 {rk}: {rv} ({plat}/{mode_tag}/{crel})")
 
     return issues
 

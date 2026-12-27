@@ -19,7 +19,7 @@ import tempfile
 import tomllib
 import unittest
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -808,7 +808,10 @@ class TestL3MetaInstall(unittest.TestCase):
             self.assertEqual(cc_db.stat().st_mtime_ns, db_mtime)
             tok_sk = "sk-proj-" + ("A" * 28)
             fake_proc = subprocess.CompletedProcess(["wsl"], 1, stdout="", stderr=f"failed with {tok_sk}")
-            with mock.patch.object(install_mod.subprocess, "run", return_value=fake_proc):
+            with (
+                mock.patch.object(install_mod.probe, "safe_which", return_value=r"C:\Windows\System32\wsl.exe"),
+                mock.patch.object(install_mod.subprocess, "run", return_value=fake_proc),
+            ):
                 casc = install_mod._run_wsl_cascade(["--audit-upgrade", "--local-only"])
             self.assertFalse(casc["ok"])
             self.assertNotIn(tok_sk, casc["error"])
@@ -954,6 +957,113 @@ class TestL3MetaInstall(unittest.TestCase):
             deploy.apply_plan(long_plan, sandbox=True)
             self.assertTrue(deploy.audit_upgrade(REPO_ROOT, long_t, clients=["dsh"], runtime_only=True, no_zotero=True)["summary"]["all_aligned"])
             deploy.uninstall_clients(REPO_ROOT, long_t, clients=["dsh"])
+
+    def test_t1_b1_4_opencode_grep_denied_and_wsl_cwd_hijack_blocked(self) -> None:
+        oc_cards = render.render_agent_cards(REPO_ROOT / "template/_shared/agents_spec.json", "opencode")
+        expected_cards = ("readonly-auditor.md", "readonly-collaborator.md", "readonly-reader.md", "readonly-clean.md")
+        self.assertEqual(set(oc_cards.keys()), set(expected_cards))
+        for card in expected_cards:
+            with self.subTest(case="opencode_grep_deny", card=card):
+                fm, _ = charter_check._split_frontmatter_and_body(oc_cards[card])
+                m_perm = re.search(r"(?m)^permission:\n((?:  .+\n?)+)", fm)
+                self.assertIsNotNone(m_perm)
+                perm_block = m_perm.group(1) if m_perm else ""
+                self.assertRegex(perm_block, r'(?m)^  "?glob"?:\s*"?allow"?\s*$')
+                m_read = re.search(r'(?m)^  "?read"?:\n((?:    .+\n?)+)', perm_block)
+                self.assertIsNotNone(m_read)
+                read_block = m_read.group(1) if m_read else ""
+                self.assertNotIn("  grep:", read_block)
+                for pat in ("*.env*", "*.pem", "*.key"):
+                    self.assertRegex(read_block, rf'(?m)^    ["\']?{re.escape(pat)}["\']?:\s*"?deny"?\s*$')
+                self.assertRegex(perm_block, r'(?m)^  "?grep"?:\s*"?deny"?\s*$')
+                self.assertNotRegex(perm_block, r'(?m)^  "?grep"?:\s*"?allow"?\s*$')
+        with self.subTest(case="should_cascade_wsl_blocks_cwd_hijack"):
+            args = install_mod.argparse.Namespace(local_only=False)
+            with (
+                mock.patch.object(install_mod.os, "name", "nt"),
+                mock.patch.object(install_mod.probe, "safe_which", return_value=None),
+                mock.patch.object(install_mod.shutil, "which", return_value=r"D:\fake_cwd\wsl.exe"),
+            ):
+                self.assertFalse(install_mod._should_cascade_wsl(args, sandbox=False))
+        sys_wsl = r"C:\Windows\System32\wsl.exe"
+        with self.subTest(case="run_wsl_cascade_uses_safe_abs_path"):
+            ok_proc = subprocess.CompletedProcess([sys_wsl], 0, stdout='{"ok": true}\n', stderr="")
+            with (
+                mock.patch.object(install_mod.probe, "safe_which", return_value=sys_wsl),
+                mock.patch.object(install_mod.subprocess, "run", return_value=ok_proc) as m_run,
+            ):
+                res = install_mod._run_wsl_cascade(["--audit-upgrade", "--local-only"])
+            self.assertTrue(res["ok"])
+            m_run.assert_called_once()
+            self.assertEqual(m_run.call_args.args[0][0], sys_wsl)
+            self.assertNotEqual(m_run.call_args.args[0][0], "wsl")
+        with self.subTest(case="run_wsl_cascade_aborts_when_safe_which_none"):
+            ok_proc = subprocess.CompletedProcess(["wsl"], 0, stdout='{"ok": true}\n', stderr="")
+            with (
+                mock.patch.object(install_mod.probe, "safe_which", return_value=None),
+                mock.patch.object(install_mod.subprocess, "run", return_value=ok_proc) as m_run,
+            ):
+                res_none = install_mod._run_wsl_cascade(["--audit-upgrade", "--local-only"])
+            self.assertFalse(res_none["ok"])
+            m_run.assert_not_called()
+        with self.subTest(case="probe_strips_rel_subdir_and_non_pathext"), tempfile.TemporaryDirectory() as tmp:
+            cwd_d, sys_d = Path(tmp).resolve() / "cwd", Path(tmp).resolve() / "sys32"
+            (cwd_d / "bin").mkdir(parents=True)
+            sys_d.mkdir()
+            (cwd_d / "bin" / "wsl.exe").write_bytes(b"MZ-DECOY")
+            (sys_d / "wsl").write_bytes(b"TEXT-NOT-PE")
+            bad_p = f".\\bin;bin;C:bin;{cwd_d / 'bin'};{sys_d}"
+            self.assertEqual(probe.scrubbed_path_entries(bad_p, cwd=cwd_d, is_windows=True), [str(sys_d)])
+            for pext in (None, ".;.EXE", "."):
+                self.assertIsNone(probe.safe_which("wsl", path=bad_p, pathext=pext, cwd=cwd_d, is_windows=True))
+            self.assertTrue(probe.is_resolved_in_cwd(r"bin\wsl.exe", cwd=cwd_d, is_windows=True) and probe.is_resolved_in_cwd(cwd_d / "bin" / "wsl.exe", cwd=cwd_d, is_windows=True))
+            _, _, w_cwd, w_sys = (cwd_d / "bin" / "ok.exe").write_bytes(b"B"), (sys_d / "ok.exe").write_bytes(b"G"), *((cwd_d, sys_d) if os.name == "nt" else (Path(r"D:\w"), Path(r"C:\Windows\System32")))
+            ext_p = f"\\\\?\\{w_cwd}\\aux.bin;\\\\.\\{w_cwd}\\bin;//?/{str(w_cwd).replace('\\', '/')}/aux.bin;//./{str(w_cwd).replace('\\', '/')}/bin;\\??\\{w_cwd}\\bin;\\GLOBAL??\\{w_cwd}\\bin;\\DosDevices\\{w_cwd}\\bin;\\\\??\\{w_cwd}\\bin;\\\\GLOBAL??\\{w_cwd}\\bin;\\\\DosDevices\\{w_cwd}\\bin;\\\\??\\{w_sys};\\??\\{w_sys}"
+            self.assertEqual(probe.sanitize_windows_search_dirs(ext_p, cwd=w_cwd, is_windows=True), [str(w_sys)])
+            self.assertTrue(probe.is_resolved_in_cwd(f"\\\\?\\{w_cwd}\\aux.bin\\wsl.exe", cwd=w_cwd, is_windows=True) and probe.is_resolved_in_cwd(f"\\\\.\\{w_cwd}\\bin\\wsl.exe", cwd=w_cwd, is_windows=True) and probe.is_resolved_in_cwd(f"\\??\\{w_cwd}\\bin\\wsl.exe", cwd=w_cwd, is_windows=True) and probe.is_resolved_in_cwd(f"\\\\??\\{w_cwd}\\bin\\wsl.exe", cwd=w_cwd, is_windows=True) and not probe.is_resolved_in_cwd(f"\\??\\{w_sys}\\wsl.exe", cwd=w_cwd, is_windows=True) and not probe.is_resolved_in_cwd(f"\\\\??\\{w_sys}\\wsl.exe", cwd=w_cwd, is_windows=True) and probe.safe_which("ok", path=f"{cwd_d / 'bin'}{os.pathsep if os.name != 'nt' else ';'}{sys_d}", pathext=".EXE", cwd=cwd_d, is_windows=True) == str(sys_d / "ok.exe") and (os.name != "nt" or probe.safe_which("ok", path=f"\\\\??\\{cwd_d}\\bin;\\??\\{cwd_d}\\bin;\\\\??\\{sys_d}", pathext=".EXE", cwd=cwd_d, is_windows=True) == str(sys_d / "ok.exe")))
+            p_dw, p_unc_w, p_ccwd, p_unc_sh, p_wk, p_root = Path(r"D:\w"), Path(r"\\srv\sh\w"), Path(r"C:\cwd"), Path(r"\\server\share"), (Path("/work") if os.name != "nt" else PurePosixPath("/work")), (Path("/") if os.name != "nt" else PurePosixPath("/"))
+            with mock.patch.object(probe.os, "name", "posix"), mock.patch.object(probe.os, "pathsep", ":"), mock.patch.object(probe, "Path", type(cwd_d)), mock.patch.object(probe.os.path, "abspath", side_effect=lambda s, _ab=os.path.abspath: "/" if s in ("/", "\\") else _ab(s)):
+                self.assertEqual((probe.sanitize_windows_search_dirs(r"\\?\D:\w\aux.bin;\\.\D:\w\bin;\\?\Global\D:\w\bin;\\.\Global\Global\D:\w\bin;\\?\GLOBALROOT\??\D:\w\bin;\??\D:\w\bin;\GLOBAL??\D:\w\bin;\DosDevices\D:\w\bin;\\??\D:\w\bin;\\GLOBAL??\D:\w\bin;\\DosDevices\D:\w\bin;\\??\C:\Windows\System32;\??\C:\Windows\System32", cwd=p_dw, is_windows=True), probe.sanitize_windows_search_dirs(r"\\?\UNC\srv\sh\w\aux.bin;\\?\Global\UNC\srv\sh\w\bin;\\?\GLOBALROOT\GLOBAL??\UNC\srv\sh\w\bin;\??\UNC\srv\sh\w\bin;\\??\UNC\srv\sh\w\bin;\\GLOBAL??\UNC\srv\sh\w\bin;\\DosDevices\UNC\srv\sh\w\bin;\\.\UNC\srv\sh\bin", cwd=p_unc_w, is_windows=True), probe.sanitize_windows_search_dirs("/tools;\\\\.\\UNC\\srv\\sh\\bin", cwd=Path("//srv/sh/w"), is_windows=True), probe.sanitize_windows_search_dirs("/DosDevices/C:bin", cwd=p_wk, is_windows=True)), ([r"C:\Windows\System32"], [r"\\srv\sh\bin"], [r"\\srv\sh\bin"], []))
+                self.assertEqual((probe.sanitize_windows_search_dirs(r"\\srv\sh\bin", cwd=p_root, is_windows=True), not probe.is_resolved_in_cwd(r"\\srv\sh\bin\wsl.exe", cwd=p_root, is_windows=True)), ([r"\\srv\sh\bin"], True))
+                self.assertTrue(probe.is_resolved_in_cwd(r"\\?\GLOBALROOT\??\C:\cwd\wsl.exe", cwd=p_ccwd, is_windows=True) and probe.is_resolved_in_cwd(r"\\?\GLOBALROOT\GLOBAL??\UNC\server\share\wsl.exe", cwd=p_unc_sh, is_windows=True) and probe.is_resolved_in_cwd(r"\??\C:\cwd\wsl.exe", cwd=p_ccwd, is_windows=True) and probe.is_resolved_in_cwd(r"\\??\C:\cwd\wsl.exe", cwd=p_ccwd, is_windows=True) and probe.is_resolved_in_cwd(r"\\GLOBAL??\C:\cwd\wsl.exe", cwd=p_ccwd, is_windows=True) and probe.is_resolved_in_cwd(r"\\DosDevices\C:\cwd\wsl.exe", cwd=p_ccwd, is_windows=True) and probe.is_resolved_in_cwd(r"\\DosDevices\UNC\server\share\wsl.exe", cwd=p_unc_sh, is_windows=True) and not probe.is_resolved_in_cwd(r"\??\C:\Windows\System32\wsl.exe", cwd=p_dw, is_windows=True) and not probe.is_resolved_in_cwd(r"\\??\C:\Windows\System32\wsl.exe", cwd=p_dw, is_windows=True))
+        with self.subTest(case="evolve_scan_wsl_peer_uses_safe_which"):
+            ok_wsl = subprocess.CompletedProcess([sys_wsl], 0, stdout='{"environments":[{"system":"wsl","ok":true}]}\n', stderr="")
+            with mock.patch.object(evolve.os, "name", "nt"), mock.patch.object(evolve.shutil, "which", return_value=r"D:\cwd\wsl.exe"), mock.patch.object(evolve.subprocess, "run", return_value=ok_wsl) as m_ew:
+                with mock.patch.object(evolve.probe, "safe_which", return_value=None):
+                    self.assertIsNone(evolve._scan_wsl_peer(REPO_ROOT, app="codex", runtime_only=True, no_zotero=True))
+                with mock.patch.object(evolve.probe, "safe_which", return_value=sys_wsl):
+                    self.assertIsNotNone(evolve._scan_wsl_peer(REPO_ROOT, app="codex", runtime_only=True, no_zotero=True))
+                    self.assertEqual(m_ew.call_args.args[0][0], sys_wsl)
+        with self.subTest(case="charter_cards_order_and_omit_claudemd"):
+            oc_map = {f"agents/{k}": v.encode("utf-8") for k, v in oc_cards.items()}
+            aud = oc_cards["readonly-auditor.md"]
+            oc_muts = (
+                aud.replace('    "*": allow\n', "").replace('    "*.env*": deny\n', '    "*.env*": deny\n    "*": allow\n'), aud.replace('"*.env*": deny', '"*.env*": allow'),
+                aud.replace("  bash: deny", "  bash: allow"), aud.replace('    "*.vtk": deny\n', ""), aud.replace('  "*": deny\n', ""),
+                aud.replace('  "*": deny\n', "").replace("  skill: allow\n", '  skill: allow\n  "*": deny\n'), aud.replace("  skill: allow\n", "  skill: allow\n  websearch: allow\n"),
+                aud.replace("  skill: allow\n", "  skill: allow\n  glob: allow\n"), aud.replace("  skill: allow\n", "  skill: deny\n"), aud.replace('    "*.pem": deny\n', '    "*.pem": deny\n    "*.pem": deny\n'),
+                aud.replace('    "*.env.example": allow\n', '    "*.env.example": allow\n    "sample.key": allow\n'), aud.replace('    "*.env.example": allow\n', '    "*.env.example": allow\n    report#1: allow\n'), aud.replace('    "*.env.example": allow\n', '    "*.env.example": allow\n    "**": allow\n'),
+                re.sub(r"(?m)^description: .+$", 'description:unauth: "1"', aud), aud.replace("  grep: deny", "  grep:deny"), aud.replace("  grep: deny", '  grep: " deny "'), aud.replace('    "*": allow\n', '    "*": allow # \u2028').replace('\n    "*.env', '\u2028    "*.env'), aud.replace("  grep: deny", "  grep:\u00a0deny"), aud.replace("  grep: deny", "  grep: \u00a0deny"), aud.replace("  grep: deny", "  grep: \u3000deny"), aud.replace("  grep: deny", "  grep: \x1fdeny"),
+                aud.replace("mode: all", "mode: all # \x80"), aud.replace("mode: all", "mode: all # \ufeff"), aud.replace('description: "', 'description: "\u200b'), aud.replace("mode: all\n", ""), aud.replace("mode: all", 'mode: " all "'), aud.replace("mode: all", 'mode: ""'), re.sub(r"(?m)^description: .+\n", "", aud), re.sub(r"(?m)^description: .+$", 'description: "  "', aud), aud.replace("mode: all\n", 'name: " readonly-auditor "\nmode: all\n'), aud.replace("mode: all\n", "name: wrong\nmode: all\n"),
+                *(re.sub(r"(?m)^description: .+$", lambda _, v=v: f"description: {v}", aud) for v in (r'"ro\u200b"', r'"ro\u202e"', r'"ro\x1f"', r'"ro\u00a0"', r'"ro\_"', r'"ro\L"', r'"ro\q"', r'"ro\n2"', r'"\u0020"', r'"\ "', r'"\t"', "|-", ">", "~", "-", "- x", "?", "null", "[]", "{}")), aud.replace("mode: all", r'"mode\u200b": all'), aud.replace("mode: all", r'"mode\q": all'), aud.replace("  grep: deny", r'  "grep\u200b": deny'),
+            )
+            for idx, mut in enumerate((*oc_muts, aud.replace("mode: all\n", 'mode: all\ntools: "bash"\n'))):
+                self.assertTrue(charter_check._check_readonly_cards_contracts("opencode", "posix", "full", {**oc_map, "agents/readonly-auditor.md": mut.encode("utf-8")}), f"oc_mut[{idx}]")
+            self.assertEqual(charter_check._check_readonly_cards_contracts("opencode", "posix", "full", {**oc_map, "agents/readonly-auditor.md": aud.replace("mode: all\n", "name: readonly-auditor\nmode: all\n").encode("utf-8")}), [])
+            self.assertEqual([charter_check._check_readonly_cards_contracts("opencode", "posix", "full", {**oc_map, "agents/readonly-auditor.md": m.encode("utf-8")}) for m in (aud.replace("permission:\n", '"permission":\n'), aud.replace("permission:\n", '"\\x70ermission":\n'), re.sub(r"(?m)^description: .+$", 'description: "checks resource: x and effect: y"', aud), re.sub(r"(?m)^description: .+$", "description: Readonly agent don't ask # note", aud), re.sub(r"(?m)^description: .+$", "description: Readonly C# agent don't#1 # note", aud), re.sub(r"(?m)^description: .+$", "description: 'Readonly don''t # literal'", aud), re.sub(r"(?m)^description: .+$", "description: Release:'24 # note", aud), aud.replace('    "*.env.example": allow\n', '    "*.env.example": allow\n    report#1: deny\n'), aud.replace('    "*.env.example": allow\n', '    "*.env.example": allow\n    -resource: deny\n'), re.sub(r"(?m)^description: .+$", "description: -v:'24 # note", aud), re.sub(r"(?m)^description: .+$", "description: ~note # note", aud))], [[], [], [], [], [], [], [], [], [], [], []])
+            self.assertTrue(any("禁止使用已废弃键 permissions" in x for x in charter_check._check_readonly_cards_contracts("opencode", "posix", "full", {**oc_map, "agents/readonly-auditor.md": aud.replace("permission:\n", '"permissions":\n').encode("utf-8")})) and any("action/resource/effect" in x for x in charter_check._check_readonly_cards_contracts("opencode", "posix", "full", {**oc_map, "agents/readonly-auditor.md": aud.replace("permission:\n", "permission:\n  - resource: x\n").encode("utf-8")})))
+            for c_mut in (oc_cards["readonly-clean.md"].replace("hidden: true\n", ""), oc_cards["readonly-clean.md"].replace("hidden: true", 'hidden: "true"')):
+                self.assertTrue(charter_check._check_readonly_cards_contracts("opencode", "posix", "full", {**oc_map, "agents/readonly-clean.md": c_mut.encode("utf-8")}))
+            cl_map = {f"agents/{k}": v.encode("utf-8") for k, v in render.render_agent_cards(REPO_ROOT / "template/_shared/agents_spec.json", "claude").items()}
+            cl_clean = cl_map["agents/readonly-clean.md"].decode("utf-8")
+            cl_extra = (cl_clean.replace("tools: Read, Grep, Glob", "tools: Read, Grep, Glob,#,Skill"), cl_clean.replace("permissionMode: dontAsk", "permissionMode:dontAsk:#x"), re.sub(r"(?m)^disallowedTools: (.+)$", r'disallowedTools: "[\1]"', cl_clean), cl_clean.replace("tools: Read, Grep, Glob", "tools: '[Read, Grep, Glob]'"), cl_clean.replace("tools: Read, Grep, Glob\n", ""), cl_clean.replace("tools: Read, Grep, Glob", "tools: Read, ExtraTool"), cl_clean.replace("permissionMode: dontAsk\n", ""),
+                        re.sub(r"(?m)^disallowedTools: (.+)$", r"disallowedTools:\1, x: #x", cl_clean), cl_clean.replace("omitClaudeMd: true", "omitClaudeMd:true"), cl_clean.replace("omitClaudeMd: true", "omitClaudeMd:\u00a0true"), cl_clean.replace("permissionMode: dontAsk", "permissionMode: \u00a0dontAsk"), cl_clean.replace("name: readonly-clean\n", "name: readonly-clean # \u2028"), re.sub(r"(?m)^disallowedTools: (.+)$", lambda m: f'disallowedTools: [{", ".join(json.dumps(f" {x.strip()} " if x.strip() == "Bash" else x.strip()) for x in m.group(1).split(","))}]', cl_clean), re.sub(r"(?m)^disallowedTools: (.+)$", lambda m: f'disallowedTools: [{", ".join(json.dumps(x.strip()) for x in (*m.group(1).split(","), "x:"))}]', cl_clean),
+                        cl_clean.replace("name: readonly-clean", "name: readonly-clean # \x9f"), cl_clean.replace("name: readonly-clean", "name: readonly-clean # \ufeff"), cl_clean.replace("name: readonly-clean\n", ""), cl_clean.replace("name: readonly-clean", 'name: " readonly-clean "'), cl_clean.replace("name: readonly-clean", 'name: ""'),
+                        *(re.sub(r"(?m)^description: .+$", lambda _, v=v: f"description: {v}", cl_clean) for v in (r'"ro\u200b"', r'"\u0020"', r'"\ "', r'"\t"', "|-", ">", "~", "-", "- x", "?", "null", "[]", "{}")), *(cl_clean.replace("model: inherit", f"model: {v}") for v in (r'"inherit\u200b"', '""', r'"\u0020"', '" inherit "')), cl_clean.replace("model: inherit\n", "model: inherit\nextraKey: 1\n"), cl_clean.replace("tools: Read, Grep, Glob", r'tools: ["Read", "\x42ash"]'), re.sub(r"(?m)^description: .+$", "description: 'Readonly don''t unclosed", cl_clean))
+            for idx, cl_mut in enumerate((cl_clean.replace("omitClaudeMd: true\n", ""), cl_clean.replace("omitClaudeMd: true\n", "omitClaudeMd: true\nomitClaudeMd: false\n"), cl_clean.replace("omitClaudeMd: true\n", "omitClaudeMd: false\nomitClaudeMd: true\n"), cl_clean.replace("WebFetch, WebSearch", "WebFetch # comment, WebSearch"), cl_clean.replace("permissionMode: dontAsk", "permissionMode: acceptEdits"), cl_clean.replace("tools: Read, Grep, Glob", "tools: Read, Grep, Glob, Skill"), *cl_extra)):
+                self.assertTrue(charter_check._check_readonly_cards_contracts("claude", "posix", "full", {**cl_map, "agents/readonly-clean.md": cl_mut.encode("utf-8")}), f"cl_mut[{idx}]")
+            self.assertEqual([charter_check._check_readonly_cards_contracts("claude", "posix", "full", {**cl_map, "agents/readonly-clean.md": m.encode("utf-8")}) for m in (cl_clean.replace("tools: Read, Grep, Glob", r'tools: ["\x52ead", "Grep", "Glob"]'), cl_clean.replace("tools: Read, Grep, Glob", "tools: ['Read', 'Grep', 'Glob']"), re.sub(r"(?m)^description: .+$", "description: Readonly agent don't ask # note", cl_clean), re.sub(r"(?m)^description: .+$", "description: Readonly C# agent don't#1 # note", cl_clean), re.sub(r"(?m)^description: .+$", "description: 'Readonly don''t # literal'", cl_clean), re.sub(r"(?m)^description: .+$", "description: Release:'24 # note", cl_clean), re.sub(r"(?m)^description: .+$", "description: Readonly don't 'unclosed", cl_clean), re.sub(r"(?m)^description: .+$", "description: -v:'24 # note", cl_clean), re.sub(r"(?m)^description: .+$", "description: ~note # note", cl_clean))], [[], [], [], [], [], [], [], [], []])
+            self.assertTrue(charter_check._is_invalid_yaml_scalar("#lead") and charter_check._is_invalid_yaml_scalar("~") and charter_check._is_invalid_yaml_scalar("-") and charter_check._is_invalid_yaml_scalar("- x") and not charter_check._is_invalid_yaml_scalar("Readonly C# agent don't#1") and not charter_check._is_invalid_yaml_scalar("-v:'24") and not charter_check._is_invalid_yaml_scalar("~note"))
 
 if __name__ == "__main__":
     unittest.main()

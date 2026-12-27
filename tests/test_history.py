@@ -735,5 +735,158 @@ class TestStatCacheScheduleXmlAndMultiClient(HistorySandboxTestCase):
         self.assertTrue(flat_status["local_index_ok"])
         self.assertEqual(flat_status["cloud_sync_status"], "unconfigured")
 
+    def test_t1_b1_2_private_key_finish_fence_and_schedule_isolation(self) -> None:
+        with self.subTest("c1_pgp_and_lowercase_private_key"):
+            pgp_full = "前缀\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGtestSecretBody\n-----END PGP PRIVATE KEY BLOCK-----\n后缀"
+            for out in (history_store.redact(pgp_full), history_core._safe_message(pgp_full, [])):
+                self.assertNotIn("PGP PRIVATE KEY", out)
+                self.assertNotIn("lQOYBGtestSecretBody", out)
+            for unclosed in ("-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc", "-----begin openssh private key-----\nabc"):
+                with self.assertRaisesRegex(ValueError, "^unsafe_text$"):
+                    history_store.redact(unclosed)
+                with self.assertRaisesRegex(ValueError, "^unsafe_text$"):
+                    history_core._safe_message(unclosed, [])
+            low_full = "-----begin rsa private key-----\nMIIEtestBody\n-----end rsa private key-----"
+            self.assertEqual(history_store.redact(low_full), "[REDACTED]")
+            self.assertEqual(history_core._safe_message(low_full, []), "[REDACTED]")
+            self.assertEqual(history_store.redact(f"{low_full}\n正文\n{low_full}"), "[REDACTED]\n正文\n[REDACTED]")
+            for bad_pk in ("-----BEGIN PGP PRIVATE KEY BLOCK-----\n-----END RSA PRIVATE KEY-----\nSEC", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nS1\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nS2\n-----END PGP PRIVATE KEY BLOCK-----", "----BEGIN PGP PRIVATE KEY BLOCK-----\nSEC", "---BEGIN RSA PRIVATE KEY---\nSEC", "BEGIN PGP PRIVATE KEY BLOCK---\nS", "-----BEGIN RSA PRIVATE KEY-----\nX\nBEGIN PGP PRIVATE KEY BLOCK---\nY\n-----END RSA PRIVATE KEY-----\nS", "-----BEGIN RSA PRIVATE KEY-----\nEND RSA PRIVATE KEY-----\n-----END RSA PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----\n---END RSA PRIVATE KEY-----\n-----END RSA PRIVATE KEY-----"):
+                for fn in (history_store.redact, lambda s: history_core._safe_message(s, [])):
+                    self.assertRaisesRegex(ValueError, "^unsafe_text$", fn, bad_pk)
+            self.assertEqual((history_core._safe_message("END PGP PRIVATE KEY BLOCK---\nS", []), "---" in history_store.redact(history_core._safe_message("Configure Private Key\n---", []))), ("[REDACTED]", False))
+
+        with self.subTest("c2_malformed_finish_arguments"):
+            broken_finish = {
+                "name": "finish",
+                "arguments": (
+                    '{"api_key": "custom_raw_secret_val_99", '
+                    '"result": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.sig_abc", '
+                    '"path": "C:/Users/alice/notes.md"'
+                ),
+            }
+            out_broken = history_core._extract_finish_text(broken_finish)
+            for secret in ("custom_raw_secret_val_99", "eyJhbGci", "C:/Users/alice"):
+                self.assertNotIn(secret, out_broken)
+            hidden_finish = {"name": "finish", "arguments": '{"hidden": true, "summary": "internal_secret_ leak'}
+            out_hidden = history_core._extract_finish_text(hidden_finish)
+            self.assertNotIn("internal_secret_", out_hidden)
+            self.assertEqual(out_hidden, "")
+            unclosed_quote_finish = {
+                "name": "finish",
+                "arguments": '{"result": "ok", "thinking": "internal_cot_88", "secret_key": "unclosed_tail_secret_77',
+            }
+            out_unclosed_q = history_core._extract_finish_text(unclosed_quote_finish)
+            self.assertNotIn("internal_cot_88", out_unclosed_q)
+            self.assertNotIn("unclosed_tail_secret_77", out_unclosed_q)
+            for valid_payload in (
+                json.dumps({"result": "C:/Users/alice/report.md"}),
+                json.dumps("C:/Users/alice/direct_str.md"),
+                json.dumps({"summary": "-----BEGIN PGP PRIVATE KEY BLOCK-----\nunclosed_body"}),
+            ):
+                out_valid = history_core._extract_finish_text({"name": "finish", "arguments": valid_payload})
+                self.assertNotIn("C:/Users/alice", out_valid)
+                self.assertNotIn("unclosed_body", out_valid)
+            for hid_arg in (
+                '{"visible": false, "summary": "INTERNAL_88', '{"visibility": "hidden", "summary": "INTERNAL_88',
+                '{"channel": "thinking", "summary": "INTERNAL_88', '{"isCompactSummary": true, "summary": "INTERNAL_88',
+                '{"hidden": 1, "summary": "INTERNAL_88',
+            ):
+                self.assertEqual(history_core._extract_finish_text({"name": "finish", "arguments": hid_arg}), "")
+            for ds_arg in ('{"thinking": "查 "var_x" 推理尾", "result": "ok"}', '{"api_key": \'raw_secret_tail\', "result": "ok"}'):
+                out_ds = history_core._extract_finish_text({"name": "finish", "arguments": ds_arg})
+                for leak in ("var_x", "推理尾", "raw_secret_tail"):
+                    self.assertNotIn(leak, out_ds)
+            for h2 in ('{\\"hidden\\": true, \\"x\\": 1', '{"\\u0076isible": fals', '{"hidden": tru', '{"visibility": "\\u0068idden"'):
+                self.assertEqual(history_core._extract_finish_text({"name": "finish", "arguments": h2}), "")
+            self.assertIn("hidden", history_core._extract_finish_text({"name": "finish", "arguments": '{"result": "\\"hidden\\":true'}))
+            self.assertNotIn("raw_sec_99", history_core._extract_finish_text({"name": "finish", "arguments": '{"result": "API_KEY=\\"raw_sec_99\\"", "x": 1'}))
+            for lock_arg in ('{\\"api_key\\": \\"LEAK_3A\\"}', '{"thinking":"a"]LEAK_3D"}', '{"thinking":"查 \\"x", "推理尾_99"'):
+                self.assertEqual(history_core._extract_finish_text({"name": "finish", "arguments": lock_arg}), "[REDACTED]")
+            for h3 in ('{"summary":"' + ("a" * 131100) + '","hidden":true', '{"metadata":{"hidden":true},"summary":"S"', '{"metadata":{"is_hidden":true},"summary":"S"', '{"meta":{"hidden":true},"summary":"S"', r'{"is\_\u0068idden":true,"summary":"S"', r'{"r":"SEC","visibility":"hidden\n', '{"summary":"A,"hidden":true}', "{'summary':'a\"b','hidden':true}", '{"summary":"SEC","p":{"a":"1},"hidden":true}', '{"hid\nden":true,"r":"SEC"}', '{"visible":0e0,"r":"SEC', '{"hidden":1e0,"r":"SEC', '{"thought":1.0,"r":"SEC', '{"summary":"A,"visible":0e0}', '{"summary":"SEC","hidden":"1.0', '{"summary":"SEC","visible":"0.0', '{"summary":"SEC","hidden":"1e0', '{"summary":"SEC","hidden":"1.', '{"summary":"SEC","visible":"-0.', '{"summary":"S","thought":"1.0"', '{"summary":"S","thought":"1.0', '{"summary":"S","hidden":0.' + ("0" * 62) + "1}", '{"is_hidden":1e400,"summary":"SEC"}', '{"summary":"S","hidden":1e-400', '{"summary":"S","hidden":"1e-400', '{"r":"A,"hidden":"tru}', '{"r":"S","p":[{"a":1},"hidden":true}', '{"r":"S","p":{"hidden":true]', '{"summary":"SEC","hidden":0.' + ("0" * 330) + "1}", '[{"summary":"SEC","hidden":1e-400}]', '{"metadata":{"hidden":1e-400},"summary":"SEC"'):
+                self.assertEqual(history_core._extract_finish_text({"name": "finish", "arguments": h3}), "")
+            self.assertEqual(("OK" in history_core._extract_finish_text({"name": "finish", "arguments": '{"summary":"OK","visible":1e-400}'}), "OK" in history_core._extract_finish_text({"name": "finish", "arguments": '{"summary":"OK","visible":0.' + ("0" * 330) + "1}"}), "SEC" in history_core._extract_finish_text({"name": "finish", "arguments": '{"a":{"r":"SEC","hidden":1e-400},"b":"OK"}'}), history_core._extract_finish_text({"name": "finish", "arguments": r'{"r":"s\k-12345678-Sec9 10.0.0.1-Sec9"}'})), (True, True, False, '{"r":"[REDACTED] [REDACTED]-Sec9"}'))
+            for lock2 in ('{"p":{"thinking":"x"} SEC"},"r":"ok"}', '{"p":{"hidden":tru,"thinking":"x"} SEC"}', '{"r":"ok","p":{"thinking":"a"},"k":"SEC"}}', 'x {"p":{"thinking":"a"}, SEC}', r'{"a\_\u006bey":"SEC"}', r'{"th\inking":"SEC"}', '{"summary":"A,"thinking":"COT_SEC"}', "{'a': 1}", '{"r":"ok","p":{"thinking":"a"}},{"x":"V"}', '["r":"V","p":{"thinking":"a"}]', '"r":"V"', ',{"r":"V"}', '{"sec\nret":"SEC"}', '{"r":"LEAK","secret_key":e99', '{"r":"LEAK","api_key":"bad\\x', '{"r":"V","x":1.e1', '{"r":"V","x":"bad\\x', '{"r":"SEC","x":1\uff12}', '{"r":"S","p":{"thinking":"x"]'):
+                self.assertEqual(history_core._extract_finish_text({"name": "finish", "arguments": lock2}), "[REDACTED]")
+            self.assertEqual([history_core._extract_finish_text({"name": "finish", "arguments": r'{"r":"D:\work\a \u0073k-12345678"}'}), *( "12345678" in history_core._extract_finish_text({"name": "finish", "arguments": a}) for a in (r'{"r":"D:\w\nsk-12345678"}', r'{"r":"10.0.0.1 s\k-12345678"}', r'{"api_key \u0073k-12345678":"x"') ), "Sec1" in history_core._extract_finish_text({"name": "finish", "arguments": json.dumps({"result": '10.0.0.1\nAPI_KEY="Sec1\\nSec2"'})[:-2]})], [r'{"r":"D:\\work\\a [REDACTED]"}', False, False, False, False])
+            out_dual = history_core._extract_finish_text({"name": "finish", "arguments": r'{"r":"10.0.0.1 API_KEY=\"Sec1\nSec2\" \u00'})
+            self.assertEqual([any(k in out_dual for k in ("10.0.0.1", "Sec1", "Sec2")), history_core._extract_finish_text({"name": "finish", "arguments": r'{"r":"D:\\proj\\notes \u00"}'}), history_core._extract_finish_text({"name": "finish", "arguments": r'{"r":"D:\\proj\\notes s\k-12345678"}'}), any("live_sec_999" in history_core._extract_finish_text({"name": "finish", "arguments": a}) for a in (r'{"result":"https://a.example?x=1\nBearer live_sec_999"}', r'{"result":"--token t1\nBearer live_sec_999"}', r'{"result":"https://a.example?x=1\nBearer live_sec_999"', r'{"result":"--token t1\nBearer live_sec_999"', r'{"result":"Bearer\nlive_sec_999"}'))], [False, r'{"r":"D:\\proj\\notes "}', r'{"r":"D:\\proj\\notes [REDACTED]"}', False])
+            self.assertEqual([any(k in history_core._extract_finish_text({"name": "finish", "arguments": a}) for a in (r'{"r":"10.0.0.1 API_KEY=\"Sec1\nSec2\""}', r'{"p":{"r":"API_KEY=\"Sec1\nSec2\""},"x":') for k in ("10.0.0.1", "Sec1", "Sec2")), "secret99" in history_core._extract_finish_text({"name": "finish", "arguments": r'{"r":"note sk-12345678\secret99"}'}), any(k in history_core._extract_finish_text({"name": "finish", "arguments": r'{"r":"a\sk-12345678 s\k-87654321"}'}) for k in ("12345678", "87654321"))], [False, False, False])
+            deep_fin: dict | list = {"r": "SEC"}
+            for _ in range(1500): deep_fin = {"a": [deep_fin]}
+            self.assertEqual([any("live_sec_999" in history_store.redact(s) for s in ('--token "unclosed\r--secret "live_sec_999""', 'API_KEY="unclosed\rSECRET="live_sec_999""')), history_core._extract_finish_text({"name": "finish", "arguments": '{"result":"Bearer\\n10.0.0.1-LiveSec999"}'}), any(w in history_core._extract_finish_text({"name": "finish", "arguments": a}) for a in ('{"result":"Bearer\\n10.0.0.1-LiveSec999","x":1}', r'{"result":"https://a.example?x=1\bBearer live_sec_999"}', r'{"result":"--token \"head\ntail\""}') for w in ("10.0.0.1", "LiveSec999", "live_sec_999", "head", "tail")), all("OK" in history_core._extract_finish_text({"name": "finish", "arguments": a}) for a in ('{"hidden":"0.0","summary":"OK"}', '{"a":{"hidden":"0.0","r":"OK"}}', '{"metadata":{"hidden":"0.0"},"r":"OK"', '{"visible":' + ("9" * 400) + ',"r":"OK"}')), history_core._extract_finish_text({"name": "finish", "arguments": '{"is_hidden":' + ("9" * 400) + ',"r":"SEC"}'}), history_core._extract_finish_text({"name": "finish", "arguments": deep_fin}), all(w in history_core._extract_finish_text({"name": "finish", "arguments": '[{"visible":1e-400,"r":"OK"},{"r":"B"}'}) for w in ("OK", "B")), all(("OK" in (o := history_core._extract_finish_text({"name": "finish", "arguments": a})) and "SEC" not in o) for a in ('[{"visible":1e-400,"r":"OK"},{"hidden":1e-400,"r":"SEC"}', '[{"visible":1e-400,"r":"OK"},{"hidden":1e-400,"r":"SEC"'))], [False, "Bearer\n[REDACTED]", False, True, "", "[REDACTED]", True, True])
+
+        with self.subTest("c3_clean_preserves_fenced_code_blocks"):
+            bt_doc = "前文说明\n```xml\n<thinking>\n示例未闭合标签\n```\n后续关键科研讨论结论"
+            cleaned_bt = history_core._clean(f"<thinking>内部思考</thinking>\n{bt_doc}")
+            self.assertNotIn("内部思考", cleaned_bt)
+            self.assertIn("```xml\n<thinking>\n示例未闭合标签\n```", cleaned_bt)
+            self.assertIn("后续关键科研讨论结论", cleaned_bt)
+            tilde_doc = "前文\n~~~\n<analysis>\n示例\n~~~\n波浪线后正文"
+            cleaned_tilde = history_core._clean(tilde_doc)
+            self.assertIn("~~~\n<analysis>\n示例\n~~~", cleaned_tilde)
+            self.assertIn("波浪线后正文", cleaned_tilde)
+            unclosed_fence_with_host = "用户未闭合代码块\n```python\nx = 1\n<system-reminder>宿主内部提醒</system-reminder>\n<environment_context>cwd: /secret</environment_context>"
+            cleaned_unclosed = history_core._clean(unclosed_fence_with_host)
+            self.assertIn("用户未闭合代码块\n```python\nx = 1", cleaned_unclosed)
+            self.assertNotIn("宿主内部提醒", cleaned_unclosed)
+            self.assertNotIn("environment_context", cleaned_unclosed)
+            for bridged in (
+                "草稿\n```python\nx=1\n<environment_context>\ncwd: /sec\n```\ncmd\n```\n</environment_context>",
+                "草稿\n```python\nx=1\n<system-reminder>内部指令</system-reminder>\n```bash\ncmd\n```",
+                "草稿\n```python\nx=1\n<system-reminder>内部指令</system-reminder>\n``` bash\ncmd\n```",
+            ):
+                out_br = history_core._clean(bridged)
+                self.assertIn("草稿\n```python\nx=1", out_br)
+                for leak in ("environment_context", "/sec", "system-reminder", "内部指令"):
+                    self.assertNotIn(leak, out_br)
+            self.assertEqual(history_core._clean("前文\n~~~\n<environment_context>\n示例\n~~~\n后续结论"), "前文\n~~~\n<environment_context>\n示例\n~~~\n后续结论")
+            self.assertEqual(( "LEAK_2A" in history_core._clean("~~~~\n<analysis>LEAK_2A</analysis>\n~~~"), history_core._clean("<analysis><analysis></analysis>LEAK_2C</analysis>\n正文2C") ), (False, "正文2C"))
+            for p_br in ("x\n```py\n<thinking>SEC</thinking>\n```\na\n```\n```sh\nb\n```", "x\n```py\n<thinking>SEC</thinking>\n```\n~~~\n```\n```sh\nb\n```", "x\n```py\n<thinking>SEC</thinking>\n```\n~~~\n```\n~~~\nb\n~~~", "x\n```py\n<system-reminder>SEC</system-reminder>\n```\n~~~\n```\n~~~\n```sh\n~~~", "x\n```py\n<system-reminder>SEC</system-reminder>\n```\u00a0\nc\n```", "x\n```py\n<system-reminder>SEC</system-reminder>\n```\n~~~sh\n```", "x\n```py\n<system-reminder>SEC</system-reminder>\n```\n````sh\n```", "x\n```py\n<system-reminder>SEC</system-reminder>\n~~~sh\n```", "x\n```py\n<thinking>SEC</thinking>\n```\n~~~sh\n```\u00a0", "x\n```py\n<system-reminder>SEC</system-reminder>\n```\na\n```\n````\n```\n````", "x\n```py\n<system-reminder>SEC</system-reminder>\n```\n~~~\n```\n~~~\n```sh\n~~~\n```sh\nb\n```", "x\n```py\n<system-reminder>SEC</system-reminder>\n```\n~~~\n```\n~~~\n```sh\nb\n```", "x\n```py\n<system-reminder>SEC</system-reminder>\n````\n```sh\n````", "x\n```py\n<system-reminder>SEC</system-reminder>\n```\nb\n```\n~~~md\n```\n~~~", "a ` <system-reminder>`SEC`</system-reminder> `y`", "a `<system-reminder>`SEC`</system-reminder>`", "a `x<system-reminder>`SEC`</system-reminder>`"):
+                self.assertNotIn("SEC", history_core._clean(p_br))
+            self.assertEqual(("S" in history_core._clean("```md\n<thinking>S</thinking>\n~~~\n```"), history_core._clean("````md\n~~~md\n```xml\n<thinking>例</thinking>\n~~~\n````"), history_core._clean("前\n```xml\n<thinking>例</thinking>\n```\n~~~\n后"), history_core._clean("<thinking>\\``</thinking>`S</thinking>"), history_core._clean("<thinking>\\``x` <thinking> `y`</thinking>SEC</thinking>\n正文"), history_core._clean('<thinking><analysis a="</thinking>"/>S</thinking>\n正文'), history_core._clean("<thinking>\n```md\n</thinking>\n```py\nx=1\n```\nSEC\n</thinking>\n正文"), history_core._clean("<thinking>\n```xml\n</thinking>\nh\n```\nSEC\n```\nx")), (False, "````md\n~~~md\n```xml\n<thinking>例</thinking>\n~~~\n````", "前\n```xml\n<thinking>例</thinking>\n```\n~~~\n后", "", "正文", "正文", "正文", ""))
+            self.assertEqual((history_core._clean("<thinking>\n```\n</thinking>\n```\nSEC\n</thinking>\n```py\nx"), history_core._clean("<thinking>\n```\n<analysis>\n</thinking>\n```\n</analysis> SEC\n</thinking>\n```\nx"), history_core._clean("<thinking>\n```\n</thinking>\n```\n```\na\n```\nSEC\n</thinking>\n```\nx"), history_core._clean("<thinking>\n```py\nx\n</thinking>\n正文"), history_core._clean("<thinking>\n<thinking>\n```py\nx\n</thinking>\nSEC\n</thinking>\n正文"), history_core._clean("<thinking>\n<thinking>\n```py\nx\n</thinking>\nSEC1\n```\nSEC2\n</thinking>\ny\n```\nd"), history_core._clean("<thinking>\n```xml\n</thinking>\nh\n```\nSEC\n</thinking>\n```\nx")), ("```py\nx", "```\nx", "```\nx", "正文", "正文", "y\n```\nd", "```\nx"))
+            self.assertEqual((history_core._clean('<thinking><thinking\n a="1"></thinking>SEC</thinking>\nBODY'), history_core._clean("<thinking><thinking></thinking>SEC\n~~~py\n</thinking>\nBODY"), history_core._clean("<thinking><thinking></thinking>SEC"), history_core._clean("<thinking>前 `<thinking>例</thinking>` SEC_COT `<thinking>` 尾</thinking>\n正文"), history_core._clean("```md\n~~~xml\n<thinking>EX</thinking>\n~~~\n```")), ("BODY", "BODY", "", "正文", "```md\n~~~xml\n<thinking>EX</thinking>\n~~~\n```"))
+            self.assertEqual(history_core._clean("A\n```xml\n<thinking>\n```\nB\n```xml\n</thinking>\n```\nC"), "A\n```xml\n<thinking>\n```\nB\n```xml\n</thinking>\n```\nC")
+            self.assertEqual((history_core._clean("```md\n~~~xml\n<thinking>EX</thinking>\n~~~\n```\n~~~\n```xml\nhi\n```\n~~~"), history_core._clean("Why `<system-reminder>`?<system-reminder>No `</system-reminder>`! SEC</system-reminder>"), history_core._clean("<thinking>\n`\n</thinking>`\nSEC\n</thinking>\n正文"), history_core._clean("<thinking>\n`\n</thinking>`\nSEC"), history_core._clean("用户 ` 未闭合 <system-reminder>SEC `x`</system-reminder>"), history_core._clean("<thinking>Hmm ` cot\n</thinking>\n正文 `code` 尾"), "SEC" in history_core._clean("用户 ` 未闭合 <system-reminder>SEC `x`</system-reminder> 后 `"), "SEC" in history_core._clean("用户 ` 未闭合 <system-reminder>SEC</system-reminder> 后 `")), ("```md\n~~~xml\n<thinking>EX</thinking>\n~~~\n```\n~~~\n```xml\nhi\n```\n~~~", "Why `<system-reminder>`?", "正文", "", "用户 ` 未闭合 ", "正文 `code` 尾", False, False))
+            self.assertEqual((history_core._clean("```xml\n<thinking>EX</thinking>\n```\n~~~\nx\n~~~~"), "内部指令" in history_core._clean("草稿\n````python\nx=1\n<system-reminder>内部指令</system-reminder>\n```bash\ncmd\n````"), history_core._clean("````md\n```xml\n<thinking>EX</thinking>\n```\n````"), history_core._clean("<thinking>\n```py\nx=1\n</thinking>\n正文\n```py\ny=2\n```"), history_core._clean('<thinking><thinking a="x/>y">内部</thinking>SEC</thinking>\n正文'), history_core._clean("<thinking>\\`<thinking>`</thinking>SEC</thinking>\n正文"), history_core._clean("<thinking><thinking>内 `\n# 标题\n</thinking>SEC `\n</thinking>\n正文"), "SEC" in history_core._clean("用户 ` 未闭合 <system-reminder>SEC `x`</system-reminder> `y`")), ("```xml\n<thinking>EX</thinking>\n```\n~~~\nx\n~~~~", False, "````md\n```xml\n<thinking>EX</thinking>\n```\n````", "正文\n```py\ny=2\n```", "正文", "正文", "正文", False))
+            self.assertEqual(("SEC" in history_core._clean("</thinking a 'x\n<system-reminder>SEC</system-reminder>\n' y>"), history_core._clean("<thinking>a<b 'x</thinking>\n' y>正文"), history_core._clean("<thinking><thinking>a<b 'x</thinking>\n' y>S</thinking>\n正文"), history_core._clean('<thinking><a title="`"/><thinking>`</thinking>S</thinking>\n正文'), history_core._clean("<thinking>\n~~~md\n<thinking>\n~~~py\nx\n~~~\n</thinking>S</thinking>\n正文"), history_core._clean("<thinking>\n~~~md\n<thinking>\n~~~py\nx\n~~~\n</thinking>S"), history_core._clean("<thinking>\n```xml\n<thinking>\n```\nSEC\n</thinking>\n正文"), history_core._clean("A\n```xml\n<thinking>\n```\nB `</thinking>` C"), history_core._clean('查 `x="<thinking>"` 尾')), (False, "' y>正文", "正文", "正文", "正文", "", "正文", "A\n```xml\n<thinking>\n```\nB `</thinking>` C", '查 `x="<thinking>"` 尾'))
+            self.assertEqual((history_core._clean("~~~xml\n<thinking>\n~~~\n示例 </thinking `x`>\n正文"), history_core._clean('查 `x="<thinking>"` 和 `</thinking>` 尾'), history_core._clean("<thinking>a ` b\n</thinking>正文 `c`"), history_core._clean("<thinking>a ` b\n</thinking>\n正文 `c` `d`\n<thinking>e `\n</thinking>\n尾"), history_core._clean("<thinking>\n~~~md\n</thinking><thinking><thinking>\n~~~py\n~~~\n</thinking>SEC</thinking>\n正文")), ("~~~xml\n<thinking>\n~~~\n示例 </thinking `x`>\n正文", '查 `x="<thinking>"` 和 `</thinking>` 尾', "正文 `c`", "正文 `c` `d`\n\n尾", "正文"))
+            self.assertEqual((any("SEC" in history_core._clean(s) for s in ("```xml\n<thinking>\n```\n<thinking a=`x`>SEC</thinking>", "```xml\n<thinking>\n```\n<thinking `x`>SEC</thinking>", "```py\n<thinking>SEC</thinking>\n```\n```sh\n~~~md\n```\n~~~")), "正文" in history_core._clean("```xml\n<thinking>\n```\n</thinking\n```txt\nx\n```\n>\n正文"), history_core._clean("前<thinking flag>正文"), history_core._clean("<thinking>\n```md\n<thinking>\n```py\n</thinking>\n```\nA\n</thinking>\nSEC\n</thinking>\n正文"), history_core._clean("<thinking>\n~~~md\na `\n<thinking> `c`\n~~~py\n~~~\n</thinking>SEC</thinking>\n正文"), history_core._clean("<thinking>" + ("a `\n<thinking/> `x`\n\n" * 17) + "a `\n</thinking>正文 `c\nd` 尾")), (False, True, "前<thinking flag>正文", "正文", "正文", "正文 `c\nd` 尾"))
+
+        with self.subTest("c4_schedule_rejects_non_host_state_dir"):
+            tmp_state = self.root / "isolated_sched_state"
+            tmp_state.mkdir(parents=True, exist_ok=True)
+            buf = io.StringIO()
+            with mock.patch.object(cae_history.history_schedule, "schedule_history", return_value=0) as mock_sched, redirect_stdout(buf):
+                rc = cae_history.main(["--state-dir", str(tmp_state), "schedule", "install", "--interval-minutes", "60"])
+            mock_sched.assert_not_called()
+            self.assertNotEqual(rc, 0)
+            raw_out = buf.getvalue().strip()
+            self.assertTrue(raw_out)
+            self.assertIs(json.loads(raw_out).get("ok"), False)
+            buf_sub = io.StringIO()
+            with mock.patch.object(cae_history.history_schedule, "schedule_history", return_value=0) as mock_sched_sub, redirect_stdout(buf_sub):
+                rc_sub = cae_history.main(["schedule", "status", "--state-dir", str(tmp_state)])
+            mock_sched_sub.assert_not_called()
+            self.assertEqual(rc_sub, 2)
+            self.assertIs(json.loads(buf_sub.getvalue().strip()).get("ok"), False)
+            def_st = str(cae_history._host_default_state_path())
+            for env_ov, argv_ov in (
+                ({"CAE_HISTORY_HOME": str(tmp_state), "UGUARD_HISTORY_STATE_DIR": ""}, ["schedule", "status"]),
+                ({"CAE_HISTORY_HOME": "", "UGUARD_HISTORY_STATE_DIR": str(tmp_state)}, ["schedule", "status"]), ({"CAE_HISTORY_HOME": def_st, "UGUARD_HISTORY_STATE_DIR": str(tmp_state)}, ["schedule", "status"]), ({"CAE_HISTORY_HOME": None, "UGUARD_HISTORY_STATE_DIR": str(tmp_state)}, ["schedule", "status"]),
+                ({"CAE_HISTORY_HOME": "", "UGUARD_HISTORY_STATE_DIR": ""}, ["--state-dir", "   ", "schedule", "status"]), ({"CAE_HISTORY_HOME": None, "UGUARD_HISTORY_STATE_DIR": None}, ["--state-dir", "   ", "schedule", "status"]),
+                ({"CAE_HISTORY_HOME": str(tmp_state), "UGUARD_HISTORY_STATE_DIR": def_st}, ["--state-dir", def_st, "schedule", "status"]), ({"CAE_HISTORY_HOME": "", "UGUARD_HISTORY_STATE_DIR": def_st}, ["--state-dir", def_st, "schedule", "status"]),
+                ({"CAE_HISTORY_HOME": def_st, "UGUARD_HISTORY_STATE_DIR": def_st}, ["--state-dir", str(tmp_state), "--state-dir", def_st, "schedule", "status"]), ({"CAE_HISTORY_HOME": def_st, "UGUARD_HISTORY_STATE_DIR": def_st}, ["schedule", "status", "--state-dir", str(tmp_state), "--state-dir", def_st]),
+            ):
+                with mock.patch.dict(os.environ, {k: v for k, v in env_ov.items() if v is not None}, clear=False), mock.patch.object(cae_history.history_schedule, "schedule_history", return_value=0) as ms, redirect_stdout(io.StringIO()) as b3:
+                    for k, v in env_ov.items(): _ = os.environ.pop(k, None) if v is None else None
+                    self.assertEqual(cae_history.main(argv_ov), 2)
+                    self.assertEqual((ms.call_count, json.loads(b3.getvalue().strip()).get("ok")), (0, False))
+            for blank_argv in (["--state-dir", "   ", "status"], ["status", "--state-dir", "   "], ["--state-dir", "   ", "on-stop", "--client", "codex", "--cwd", str(tmp_state)]):
+                rc_bl, bl_res, _ = self.run_cli(blank_argv)
+                self.assertEqual((rc_bl, isinstance(bl_res, dict)), (2, True))
+            for bad_run_kw in ({"args": cae_history._build_parser().parse_args(["schedule", "status"])}, {"args": cae_history._build_parser().parse_args(["--state-dir", "   ", "status", "--state-dir", str(self.state_dir)])}, {"args": argparse.Namespace(action="status", state_dir="   ", _sub_state_dir=str(self.state_dir))}, {"args": argparse.Namespace(action="status", state_dir=None, _sub_state_dir=None), "state_dir": "   "}, {"args": argparse.Namespace(action="status", state_dir="   ", _sub_state_dir=None), "state_dir": str(self.state_dir)}, {"args": argparse.Namespace(action="status", state_dir=Path("   "), _sub_state_dir=None)}, {"args": argparse.Namespace(action="status", state_dir=None, _sub_state_dir=None), "state_dir": Path("   ")}): self.assertRaisesRegex(ValueError, "^invalid_state_dir$", lambda kw=bad_run_kw: history_core.run(kw["args"], "win", cae_history.decompress_zstd_lines, state_dir=kw.get("state_dir")))
+            self.assertEqual((self.run_cli(["init", "--device", "t1b12"])[0], history_core.run(cae_history._build_parser().parse_args(["--state-dir", str(tmp_state), "status", "--state-dir", f"  {self.state_dir}  "]), "win", cae_history.decompress_zstd_lines)["local_capture_ok"], history_core.run(argparse.Namespace(action="status", state_dir=None, _sub_state_dir=None), "win", cae_history.decompress_zstd_lines, state_dir=Path(f"  {self.state_dir}  "))["local_capture_ok"]), (0, True, True))
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,8 @@ namespace KernelMetaAudit
 
 def allowedAxioms : List Name := [`propext, `Classical.choice, `Quot.sound]
 
+def forbiddenCompilerAxioms : List Name := [`Lean.ofReduceBool, `Lean.trustCompiler]
+
 def reservedSlotShorts : List String :=
   [ "inconsistent", "consistent", "proved", "refuted", "model_pos", "model_neg"
   , "delta", "cond_proof", "delta_nec", "delta_t2", "delta_t3" ]
@@ -115,6 +117,11 @@ def getDeclShortName (innerDecl : Syntax) : Name :=
   else if declId.isIdent then declId.getId
   else Name.anonymous
 
+def resolveScopedDeclName (curNs declId : Name) : Name :=
+  match declId.components with
+  | `_root_ :: rest => rest.foldl (fun acc n => acc ++ n) Name.anonymous
+  | _ => if curNs.isAnonymous then declId else curNs ++ declId
+
 def scanSourceFile (initEnv : Environment) (src fileName : String) (isAxioms : Bool) (targetName : String) : IO ScanResult := do
   let ictx := Parser.mkInputContext src fileName
   let (hdr, hstate, hmsgs) ← Parser.parseHeader ictx
@@ -123,11 +130,15 @@ def scanSourceFile (initEnv : Environment) (src fileName : String) (isAxioms : B
     return { ok := false, rejectionCode := some code, detail := "forbidden header import" }
   let pmctx : Parser.ParserModuleContext := { env := initEnv, options := {} }
   let mut s := hstate; let mut m := hmsgs; let mut cmds : Array Syntax := #[]
-  for _ in [0:4096] do
+  let mut reachedEoi := false
+  for _ in [0:4097] do
     let prevPos := s.pos
     let (cmd, s2, m2) := Parser.parseCommand ictx pmctx s m
     cmds := cmds.push cmd; s := s2; m := m2
-    if Parser.isTerminalCommand cmd || s.pos <= prevPos then break
+    if Parser.isTerminalCommand cmd then
+      reachedEoi := true
+      break
+    if s.pos <= prevPos then break
 
   for cmd in cmds do
     if let some code := scanSyntaxTree cmd then
@@ -136,38 +147,77 @@ def scanSourceFile (initEnv : Environment) (src fileName : String) (isAxioms : B
     if msg.severity == .error then
       if let some code := classifyTokenAtError ictx initEnv msg.pos then
         return { ok := false, rejectionCode := some code, detail := "forbidden construct at parse error" }
+  if !reachedEoi || !ictx.atEnd s.pos then
+    if cmds.size >= 4097 && !reachedEoi then
+      return { ok := false, rejectionCode := some "COMMAND_BUDGET_EXCEEDED", detail := s!"command budget (4096) exceeded in {fileName}" }
+    let mut errs : Array String := #[]
+    for msg in m.toList do
+      if msg.severity == .error then errs := errs.push (← msg.data.toString)
+    let errDetail := if errs.isEmpty then s!"unconsumed trailing input in {fileName}" else String.intercalate "; " errs.toList
+    return { ok := false, rejectionCode := some "PARSE_ERROR", detail := errDetail }
 
+  let tgtSimple := Name.mkSimple targetName
   let mut sawCtx := false; let mut echoCtx := ""; let mut echoGamma := ""; let mut echoPhi := ""; let mut echoDelta := ""
+  let mut scopeStack : Array (Bool × Name) := #[]
   for cmd in cmds do
     let k := cmd.getKind
-    if k == `Lean.Parser.Command.eoi || k == `Lean.Parser.Command.moduleDoc
-       || k == `Lean.Parser.Command.namespace || k == `Lean.Parser.Command.section
-       || k == `Lean.Parser.Command.end || k == `Lean.Parser.Command.open then
+    if k == `Lean.Parser.Command.eoi || k == `Lean.Parser.Command.moduleDoc || k == `Lean.Parser.Command.open then
       pure ()
+    else if k == `Lean.Parser.Command.namespace then
+      let segs := cmd[1].getId.components
+      if segs.isEmpty then
+        return { ok := false, rejectionCode := some "PARSE_ERROR", detail := s!"invalid namespace in {fileName}" }
+      for seg in segs do
+        scopeStack := scopeStack.push (true, seg)
+    else if k == `Lean.Parser.Command.section then
+      if (cmd[0].getArgs.toList.drop 1).any (fun a => !a.getArgs.isEmpty) then
+        return { ok := false, rejectionCode := some "FORBIDDEN_DECL_ATTRIBUTE", detail := "forbidden section modifier" }
+      if cmd[2].getArgs.isEmpty then
+        scopeStack := scopeStack.push (false, Name.anonymous)
+      else
+        let segs := cmd[2][0].getId.components
+        if segs.isEmpty then
+          return { ok := false, rejectionCode := some "PARSE_ERROR", detail := s!"invalid section in {fileName}" }
+        for seg in segs do
+          scopeStack := scopeStack.push (false, seg)
+    else if k == `Lean.Parser.Command.end then
+      if cmd[1].getArgs.isEmpty then
+        if scopeStack.isEmpty || !scopeStack.back!.2.isAnonymous then
+          return { ok := false, rejectionCode := some "PARSE_ERROR", detail := s!"mismatched anonymous end in {fileName}" }
+        scopeStack := scopeStack.pop
+      else
+        let segs := cmd[1][0].getId.components
+        if segs.isEmpty then
+          return { ok := false, rejectionCode := some "PARSE_ERROR", detail := s!"invalid end in {fileName}" }
+        for seg in segs.reverse do
+          if scopeStack.isEmpty || scopeStack.back!.2 != seg then
+            return { ok := false, rejectionCode := some "PARSE_ERROR", detail := s!"mismatched end {seg} in {fileName}" }
+          scopeStack := scopeStack.pop
     else if k == `Lean.Parser.Command.declaration then
       let mods := cmd[0]
-      if !mods[1].getArgs.isEmpty || !mods[4].getArgs.isEmpty || !mods[5].getArgs.isEmpty then
+      if (mods.getArgs.toList.drop 1).any (fun a => !a.getArgs.isEmpty) then
         return { ok := false, rejectionCode := some "FORBIDDEN_DECL_ATTRIBUTE", detail := "forbidden modifier" }
+      let curNs := scopeStack.foldl (fun acc (isNs, nm) => if isNs && !nm.isAnonymous then acc ++ nm else acc) Name.anonymous
       let inner := cmd[1]; let ik := inner.getKind
+      let fullDecl := resolveScopedDeclName curNs (getDeclShortName inner)
       if isAxioms then
         if ik == `Lean.Parser.Command.structure then
           if inner[0].getKind == `Lean.Parser.Command.classTk then
             return { ok := false, rejectionCode := some "FORBIDDEN_CUSTOM_INDUCTIVE", detail := "class forbidden" }
-          if getDeclShortName inner != `Ctx || sawCtx then
+          if fullDecl != `Ctx || sawCtx then
             return { ok := false, rejectionCode := some "FORBIDDEN_CUSTOM_INDUCTIVE", detail := "only unique Ctx allowed" }
           if !inner[3].getArgs.isEmpty || !inner[5][0].getArgs.isEmpty then
             return { ok := false, rejectionCode := some "FORBIDDEN_CTX_TYPE", detail := "Ctx extends/deriving forbidden" }
           sawCtx := true; echoCtx := extractRawSlice src cmd
         else if ik == `Lean.Parser.Command.definition then
-          let dname := (getDeclShortName inner).toString
-          if dname == "Gamma" || dname == "Γ" then echoGamma := extractRawSlice src cmd
-          if dname == targetName then echoPhi := extractRawSlice src cmd
+          if (fullDecl == `Gamma || fullDecl == `Γ) && echoGamma.isEmpty then echoGamma := extractRawSlice src cmd
+          if fullDecl == tgtSimple && echoPhi.isEmpty then echoPhi := extractRawSlice src cmd
         else return { ok := false, rejectionCode := some "FORBIDDEN_SYNTAX", detail := s!"disallowed {ik}" }
       else
         if ik == `Lean.Parser.Command.structure then
           return { ok := false, rejectionCode := some "FORBIDDEN_CUSTOM_INDUCTIVE", detail := "structure forbidden in Claim" }
         else if ik == `Lean.Parser.Command.definition then
-          if (getDeclShortName inner).toString == "delta" then echoDelta := extractRawSlice src cmd
+          if fullDecl == `Claim.delta && echoDelta.isEmpty then echoDelta := extractRawSlice src cmd
         else if ik == `Lean.Parser.Command.theorem then pure ()
         else return { ok := false, rejectionCode := some "FORBIDDEN_SYNTAX", detail := s!"disallowed {ik}" }
     else return { ok := false, rejectionCode := some "FORBIDDEN_SYNTAX", detail := s!"disallowed command {k}" }
@@ -184,11 +234,29 @@ def mkAndRight : List Expr → Expr
   | [c] => c
   | c :: cs => mkApp2 (mkConst ``And []) c (mkAndRight cs)
 
-partial def splitTopAnd (e : Expr) : List Expr :=
-  if e.isAppOfArity ``And 2 then (e.getArg! 0) :: splitTopAnd (e.getArg! 1) else [e]
-
 partial def flattenAnd (e : Expr) : List Expr :=
   if e.isAppOfArity ``And 2 then flattenAnd (e.getArg! 0) ++ flattenAnd (e.getArg! 1) else [e]
+
+partial def flattenAndWhnfAux (cur : Expr) (rem : Nat) : MetaM (Except String (List Expr × Nat)) := do
+  if rem == 0 then return .error "DELTA_EXPANSION_BOUND_EXCEEDED"
+  let cur' ← whnf cur
+  if cur'.isAppOfArity ``And 2 then
+    match ← flattenAndWhnfAux (cur'.getArg! 0) (rem - 1) with
+    | .error code => return .error code
+    | .ok (l, rem1) =>
+      match ← flattenAndWhnfAux (cur'.getArg! 1) rem1 with
+      | .error code => return .error code
+      | .ok (r, rem2) => return .ok (l ++ r, rem2)
+  else
+    return .ok ([cur], rem)
+
+def flattenAndWhnf (e : Expr) (fuel : Nat := 512) : MetaM (Except String (List Expr)) := do
+  match ← flattenAndWhnfAux e fuel with
+  | .ok (xs, _) => return .ok xs
+  | .error code => return .error code
+
+def splitTopAnd (e : Expr) : List Expr :=
+  flattenAnd e
 
 def sortLevelOfType (ty : Expr) : MetaM Level := do
   match ← whnf (← inferType ty) with
@@ -337,35 +405,68 @@ partial def exprNodeCount (e : Expr) (cap : Nat) : Nat :=
       | _ => 1
   go e (cap + 2)
 
-def checkT0AndExpandDelta (initEnv fullEnv : Environment) (ca : CtxAnalysis) (forbiddenTargets allowedCtxConsts : Std.HashSet Name) (deltaInfo : ConstantInfo) : MetaM (Bool × String × String) := do
-  let some rawVal := deltaInfo.value? | return (false, "DELTA_NOT_DEFINITION", "")
+def checkT0AndExpandDelta (initEnv fullEnv : Environment) (ca : CtxAnalysis) (forbiddenTargets allowedCtxConsts : Std.HashSet Name) (deltaInfo : ConstantInfo) : MetaM (Bool × String × String × Option Expr) := do
+  let some rawVal := deltaInfo.value? | return (false, "DELTA_NOT_DEFINITION", "", none)
+  let initUsed := deltaInfo.type.getUsedConstants ++ rawVal.getUsedConstants
+  if initUsed.any forbiddenTargets.contains then
+    return (false, "DELTA_REFERENCES_GAMMA_OR_TARGET", "", none)
+  let mut visited : Std.HashSet Name := {}
+  let mut queue : Array Name := #[]
+  for cn in initUsed do
+    if !initEnv.contains cn && !allowedCtxConsts.contains cn && !visited.contains cn then
+      visited := visited.insert cn
+      queue := queue.push cn
+  let mut qIdx : Nat := 0
+  let mut unfoldedDefs : Nat := 0
+  for _ in [0:513] do
+    if qIdx >= queue.size then break
+    let cn := queue[qIdx]!
+    qIdx := qIdx + 1
+    match fullEnv.find? cn with
+    | some (.defnInfo dv) =>
+      unfoldedDefs := unfoldedDefs + 1
+      if unfoldedDefs > 512 then
+        return (false, "DELTA_EXPANSION_BOUND_EXCEEDED", "", none)
+      let depConsts := dv.type.getUsedConstants ++ dv.value.getUsedConstants
+      if depConsts.any forbiddenTargets.contains then
+        return (false, "DELTA_REFERENCES_GAMMA_OR_TARGET", "", none)
+      for nextCn in depConsts do
+        if !initEnv.contains nextCn && !allowedCtxConsts.contains nextCn && !visited.contains nextCn then
+          visited := visited.insert nextCn
+          queue := queue.push nextCn
+    | _ =>
+      return (false, "DELTA_CONTAINS_NON_INIT_CONSTANT", "", none)
   let mut cur := rawVal.instantiateLevelParams deltaInfo.levelParams ca.ctxLvls
   let maxNodes := 10000
-  if exprNodeCount cur maxNodes > maxNodes then return (false, "DELTA_EXPANSION_BOUND_EXCEEDED", "")
+  if exprNodeCount cur maxNodes > maxNodes then return (false, "DELTA_EXPANSION_BOUND_EXCEEDED", "", none)
   for _ in [0:64] do
     let used := cur.getUsedConstants
-    if used.any forbiddenTargets.contains then return (false, "DELTA_REFERENCES_GAMMA_OR_TARGET", "")
-    let toUnfold := used.filter fun c => !initEnv.contains c && !allowedCtxConsts.contains c
+    if used.any forbiddenTargets.contains then
+      return (false, "DELTA_REFERENCES_GAMMA_OR_TARGET", "", none)
+    let toUnfold := used.filter fun c => !initEnv.contains c && !allowedCtxConsts.contains c && !forbiddenTargets.contains c
     if toUnfold.isEmpty then break
     if toUnfold.any fun c => match fullEnv.find? c with | some (.defnInfo _) => false | _ => true then
-      return (false, "DELTA_CONTAINS_NON_INIT_CONSTANT", "")
+      return (false, "DELTA_CONTAINS_NON_INIT_CONSTANT", "", some cur)
     let next := cur.replace fun sub =>
       match sub with
       | .const cn lvls =>
-        if !initEnv.contains cn && !allowedCtxConsts.contains cn then
+        if !initEnv.contains cn && !allowedCtxConsts.contains cn && !forbiddenTargets.contains cn then
           match fullEnv.find? cn with | some (.defnInfo dv) => some (dv.value.instantiateLevelParams dv.levelParams lvls) | _ => none
         else none
       | _ => none
+    if next.getUsedConstants.any forbiddenTargets.contains then
+      return (false, "DELTA_REFERENCES_GAMMA_OR_TARGET", "", none)
+    if exprNodeCount next maxNodes > maxNodes then return (false, "DELTA_EXPANSION_BOUND_EXCEEDED", "", none)
     cur ← Core.transform next (post := fun e => pure (.done e.headBeta))
-    if exprNodeCount cur maxNodes > maxNodes then return (false, "DELTA_EXPANSION_BOUND_EXCEEDED", "")
+    if exprNodeCount cur maxNodes > maxNodes then return (false, "DELTA_EXPANSION_BOUND_EXCEEDED", "", none)
   for c in cur.getUsedConstants do
-    if forbiddenTargets.contains c then return (false, "DELTA_REFERENCES_GAMMA_OR_TARGET", "")
-    if !initEnv.contains c && !allowedCtxConsts.contains c then return (false, "DELTA_CONTAINS_NON_INIT_CONSTANT", "")
+    if forbiddenTargets.contains c then return (false, "DELTA_REFERENCES_GAMMA_OR_TARGET", "", some cur)
+    if !initEnv.contains c && !allowedCtxConsts.contains c then return (false, "DELTA_CONTAINS_NON_INIT_CONSTANT", "", some cur)
   let falsePred := Expr.lam `c ca.ctxType (mkConst ``False []) .default
   if (← isDefEq cur falsePred) || (← isDefEq (mkConst `Claim.delta ca.ctxLvls) falsePred) then
-    return (false, "DELTA_TRIVIALLY_FALSE", "")
+    return (false, "DELTA_TRIVIALLY_FALSE", "", some cur)
   let ppStr ← withLocalDeclD `c ca.ctxType fun c => return (← PrettyPrinter.ppExpr ((cur.beta #[c]).headBeta)).pretty
-  return (true, "", ppStr)
+  return (true, "", ppStr, some cur)
 
 def kernelCheckThm (env : Environment) (auditName : Name) (lvlParams : List Name) (expectedTy val : Expr) : Bool :=
   (env.addDeclCore 0 4096 (.thmDecl { name := auditName, levelParams := lvlParams, type := expectedTy, value := val }) none true).isOk
@@ -423,14 +524,18 @@ def runFullAudit (initParseEnv : Environment) (axPath clPath targetName exemptCs
   catch e =>
     return mkRejectJson "COMPILE_OR_IMPORT_ERROR" (toString e) axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
 
-  let mut newConsts : Std.HashMap Name ConstantInfo := {}; let mut claimConstNames : Array Name := #[]
+  let mut newConsts : Std.HashMap Name ConstantInfo := {}; let mut axConsts : Std.HashSet Name := {}; let mut claimConstNames : Array Name := #[]
   let modNames := fullEnv.header.moduleNames; let modData := fullEnv.header.moduleData
   for idx in [:modNames.size] do
     let mname := modNames[idx]!
     if mname == `ProjectAxioms || mname == `Claim then
       for ci in modData[idx]!.constants do
         let cname := ci.name; newConsts := newConsts.insert cname ci
+        if mname == `ProjectAxioms then axConsts := axConsts.insert cname
         if mname == `Claim then claimConstNames := claimConstNames.push cname
+        let usedInCi := ci.type.getUsedConstants ++ (match ci.value? with | some v => v.getUsedConstants | none => #[])
+        if forbiddenCompilerAxioms.contains cname || usedInCi.any forbiddenCompilerAxioms.contains then
+          return mkRejectJson "FORBIDDEN_EXTRA_AXIOM" s!"forbidden compiler trust axiom in {cname}" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
         match ci with
         | .axiomInfo _ | .opaqueInfo _ =>
           return mkRejectJson "FORBIDDEN_EXTRA_AXIOM" s!"forbidden axiom/opaque {cname}" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
@@ -441,6 +546,18 @@ def runFullAudit (initParseEnv : Environment) (axPath clPath targetName exemptCs
         if ci.isUnsafe || (Compiler.getImplementedBy? fullEnv cname).isSome || isExtern fullEnv cname then
           return mkRejectJson "FORBIDDEN_DECL_ATTRIBUTE" s!"forbidden runtime attribute on {cname}" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
 
+  let usedAxiomsRes ← runMetaM fullEnv do
+    let mut s : Std.HashSet Name := {}
+    for (cname, _) in newConsts.toList do
+      for ax in (← Lean.collectAxioms cname) do
+        if forbiddenCompilerAxioms.contains ax || !allowedAxioms.contains ax then
+          return Except.error s!"disallowed axiom {ax} in {cname}"
+        s := s.insert ax
+    return Except.ok s
+  let usedAxiomSet ← match usedAxiomsRes with
+    | .error msg => return mkRejectJson "FORBIDDEN_EXTRA_AXIOM" msg axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
+    | .ok s => pure s
+
   try discard <| Lean.Kernel.Environment.replay newConsts initPureEnv.toKernelEnv
   catch e => return mkRejectJson "KERNEL_REPLAY_FAILED" (toString e) axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
 
@@ -449,18 +566,20 @@ def runFullAudit (initParseEnv : Environment) (axPath clPath targetName exemptCs
     let t := piece.trimAscii.toString; if !t.isEmpty then exemptSet := exemptSet.insert t
 
   runMetaM fullEnv do
-    let mut usedAxiomSet : Std.HashSet Name := {}
-    for (cname, _) in newConsts.toList do
-      for ax in (← Lean.collectAxioms cname) do
-        if !allowedAxioms.contains ax then
-          return mkRejectJson "FORBIDDEN_EXTRA_AXIOM" s!"disallowed axiom {ax} in {cname}" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
-        usedAxiomSet := usedAxiomSet.insert ax
     match ← analyzeCtx initPureEnv fullEnv exemptSet with
     | .error code => return mkRejectJson code "Ctx grammar validation failed" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
     | .ok ca =>
-      let gammaName? := if (fullEnv.find? `Gamma).isSome then some `Gamma else if (fullEnv.find? `Γ).isSome then some `Γ else none
-      let some gammaName := gammaName? | return mkRejectJson "MISSING_OR_INVALID_GAMMA" "missing Gamma/Γ" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
+      if (fullEnv.find? `Gamma).isSome && (fullEnv.find? `Γ).isSome then
+        return mkRejectJson "MISSING_OR_INVALID_GAMMA" "ambiguous Gamma and Γ" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
       let tgtName := Name.mkSimple targetName
+      if targetName == "Gamma" || targetName == "Γ" then
+        return mkRejectJson "MISSING_OR_INVALID_TARGET" "target cannot alias Gamma" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
+      let gammaName? := if axConsts.contains `Gamma then some `Gamma else if axConsts.contains `Γ then some `Γ else none
+      let some gammaName := gammaName? | return mkRejectJson "MISSING_OR_INVALID_GAMMA" "missing Gamma/Γ" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
+      if tgtName == gammaName then
+        return mkRejectJson "MISSING_OR_INVALID_TARGET" "target cannot alias Gamma" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
+      if !axConsts.contains tgtName then
+        return mkRejectJson "MISSING_OR_INVALID_TARGET" s!"missing {targetName}" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
       let some gammaInfo := fullEnv.find? gammaName | return mkRejectJson "MISSING_OR_INVALID_GAMMA" "missing Gamma" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
       let some phiInfo := fullEnv.find? tgtName | return mkRejectJson "MISSING_OR_INVALID_TARGET" s!"missing {targetName}" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
       match gammaInfo, phiInfo with
@@ -480,23 +599,33 @@ def runFullAudit (initParseEnv : Environment) (axPath clPath targetName exemptCs
       let forbiddenTargets : Std.HashSet Name := {`Gamma, `Γ, tgtName}
 
       let mut hasDelta := false; let mut t0Ok := false; let mut t0Reason := ""; let mut deltaExpanded := ""
-      let mut deltaConjCount : Nat := 0; let mut deltaConjFns : Array (Expr → Expr) := #[]
+      let mut flattenOverflow := false; let mut deltaConjCount : Nat := 0; let mut deltaConjFns : Array (Expr → Expr) := #[]
       if let some dinfo := fullEnv.find? `Claim.delta then
         hasDelta := true
         match dinfo with
         | .defnInfo dv =>
           if dinfo.levelParams.length != ca.levelParams.length || !kernelCheckDef fullEnv `__audit_delta ca.levelParams predTy (mkConst `Claim.delta ca.ctxLvls) then
             return mkRejectJson "INVALID_SLOT_SIGNATURE" "Claim.delta must be Ctx -> Prop" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
-          let (ok0, rsn0, expStr) ← checkT0AndExpandDelta initPureEnv fullEnv ca forbiddenTargets allowedCtxConsts dinfo
+          let (ok0, rsn0, expStr, expOpt) ← checkT0AndExpandDelta initPureEnv fullEnv ca forbiddenTargets allowedCtxConsts dinfo
           t0Ok := ok0; t0Reason := rsn0; deltaExpanded := expStr
           let dval := dv.value.instantiateLevelParams dv.levelParams ca.ctxLvls
-          let parts ← withLocalDeclD `c ca.ctxType fun c => do
-            let mut fns : Array (Expr → Expr) := #[]
-            for cj in splitTopAnd ((dval.beta #[c]).headBeta) do
-              let lam ← mkLambdaFVars #[c] cj
-              fns := fns.push (fun x => (lam.beta #[x]).headBeta)
-            return fns
-          deltaConjFns := parts; deltaConjCount := parts.size
+          let effDelta := expOpt.getD dval
+          let partsRes ← withLocalDeclD `c ca.ctxType fun c => do
+            match ← flattenAndWhnf ((effDelta.beta #[c]).headBeta) with
+            | .error code => return Except.error code
+            | .ok cjs =>
+              let mut fns : Array (Expr → Expr) := #[]
+              for cj in cjs do
+                let lam ← mkLambdaFVars #[c] cj
+                fns := fns.push (fun x => (lam.beta #[x]).headBeta)
+              return Except.ok fns
+          match partsRes with
+          | .error code =>
+            flattenOverflow := true; t0Ok := false
+            if t0Reason.isEmpty then t0Reason := code
+            deltaExpanded := ""; deltaConjFns := #[]; deltaConjCount := 0
+          | .ok parts =>
+            deltaConjFns := parts; deltaConjCount := parts.size
         | _ => return mkRejectJson "INVALID_SLOT_SIGNATURE" "Claim.delta must be def" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
 
       for cname in claimConstNames do
@@ -505,7 +634,8 @@ def runFullAudit (initParseEnv : Environment) (axPath clPath targetName exemptCs
             return mkRejectJson "INVALID_SLOT_SIGNATURE" s!"{cname} without delta" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
           if let some idx := isDeltaT1SlotName short then
             if !hasDelta || idx < 1 || idx > deltaConjCount then
-              return mkRejectJson "INVALID_SLOT_SIGNATURE" s!"invalid {cname}" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
+              let rcode := if hasDelta && flattenOverflow then "DELTA_EXPANSION_BOUND_EXCEEDED" else "INVALID_SLOT_SIGNATURE"
+              return mkRejectJson rcode s!"invalid {cname}" axScan.echoCtx axScan.echoGamma axScan.echoPhi clScan.echoDelta
 
       let mkUnivExpected (mkBody : Expr → Expr) : MetaM Expr := withLocalDeclD `c ca.ctxType fun c => mkForallFVars #[c] (mkBody c)
       let mkExistExpected (mkRest : Expr → List Expr) : MetaM Expr := withLocalDeclD `c ca.ctxType fun c => do
@@ -626,10 +756,13 @@ def collectFileEdits (src : String) (cmds : Array Syntax) (trees : PersistentArr
   let mut nsStack : List Name := []
   for cmd in cmds do
     let k := cmd.getKind
-    if k == `Lean.Parser.Command.namespace then nsStack := nsStack ++ [cmd[1].getId]
-    else if k == `Lean.Parser.Command.section then nsStack := nsStack ++ [Name.anonymous]
+    if k == `Lean.Parser.Command.namespace then nsStack := nsStack ++ cmd[1].getId.components
+    else if k == `Lean.Parser.Command.section then
+      let n := if cmd[2].getArgs.isEmpty then 1 else cmd[2][0].getId.components.length
+      nsStack := nsStack ++ List.replicate n Name.anonymous
     else if k == `Lean.Parser.Command.end then
-      if !nsStack.isEmpty then nsStack := nsStack.dropLast
+      let n := if cmd[1].getArgs.isEmpty then 1 else cmd[1][0].getId.components.length
+      nsStack := nsStack.take (nsStack.length - n)
     else if k == `Lean.Parser.Command.declaration then
       let inner := cmd[1]; let ik := inner.getKind
       if ik == `Lean.Parser.Command.structure && getDeclShortName inner == `Ctx then
@@ -642,7 +775,7 @@ def collectFileEdits (src : String) (cmds : Array Syntax) (trees : PersistentArr
       else if ik == `Lean.Parser.Command.definition || ik == `Lean.Parser.Command.theorem then
         let idStx := inner[1][0]
         let curNs := nsStack.foldl (fun acc n => if n.isAnonymous then acc else acc ++ n) Name.anonymous
-        let fullNm := if curNs.isAnonymous then idStx.getId else curNs ++ idStx.getId
+        let fullNm := resolveScopedDeclName curNs idStx.getId
         if let some newShort := constShortMap.get? fullNm then
           edits := addSpan idStx (replaceLastIdentSegment (extractRawSlice src idStx) newShort) edits
   let infoEditsRef ← IO.mkRef edits
@@ -678,16 +811,19 @@ def collectUserDeclNames (cmds : Array Syntax) : Array Name := Id.run do
   let mut nsStack : List Name := []
   for cmd in cmds do
     let k := cmd.getKind
-    if k == `Lean.Parser.Command.namespace then nsStack := nsStack ++ [cmd[1].getId]
-    else if k == `Lean.Parser.Command.section then nsStack := nsStack ++ [Name.anonymous]
+    if k == `Lean.Parser.Command.namespace then nsStack := nsStack ++ cmd[1].getId.components
+    else if k == `Lean.Parser.Command.section then
+      let n := if cmd[2].getArgs.isEmpty then 1 else cmd[2][0].getId.components.length
+      nsStack := nsStack ++ List.replicate n Name.anonymous
     else if k == `Lean.Parser.Command.end then
-      if !nsStack.isEmpty then nsStack := nsStack.dropLast
+      let n := if cmd[1].getArgs.isEmpty then 1 else cmd[1][0].getId.components.length
+      nsStack := nsStack.take (nsStack.length - n)
     else if k == `Lean.Parser.Command.declaration then
       let inner := cmd[1]; let ik := inner.getKind
       if ik == `Lean.Parser.Command.definition || ik == `Lean.Parser.Command.theorem then
         let idStx := inner[1][0]
         let curNs := nsStack.foldl (fun acc n => if n.isAnonymous then acc else acc ++ n) Name.anonymous
-        out := out.push (if curNs.isAnonymous then idStx.getId else curNs ++ idStx.getId)
+        out := out.push (resolveScopedDeclName curNs idStx.getId)
   return out
 
 def runAnonymize (axPath clPath outAxPath outClPath targetName : String) : IO Json := do

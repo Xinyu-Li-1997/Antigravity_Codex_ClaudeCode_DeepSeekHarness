@@ -81,7 +81,7 @@ def _normalize_since_client(value: str) -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="私人科研工作历史库（本机归档索引与可选云盘跨设备同步）")
-    p.add_argument("--state-dir", default="", help="覆盖本机历史状态根目录（优先于 CAE_HISTORY_HOME）")
+    p.add_argument("--state-dir", action="append", default=None, help="覆盖本机历史状态根目录（优先于 CAE_HISTORY_HOME）")
     sub = p.add_subparsers(dest="action", required=True)
 
     p_init = sub.add_parser("init", help="接入或创建私人历史库并首次回填")
@@ -151,14 +151,52 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--transcript-path", "--transcript", dest="transcript_path", default="")
 
     for sp in (p_init, p_sync, p_bf, p_imp, p_status, p_reindex, p_disable, p_search, p_since, p_sched, p_stop):
-        sp.add_argument("--state-dir", dest="_sub_state_dir", default="", help=argparse.SUPPRESS)
+        sp.add_argument("--state-dir", dest="_sub_state_dir", action="append", default=None, help=argparse.SUPPRESS)
     return p
+
+
+def _host_default_state_path() -> Path:
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else (Path.home() / "AppData/Local")
+    else:
+        base = Path.home() / ".local/state"
+    return history_store.policy_path(base / "cae-harness/history")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    explicit_state = (getattr(args, "_sub_state_dir", "") or getattr(args, "state_dir", "")).strip() or None
+    cli_dirs = [*(getattr(args, "state_dir", None) or ()), *(getattr(args, "_sub_state_dir", None) or ())]
+    raw_explicit_dirs = [v.strip() for v in cli_dirs if v.strip()]
+    explicit_state = raw_explicit_dirs[-1] if raw_explicit_dirs else None
+    args.state_dir = explicit_state
+    args._sub_state_dir = None
     if args.action == "schedule":
+        sched_sources = list(cli_dirs)
+        for env_key in ("CAE_HISTORY_HOME", "UGUARD_HISTORY_STATE_DIR"):
+            if env_key in os.environ:
+                sched_sources.append(os.environ[env_key])
+        try:
+            default_key = history_store.lexical_path_key(_host_default_state_path())
+            is_default = all(
+                bool(val.strip())
+                and history_store.lexical_path_key(history_store.policy_path(val.strip())) == default_key
+                for val in sched_sources
+            )
+        except (ValueError, OSError):
+            is_default = False
+        if not is_default:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "ValueError",
+                        "reason": "schedule 子命令管理宿主机全局定时任务，不支持非默认 --state-dir 或状态目录环境变量重定向",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 2
         return history_schedule.schedule_history(
             args.op,
             Path(__file__).resolve(),
@@ -167,6 +205,9 @@ def main(argv: list[str] | None = None) -> int:
             daily=args.daily,
             resume=args.resume,
         )
+    if any(not v.strip() for v in cli_dirs):
+        print(json.dumps({"ok": False, "status": "error", "error": "invalid_state_dir"}, ensure_ascii=False))
+        return 2
     if args.action == "on-stop":
         raw_tp = (args.transcript_path or "").strip()
         tp = Path(raw_tp) if raw_tp else None

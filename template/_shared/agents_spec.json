@@ -50,7 +50,7 @@
             "*.h5": "deny",
             "*.env.example": "allow"
           },
-          "grep": "allow",
+          "grep": "deny",
           "glob": "allow",
           "edit": "deny",
           "bash": "deny",
@@ -108,7 +108,7 @@
             "*.h5": "deny",
             "*.env.example": "allow"
           },
-          "grep": "allow",
+          "grep": "deny",
           "glob": "allow",
           "edit": "deny",
           "bash": "deny",
@@ -165,7 +165,7 @@
             "*.h5": "deny",
             "*.env.example": "allow"
           },
-          "grep": "allow",
+          "grep": "deny",
           "glob": "allow",
           "edit": "deny",
           "bash": "deny",
@@ -227,7 +227,7 @@
             "*.h5": "deny",
             "*.env.example": "allow"
           },
-          "grep": "allow",
+          "grep": "deny",
           "glob": "allow",
           "edit": "deny",
           "bash": "deny",

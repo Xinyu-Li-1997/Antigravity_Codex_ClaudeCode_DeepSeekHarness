@@ -353,20 +353,24 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
         self.assertTrue(any("继承父会话模型" in it for it in charter_check._check_readonly_cards_contracts("codex", "posix", "full", bad_codex)))
         # Claude 缺少 8 项禁用工具或 maxTurns != 35 必须被拦截
         dis_str = ", ".join(cards_fx["claude_all_4_cards"]["required_disallowed_tools"])
-        claude_card = f"---\nname: ro\ndisallowedTools: {dis_str}\nmaxTurns: 35\n---\n{mesh_note}\n".encode("utf-8")
-        claude_map = {f"agents/{c}.md": claude_card for c in cards_fx["card_names"]}
+        claude_card = f"---\nname: ro\ntools: Read, Grep, Glob\ndisallowedTools: {dis_str}\npermissionMode: dontAsk\nmaxTurns: 35\n---\n{mesh_note}\n".encode("utf-8")
+        claude_clean = f"---\nname: ro\ntools: Read, Grep, Glob\ndisallowedTools: {dis_str}\npermissionMode: dontAsk\nmaxTurns: 35\nomitClaudeMd: true\n---\n{mesh_note}\n".encode("utf-8")
+        claude_map = {f"agents/{c}.md": (claude_clean if c == "readonly-clean" else claude_card) for c in cards_fx["card_names"]}
         self.assertEqual(charter_check._check_readonly_cards_contracts("claude", "posix", "full", claude_map), [])
         bad_claude = dict(claude_map)
-        bad_claude["agents/readonly-auditor.md"] = f"---\nname: ro\ndisallowedTools: Write, Edit\nmaxTurns: 20\n---\n{mesh_note}\n".encode("utf-8")
+        bad_claude["agents/readonly-auditor.md"] = f"---\nname: ro\ntools: Read, Grep, Glob\ndisallowedTools: Write, Edit\npermissionMode: dontAsk\nmaxTurns: 20\n---\n{mesh_note}\n".encode("utf-8")
         c_issues = "\n".join(charter_check._check_readonly_cards_contracts("claude", "posix", "full", bad_claude))
         self.assertIn("WebSearch", c_issues)
         self.assertIn("maxTurns 必须为 35", c_issues)
         # OpenCode 使用已废弃 permissions 数组或缺少 *.pem / *.key 必须被拦截
         oc_base = (
             '---\ndescription: "ro"\nmode: subagent\npermission:\n  "*": deny\n  read:\n    "*": allow\n'
-            '    "*.env*": deny\n    "*.pem": deny\n    "*.key": deny\n  skill: allow\n---\n' + mesh_note
+            '    "*.env": deny\n    "*.env.*": deny\n    "*.env*": deny\n    "*.pem": deny\n    "*.key": deny\n'
+            '    "*.vtk": deny\n    "*.cgns": deny\n    "*.h5": deny\n'
+            '  grep: deny\n  glob: allow\n  edit: deny\n  bash: deny\n  webfetch: deny\n  task: deny\n'
+            '  skill: allow\n---\n' + mesh_note
         ).encode("utf-8")
-        oc_clean = oc_base.replace(b"skill: allow", b"skill: deny")
+        oc_clean = oc_base.replace(b"mode: subagent\n", b"mode: all\nhidden: true\n").replace(b"skill: allow", b"skill: deny")
         oc_map = {
             "agents/readonly-auditor.md": oc_base,
             "agents/readonly-collaborator.md": oc_base,

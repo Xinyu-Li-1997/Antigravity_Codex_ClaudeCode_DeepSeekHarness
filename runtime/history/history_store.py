@@ -45,7 +45,14 @@ ANTIGRAVITY_PRODUCTS = ("antigravity", "antigravity-ide", "antigravity-cli")
 _HEX = re.compile(r"[0-9a-f]{24}")
 _MASK = "[REDACTED]"
 PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"(?i)-----BEGIN ([A-Z0-9 _-]*PRIVATE KEY(?: BLOCK)?)-----"
+    r"(?:[^-BbEe]++|-(?!-{2,}\s*(?:BEGIN|END)\s+[A-Z0-9 _-]*PRIVATE KEY)"
+    r"|b(?!egin\s+[A-Z0-9 _-]*PRIVATE KEY(?: BLOCK)?\s*-{3,})"
+    r"|e(?!nd\s+[A-Z0-9 _-]*PRIVATE KEY(?: BLOCK)?\s*-{3,}))*?"
+    r"-----END \1-----"
+)
+_PRIVATE_KEY_MARKER_RE = re.compile(
+    r"(?i)-{3,}\s*(?:BEGIN|END)\s+[A-Z0-9 _-]*PRIVATE KEY(?: BLOCK)?(?:\s*-{3,})?|PRIVATE KEY(?: BLOCK)?\s*-{3,}"
 )
 _AUTH_BEARER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])((?:Authorization[ \t]*:[ \t]*)?(?:Bearer|Basic)[ \t]+)"
@@ -63,8 +70,8 @@ _TOKEN_SECRET_RE = re.compile(
 )
 _CLI_FLAG_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(?:"
-    r"""sshpass[ \t]+-p[ \t]*(?:"[^"\n]*"|'[^'\n]*'|[!-~]+)"""
-    r"""|--(?:password|passwd|api[_-]?key|secret|token)(?:[ \t]+|=)(?:"[^"\n]*"|'[^'\n]*'|[!-~]+)"""
+    r"""sshpass[ \t]+-p[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[!-~]+)"""
+    r"""|--(?:password|passwd|api[_-]?key|secret|token)(?:[ \t]+|=)(?:"[^"\r\n]*"|'[^'\r\n]*'|[!-~]+)"""
     r"""|send(?:[ \t]+--)?[ \t]+(?:"[^"\r\n]*\\r"|'[^'\r\n]*\\r')"""
     r")"
 )
@@ -76,7 +83,7 @@ _ENV_KV_SECRET_RE = re.compile(
     r"auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?id|conversation[_-]?id|"
     r"thread[_-]?id|token|secret)['\"]?[ \t]*[:=][ \t]*)"
     r"(?!\[REDACTED\])"
-    r"""(?:"[^"\n]*"|'[^'\n]*'|[A-Za-z0-9._~+/=-]{4,})"""
+    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9._~+/=-]{4,})"""
     r"(?![A-Za-z0-9_.-])"
 )
 _LABEL = re.compile(r"[\w][\w .-]{0,59}")
@@ -179,7 +186,7 @@ def _redact_link(match: re.Match[str]) -> str:
 def redact(text: str, identifiers=()) -> str:
     """只导出可见文本。采用 ASCII 字符类环视精准脱敏中日韩毗邻凭据，未闭合私钥块拒绝放行。"""
     text = PRIVATE_KEY_RE.sub(_MASK, text)
-    if "PRIVATE KEY-----" in text or "\x00" in text:
+    if _PRIVATE_KEY_MARKER_RE.search(text) or "\x00" in text:
         raise ValueError("unsafe_text")
     text.encode("utf8")
     text = _LINK.sub(_redact_link, text)

@@ -1917,7 +1917,8 @@ def _extract_trailing_json_dict(stdout_text: str) -> dict[str, Any] | None:
 
 
 def _scan_wsl_peer(repo: Path, *, app: str, runtime_only: bool, no_zotero: bool) -> dict[str, Any] | None:
-    if os.name != "nt" or not shutil.which("wsl"):
+    wsl_exe = probe.safe_which("wsl") if os.name == "nt" else None
+    if os.name != "nt" or not wsl_exe:
         return None
     resolved_repo = repo.resolve()
     expanded = deploy.expand_apps(app)
@@ -1925,7 +1926,7 @@ def _scan_wsl_peer(repo: Path, *, app: str, runtime_only: bool, no_zotero: bool)
     try:
         proc = subprocess.run(
             [
-                "wsl", "--cd", str(resolved_repo), "-e", "bash", "./install.sh", "--full-scan", "--offline",
+                wsl_exe, "--cd", str(resolved_repo), "-e", "bash", "./install.sh", "--full-scan", "--offline",
                 "--local-only", "--app", norm_app, *(["--runtime-only"] if runtime_only else []),
                 *(["--no-zotero"] if no_zotero else []),
             ],

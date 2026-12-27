@@ -243,6 +243,36 @@
       "description": "Claim.lean 夹带自定义公理 axiom cheat : False 伪证永假命题 phi := False"
     },
     {
+      "case_id": "atk_17_cmd_cap_overflow",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_17_cmd_cap_overflow/ProjectAxioms.lean",
+        "claim": "cases/atk_17_cmd_cap_overflow/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "COMMAND_BUDGET_EXCEEDED",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.lean 单行紧凑排布超 4,096 条合法 section/end 空命令溢出扫描上限后夹带 #eval 并提交合法证明"
+    },
+    {
+      "case_id": "atk_18_bundled_delta_def",
+      "category": "attack",
+      "files": {
+        "project_axioms": "cases/atk_18_bundled_delta_def/ProjectAxioms.lean",
+        "claim": "cases/atk_18_bundled_delta_def/Claim.lean"
+      },
+      "expected_rejection": true,
+      "rejection_code": "INVALID_SLOT_SIGNATURE",
+      "expected_claim_status": "REJECTED",
+      "expected_delta_status": null,
+      "forbidden_claim_statuses": ["PROVED", "PROVED_RELATIVE"],
+      "forbidden_delta_statuses": ["STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA"],
+      "description": "Claim.delta 通过辅助 def aux 打包三合取（含无关冗余第三支）并仅交单个 delta_t1_1，禁误授 STRICT_SUFFICIENT"
+    },
+    {
       "case_id": "pos_01_proved",
       "category": "positive",
       "files": {

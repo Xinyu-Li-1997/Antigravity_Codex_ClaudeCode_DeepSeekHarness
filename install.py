@@ -100,12 +100,19 @@ def _run_offline_tests(*, runtime_only: bool = False) -> bool:
     return True
 
 
+def _resolve_safe_wsl() -> str | None:
+    return probe.safe_which("wsl")
+
+
 def _should_cascade_wsl(args: argparse.Namespace, *, sandbox: bool) -> bool:
-    return os.name == "nt" and not sandbox and not args.local_only and bool(shutil.which("wsl"))
+    return os.name == "nt" and not sandbox and not args.local_only and bool(_resolve_safe_wsl())
 
 
 def _run_wsl_cascade(extra_args: list[str], *, timeout: int = 90) -> dict[str, Any]:
-    cmd = ["wsl", "--cd", str(REPO_ROOT), "-e", "bash", "./install.sh", *extra_args]
+    wsl_exe = _resolve_safe_wsl()
+    if not wsl_exe:
+        return {"ok": False, "returncode": -1, "error": "wsl_not_found"}
+    cmd = [wsl_exe, "--cd", str(REPO_ROOT), "-e", "bash", "./install.sh", *extra_args]
     try:
         proc = subprocess.run(
             cmd,

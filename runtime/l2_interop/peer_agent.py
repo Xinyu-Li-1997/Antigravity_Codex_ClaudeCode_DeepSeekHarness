@@ -17,6 +17,7 @@ import argparse
 import contextlib
 import copy
 import datetime
+import errno
 import hashlib
 import json
 import math
@@ -33,7 +34,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Sequence
 
 sys.dont_write_bytecode = True
@@ -159,6 +160,7 @@ _MAX_BUFFERED_STDOUT_BYTES = 16 * 1024 * 1024
 _MAX_BUFFERED_STDERR_BYTES = 2 * 1024 * 1024
 _MAX_VERIFY_OUTPUT_BYTES = 64 * 1024
 _GIT_HASH_MAX_BYTES = 4 * 1024 * 1024
+_GIT_HIDDEN_HASH_MAX_BYTES = 256 * 1024 * 1024
 _VERIFY_CMD_TIMEOUT_SEC = 120.0
 _QUOTA_AUTH_ERROR_CODES: frozenset[str] = frozenset({"quota_exhausted", "insufficient_balance", "missing_credential"})
 _DIAG_YA29_RE = re.compile(r"ya29\.[0-9A-Za-z._-]{7,}[0-9A-Za-z_-]")
@@ -316,7 +318,8 @@ class _BoundedLineBuffer:
 
 
 def _is_batch_wrapper(exe: str) -> bool:
-    return Path(exe).suffix.lower() in (".cmd", ".bat")
+    leaf = PureWindowsPath(str(exe or "").replace("/", "\\")).name.rstrip(" .").lower()
+    return leaf.endswith((".cmd", ".bat"))
 
 
 def _resolve_npm_cmd_shim(exe: str) -> list[str] | None:
@@ -361,9 +364,11 @@ def _resolve_npm_cmd_shim(exe: str) -> list[str] | None:
 
 
 def _validate_batch_argv(cmd: list[str], *, allow_dry_placeholder: bool = False) -> None:
-    """调用 Windows `.cmd` 或 `.bat` 包装器时拦截一切含 cmd.exe 元字符的非白名单参数。"""
+    """调用 Windows `.cmd` 或 `.bat` 包装器时拦截一切含 cmd.exe 元字符的可执行路径与非白名单参数。"""
     if not cmd or not _is_batch_wrapper(cmd[0]):
         return
+    if _CMD_META_RE.search(cmd[0]):
+        raise ValueError(f"Windows 批处理包装器拒绝包含 cmd.exe 元字符的可执行路径: {cmd[0]!r}")
     for arg in cmd[1:]:
         if _SAFE_CODEX_EFFORT_ARG_RE.fullmatch(arg):
             continue
@@ -681,21 +686,55 @@ def format_opencode_model_selector(model: str, effort: str = "") -> str:
     return f"{base}#{eff}" if eff else base
 
 
+_OPENCODE_REQUIRED_READ_DENIES: tuple[str, ...] = (
+    "*.env",
+    "*.env.*",
+    "*.env*",
+    "*.pem",
+    "*.key",
+    "*.vtk",
+    "*.cgns",
+    "*.h5",
+)
+_OPENCODE_ALLOWED_READ_ALLOWS: frozenset[str] = frozenset({"*", "*.env.example"})
+_OPENCODE_PERMISSION_TOP_DENIES: tuple[str, ...] = ("*", "grep", "edit", "bash", "webfetch", "task")
+_OPENCODE_PERMISSION_KEYS: frozenset[str] = frozenset({
+    "*",
+    "read",
+    "grep",
+    "glob",
+    "edit",
+    "bash",
+    "webfetch",
+    "task",
+    "skill",
+})
+
+
 def build_opencode_readonly_overlay(agent_name: str, *, skills: bool = True) -> dict[str, Any]:
-    """构造 OpenCode V2 `OPENCODE_CONFIG_CONTENT` 只读代理覆盖配置（采用 Permission.Ruleset 列表格式）。"""
-    permissions: list[dict[str, str]] = [
-        {"action": "*", "resource": "*", "effect": "deny"},
-        {"action": "read", "resource": "*", "effect": "allow"},
-        {"action": "read", "resource": "*.env", "effect": "deny"},
-        {"action": "read", "resource": "*.env.*", "effect": "deny"},
-        {"action": "read", "resource": "*.env.example", "effect": "allow"},
-        {"action": "grep", "resource": "*", "effect": "allow"},
-        {"action": "glob", "resource": "*", "effect": "allow"},
-        {"action": "edit", "resource": "*", "effect": "deny"},
-        {"action": "subagent", "resource": "*", "effect": "deny"},
-        {"action": "shell", "resource": "*", "effect": "deny"},
-        {"action": "skill", "resource": "*", "effect": "allow" if skills else "deny"},
-    ]
+    """构造 OpenCode V2 `OPENCODE_CONFIG_CONTENT` 只读代理覆盖配置（采用 permission 映射对象格式）。"""
+    permission: dict[str, Any] = {
+        "*": "deny",
+        "read": {
+            "*": "allow",
+            "*.env": "deny",
+            "*.env.*": "deny",
+            "*.env*": "deny",
+            "*.pem": "deny",
+            "*.key": "deny",
+            "*.vtk": "deny",
+            "*.cgns": "deny",
+            "*.h5": "deny",
+            "*.env.example": "allow",
+        },
+        "grep": "deny",
+        "glob": "allow",
+        "edit": "deny",
+        "bash": "deny",
+        "webfetch": "deny",
+        "task": "deny",
+        "skill": "allow" if skills else "deny",
+    }
     desc = (
         "Temporary read-only auditor overlay (skills enabled)"
         if skills
@@ -707,7 +746,7 @@ def build_opencode_readonly_overlay(agent_name: str, *, skills: bool = True) -> 
                 "description": desc,
                 "mode": "all",
                 "hidden": True,
-                "permissions": permissions,
+                "permission": permission,
             }
         }
     }
@@ -776,6 +815,56 @@ def _parse_yaml_scalar(raw: str) -> Any:
     return val
 
 
+def _split_yaml_mapping_line(content: str) -> tuple[str, str] | None:
+    if not content:
+        return None
+    if content[0] == '"':
+        esc = False
+        end_q = -1
+        for idx in range(1, len(content)):
+            ch = content[idx]
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                end_q = idx
+                break
+        if end_q < 1:
+            return None
+        key_obj = json.loads(content[: end_q + 1])
+        if not isinstance(key_obj, str) or not key_obj:
+            return None
+        tail = content[end_q + 1 :].lstrip(" \t")
+        if not tail.startswith(":"):
+            return None
+        return key_obj, tail[1:].strip()
+    if content[0] == "'":
+        idx = 1
+        end_q = -1
+        while idx < len(content):
+            if content[idx] == "'":
+                if idx + 1 < len(content) and content[idx + 1] == "'":
+                    idx += 2
+                    continue
+                end_q = idx
+                break
+            idx += 1
+        if end_q < 1:
+            return None
+        key_str = content[1:end_q].replace("''", "'")
+        if not key_str:
+            return None
+        tail = content[end_q + 1 :].lstrip(" \t")
+        if not tail.startswith(":"):
+            return None
+        return key_str, tail[1:].strip()
+    m_kv = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$", content)
+    if not m_kv:
+        return None
+    return m_kv.group(1), m_kv.group(2).strip()
+
+
 def _parse_opencode_frontmatter(text: str) -> dict[str, Any] | None:
     if any(ch in text for ch in _FORBIDDEN_YAML_BREAK_CHARS):
         return None
@@ -793,83 +882,90 @@ def _parse_opencode_frontmatter(text: str) -> dict[str, Any] | None:
     if end_idx is None:
         return None
     meta: dict[str, Any] = {}
-    cur_list_key: str | None = None
-    cur_item: dict[str, Any] | None = None
-    cur_dash_indent = -1
-    cur_item_key_indent = -1
-    for raw_ln in lines[1:end_idx]:
-        if "\t" in raw_ln[: len(raw_ln) - len(raw_ln.lstrip(" \t"))]:
-            return None
-        stripped_comment = _strip_yaml_comment(raw_ln)
-        if not stripped_comment.strip():
-            continue
-        indent = len(stripped_comment) - len(stripped_comment.lstrip(" "))
-        content = stripped_comment.lstrip(" ")
-        if indent == 0:
-            cur_list_key = None
-            cur_item = None
-            cur_dash_indent = -1
-            cur_item_key_indent = -1
-            m_top = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$", content)
-            if not m_top:
+    cur_top_map: dict[str, Any] | None = None
+    top_map_indent = -1
+    cur_sub_map: dict[str, Any] | None = None
+    sub_map_indent = -1
+    try:
+        for raw_ln in lines[1:end_idx]:
+            if "\t" in raw_ln[: len(raw_ln) - len(raw_ln.lstrip(" \t"))]:
                 return None
-            key, rest = m_top.group(1), m_top.group(2).strip()
-            if key in meta:
-                return None
-            if not rest:
-                meta[key] = []
-                cur_list_key = key
-            elif rest.startswith("["):
-                parsed_list = json.loads(rest)
-                if not isinstance(parsed_list, list):
-                    return None
-                meta[key] = parsed_list
-            else:
-                meta[key] = _parse_yaml_scalar(rest)
-        else:
-            if cur_list_key is None or not isinstance(meta.get(cur_list_key), list):
-                return None
+            stripped_comment = _strip_yaml_comment(raw_ln)
+            if not stripped_comment.strip():
+                continue
+            indent = len(stripped_comment) - len(stripped_comment.lstrip(" "))
+            content = stripped_comment.lstrip(" ")
             if content.startswith("-"):
-                after_dash = content[1:]
-                if after_dash and not after_dash[0].isspace():
+                return None
+            if indent == 0:
+                if (cur_top_map is not None and not cur_top_map) or (cur_sub_map is not None and not cur_sub_map):
                     return None
-                if "\t" in after_dash[: len(after_dash) - len(after_dash.lstrip(" \t"))]:
+                cur_top_map = None
+                top_map_indent = -1
+                cur_sub_map = None
+                sub_map_indent = -1
+                kv = _split_yaml_mapping_line(content)
+                if kv is None:
                     return None
-                if cur_dash_indent >= 0 and indent != cur_dash_indent:
+                key, rest = kv
+                if key in meta:
                     return None
-                cur_dash_indent = indent
-                cur_item = {}
-                cur_item_key_indent = -1
-                meta[cur_list_key].append(cur_item)
-                item_rest = after_dash.lstrip(" ")
-                if item_rest:
-                    cur_item_key_indent = indent + 1 + (len(after_dash) - len(item_rest))
-                    m_kv = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$", item_rest)
-                    if not m_kv:
-                        return None
-                    ik, iv = m_kv.group(1), m_kv.group(2).strip()
-                    if not iv or ik in cur_item:
-                        return None
-                    cur_item[ik] = _parse_yaml_scalar(iv)
+                if not rest:
+                    cur_top_map = {}
+                    meta[key] = cur_top_map
+                else:
+                    meta[key] = _parse_yaml_scalar(rest)
             else:
-                if cur_item is None or indent <= cur_dash_indent:
+                if cur_top_map is None:
                     return None
-                if cur_item_key_indent < 0:
-                    cur_item_key_indent = indent
-                elif indent != cur_item_key_indent:
+                if top_map_indent < 0:
+                    top_map_indent = indent
+                if indent == top_map_indent:
+                    if cur_sub_map is not None and not cur_sub_map:
+                        return None
+                    cur_sub_map = None
+                    sub_map_indent = -1
+                    kv = _split_yaml_mapping_line(content)
+                    if kv is None:
+                        return None
+                    k1, rest1 = kv
+                    if k1 in cur_top_map:
+                        return None
+                    if not rest1:
+                        cur_sub_map = {}
+                        cur_top_map[k1] = cur_sub_map
+                    else:
+                        cur_top_map[k1] = _parse_yaml_scalar(rest1)
+                elif indent > top_map_indent:
+                    if cur_sub_map is None:
+                        return None
+                    if sub_map_indent < 0:
+                        sub_map_indent = indent
+                    elif indent != sub_map_indent:
+                        return None
+                    kv = _split_yaml_mapping_line(content)
+                    if kv is None:
+                        return None
+                    k2, rest2 = kv
+                    if not rest2 or k2 in cur_sub_map:
+                        return None
+                    cur_sub_map[k2] = _parse_yaml_scalar(rest2)
+                else:
                     return None
-                m_kv = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$", content)
-                if not m_kv:
-                    return None
-                ik, iv = m_kv.group(1), m_kv.group(2).strip()
-                if not iv or ik in cur_item:
-                    return None
-                cur_item[ik] = _parse_yaml_scalar(iv)
+    except (ValueError, RecursionError):
+        return None
+    if (cur_top_map is not None and not cur_top_map) or (cur_sub_map is not None and not cur_sub_map):
+        return None
     return meta
 
 
-def _check_opencode_card(card: Path, permissions: list[dict[str, str]]) -> bool:
-    """按标准 frontmatter 键值结构校验 OpenCode 受管只读代理卡片，允许 YAML 注释、空白行与键顺序变化。"""
+def _check_opencode_card(
+    card: Path,
+    expected_permission: dict[str, Any] | None = None,
+    *,
+    skills: bool | None = None,
+) -> bool:
+    """按标准 frontmatter permission 二级映射结构校验 OpenCode 受管只读代理卡片，拒绝旧版 permissions 数组。"""
     if not core.is_safe_local_path(card):
         return False
     try:
@@ -879,7 +975,7 @@ def _check_opencode_card(card: Path, permissions: list[dict[str, str]]) -> bool:
         return False
     if not isinstance(meta, dict):
         return False
-    allowed_top_keys = {"name", "description", "mode", "hidden", "permissions"}
+    allowed_top_keys = {"name", "description", "mode", "hidden", "permission"}
     if set(meta.keys()) - allowed_top_keys:
         return False
     if meta.get("mode") != "all":
@@ -892,45 +988,45 @@ def _check_opencode_card(card: Path, permissions: list[dict[str, str]]) -> bool:
         return False
     if card.stem == "readonly-clean" and "hidden" in meta and meta["hidden"] is not True:
         return False
-    raw_perms = meta.get("permissions")
-    if not isinstance(raw_perms, list) or not raw_perms:
+    if expected_permission is None:
+        eff_skills = (card.stem != "readonly-clean") if skills is None else bool(skills)
+        expected_permission = build_opencode_readonly_overlay(card.stem, skills=eff_skills)["agents"][card.stem]["permission"]
+    if not isinstance(expected_permission, dict):
         return False
-    normalized: list[dict[str, str]] = []
-    for item in raw_perms:
-        if not isinstance(item, dict) or set(item.keys()) != {"action", "resource", "effect"}:
-            return False
-        act, res, eff = item.get("action"), item.get("resource"), item.get("effect")
-        if not (isinstance(act, str) and isinstance(res, str) and isinstance(eff, str)):
-            return False
-        if eff not in ("allow", "deny") or not act or not res:
-            return False
-        normalized.append({"action": act, "resource": res, "effect": eff})
-    if normalized == permissions:
-        return True
-    if normalized[0] != {"action": "*", "resource": "*", "effect": "deny"}:
+    exp_skill = ("allow" if skills else "deny") if skills is not None else expected_permission.get("skill")
+    if card.stem == "readonly-clean" and exp_skill != "deny":
         return False
-    expected_allows = {(r["action"], r["resource"]) for r in permissions if r.get("effect") == "allow"}
-    expected_denies = {(r["action"], r["resource"]) for r in permissions if r.get("effect") == "deny"}
-    seen_pairs: dict[tuple[str, str], tuple[int, str]] = {}
-    last_read_star_allow = -1
-    for idx, rule in enumerate(normalized):
-        pair = (rule["action"], rule["resource"])
-        if rule["effect"] == "allow":
-            if pair not in expected_allows:
-                return False
-            if pair == ("read", "*"):
-                last_read_star_allow = idx
-        seen_pairs[pair] = (idx, rule["effect"])
-    for req_deny in expected_denies:
-        rec = seen_pairs.get(req_deny)
-        if rec is None or rec[1] != "deny":
+    if exp_skill not in ("allow", "deny"):
+        return False
+    raw_perm = meta.get("permission")
+    if not isinstance(raw_perm, dict) or set(raw_perm.keys()) != _OPENCODE_PERMISSION_KEYS:
+        return False
+    for deny_key in _OPENCODE_PERMISSION_TOP_DENIES:
+        if raw_perm.get(deny_key) != "deny":
             return False
-    for env_pair in (("read", "*.env"), ("read", "*.env.*")):
-        if env_pair in seen_pairs and seen_pairs[env_pair][0] < last_read_star_allow:
+    if raw_perm.get("glob") != "allow" or raw_perm.get("skill") != exp_skill:
+        return False
+    read_map = raw_perm.get("read")
+    if not isinstance(read_map, dict) or not read_map:
+        return False
+    exp_read = expected_permission.get("read") if isinstance(expected_permission.get("read"), dict) else {}
+    allowed_read_allows = {
+        k for k, v in exp_read.items() if isinstance(k, str) and v == "allow"
+    } or set(_OPENCODE_ALLOWED_READ_ALLOWS)
+    required_read_denies = set(_OPENCODE_REQUIRED_READ_DENIES) | {
+        k for k, v in exp_read.items() if isinstance(k, str) and v == "deny"
+    }
+    for rk, rv in read_map.items():
+        if not isinstance(rk, str) or not rk or rv not in ("allow", "deny"):
             return False
-    for req_allow in expected_allows:
-        rec = seen_pairs.get(req_allow)
-        if rec is None or rec[1] != "allow":
+        if rv == "allow" and rk not in allowed_read_allows:
+            return False
+    if read_map.get("*") != "allow":
+        return False
+    read_keys = list(read_map.keys())
+    star_idx = read_keys.index("*")
+    for req_deny in required_read_denies:
+        if read_map.get(req_deny) != "deny" or read_keys.index(req_deny) <= star_idx:
             return False
     return True
 
@@ -984,14 +1080,10 @@ def _build_opencode_mcp_disable_overlay(
         return None
     disabled_servers: dict[str, dict[str, Any]] = {}
     for name, srv_cfg in merged_servers.items():
-        already_disabled = (srv_cfg.get("disabled") is True and srv_cfg.get("enabled") is not True) or (
-            srv_cfg.get("enabled") is False and srv_cfg.get("disabled") is not False
-        )
+        already_disabled = srv_cfg.get("disabled") is True and srv_cfg.get("enabled") is False
         if already_disabled:
             continue
-        patched = {**srv_cfg, "disabled": True}
-        if "enabled" in patched:
-            patched["enabled"] = False
+        patched = {**srv_cfg, "disabled": True, "enabled": False}
         disabled_servers[name] = patched
     if not disabled_servers:
         return None
@@ -1079,7 +1171,7 @@ def _build_opencode_env_overlay(
             overlay = rules
             if issues is not None and (not core.is_safe_local_path(card) or os.path.lexists(core.win_fs_path(card))):
                 issues.append("unreadable_card")
-        elif issues is not None and not _check_opencode_card(card, rules["agents"][agent_name]["permissions"]):
+        elif issues is not None and not _check_opencode_card(card, rules["agents"][agent_name]["permission"], skills=skills):
             issues.append("unverified_card")
         mcp_overlay = _build_opencode_mcp_disable_overlay(
             config_dir=eff_cfg_dir,
@@ -2337,24 +2429,286 @@ def _find_out_of_scope_files(changed_files: list[str] | None, allow_globs: list[
 
 
 _GitSnapshot = dict[str, tuple[str, int, int, str]]
+_GitIndexEntries = dict[str, tuple[tuple[str, str, str, str], ...]]
+
+
+def _git_index_entries(root: Path, work_rel: str = "") -> _GitIndexEntries | None:
+    """只读采集 Git 暂存区逐路径条目字典 rel -> ((status_tag, mode, oid, stage), ...)，兼容 unborn HEAD 仓库，异常返回 None。"""
+    base_root = core.strip_win_extended_drive(root)
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(base_root), "ls-files", "-v", "--stage", "-z"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=cflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    grouped: dict[str, list[tuple[str, str, str, str]]] = {}
+    for tok in (proc.stdout or b"").split(b"\x00"):
+        if not tok:
+            continue
+        if b"\t" not in tok:
+            return None
+        meta_raw, path_raw = tok.split(b"\t", 1)
+        try:
+            parts = meta_raw.decode("ascii").split()
+            raw_rel = _normalize_git_relpath(path_raw.decode("utf-8"))
+        except UnicodeError:
+            return None
+        if len(parts) != 4 or not raw_rel or Path(raw_rel).anchor or ".." in Path(raw_rel).parts:
+            return None
+        grouped.setdefault(raw_rel, []).append((parts[0], parts[1], parts[2].lower(), parts[3]))
+    return {rel: tuple(items) for rel, items in grouped.items()}
 
 
 def _index_identity(root: Path) -> bytes | None:
-    """核对候选提交与索引中的受跟踪内容，不生成 Git 对象。"""
+    """核对候选提交与索引中的受跟踪内容及标志位，不生成 Git 对象（兼容 unborn HEAD 仓库暂存区指纹）。"""
+    base_root = core.strip_win_extended_drive(root)
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
-        results = []
-        for args in (["rev-parse", "--verify", "HEAD"], ["diff", "--cached", "--raw", "--no-abbrev", "-z"]):
-            proc = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(root), *args],
+        ls_proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(base_root), "ls-files", "-v", "--stage", "-z"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
+            creationflags=cflags,
+        )
+        if ls_proc.returncode != 0:
+            return None
+        ls_digest = hashlib.sha256(ls_proc.stdout).digest()
+        head_proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(base_root), "rev-parse", "--verify", "HEAD"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
+            creationflags=cflags,
+        )
+        if head_proc.returncode == 0:
+            diff_proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(base_root), "diff", "--cached", "--raw", "--no-abbrev", "-z"],
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                creationflags=cflags,
             )
-            if proc.returncode:
+            if diff_proc.returncode != 0:
                 return None
-            results.append(hashlib.sha256(proc.stdout).digest())
-        return b"".join(results)
+            return hashlib.sha256(head_proc.stdout).digest() + hashlib.sha256(diff_proc.stdout).digest() + ls_digest
+        hs = _git_head_state(base_root)
+        if hs is not None and hs[:2] == (False, ""):
+            return hashlib.sha256(b"UNBORN\x00").digest() + ls_digest
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+_GitHeadState = tuple[bool, str, str, tuple[tuple[str, tuple[str, str]], ...]]
+
+
+def _git_refs_map(root: Path) -> dict[str, tuple[str, str]] | None:
+    """只读采集全仓 Git 引用映射 {refname: (oid.lower(), symref)}，异常、非法输出或非零退出码返回 None。"""
+    base_root = core.strip_win_extended_drive(root)
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(base_root), "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=cflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    refs: dict[str, tuple[str, str]] = {}
+    for raw_line in (proc.stdout or b"").split(b"\n"):
+        raw_line = raw_line.rstrip(b"\r")
+        if not raw_line:
+            continue
+        parts_b = raw_line.split(b"\x00")
+        if len(parts_b) != 3:
+            return None
+        ref_b, oid_b, sym_b = parts_b
+        try:
+            refname = ref_b.decode("utf-8")
+            oid = oid_b.decode("ascii").strip().lower()
+            symref = sym_b.decode("utf-8")
+        except UnicodeError:
+            return None
+        if not refname or not re.fullmatch(r"[0-9a-f]{40,64}", oid):
+            return None
+        refs[refname] = (oid, symref)
+    return refs
+
+
+def _git_head_state(root: Path) -> _GitHeadState | None:
+    """只读采集 Git HEAD 与全仓引用摘要：返回 (has_commit, head_oid, sym_ref, refs_items)，异常或非有效仓库返回 None。"""
+    base_root = core.strip_win_extended_drive(root)
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    try:
+        sym_vals: list[str] = []
+        for sym_args in (["symbolic-ref", "--no-recurse", "-q", "HEAD"], ["symbolic-ref", "-q", "HEAD"]):
+            sym = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(base_root), *sym_args],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+                check=False,
+                creationflags=cflags,
+            )
+            if sym.returncode == 0:
+                raw_val = (sym.stdout or b"").rstrip(b"\r\n")
+                if not raw_val:
+                    return None
+                try:
+                    val = raw_val.decode("utf-8")
+                except UnicodeDecodeError:
+                    return None
+                sym_vals.append(val)
+            elif sym.returncode == 1:
+                sym_vals.append("")
+            else:
+                return None
+        direct_sym, resolved_sym = sym_vals
+        sym_ref = f"{direct_sym}\x00{resolved_sym}" if direct_sym != resolved_sym else direct_sym
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(base_root), "rev-parse", "--verify", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            creationflags=cflags,
+        )
+        oid = (proc.stdout or "").strip()
+        if proc.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{40,64}", oid):
+            refs_map = _git_refs_map(base_root)
+            if refs_map is None:
+                return None
+            return (True, oid.lower(), sym_ref, tuple(sorted(refs_map.items())))
+        if not direct_sym:
+            return None
+        chk = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(base_root), "rev-parse", "--is-inside-work-tree"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            creationflags=cflags,
+        )
+        if chk.returncode == 0 and (chk.stdout or "").strip().lower() == "true":
+            refs_map = _git_refs_map(base_root)
+            if refs_map is None or (resolved_sym and resolved_sym in refs_map) or (direct_sym in refs_map):
+                return None
+            return (False, "", sym_ref, tuple(sorted(refs_map.items())))
+        return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_paths_changed_since_head(
+    root: Path,
+    head_before: _GitHeadState | tuple[bool, str],
+    head_after: _GitHeadState | tuple[bool, str],
+    work_rel: str = "",
+) -> list[str] | None:
+    """只读采集相对初始 HEAD 的新提交或变更引用提交树差异路径并集（防御提交后工作树还原、分离回退原 HEAD 与 unborn 首提逃逸）。"""
+    base_root = core.strip_win_extended_drive(root)
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    refs_before = dict(head_before[3]) if len(head_before) > 3 else {}
+    refs_after = head_after[3] if len(head_after) > 3 else ()
+    oid0 = head_before[1] if head_before[0] else ""
+    target_oids: list[str] = []
+    seen_oids: set[str] = set()
+    if head_after[0] and head_after[1] and head_after[1] != oid0:
+        seen_oids.add(head_after[1])
+        target_oids.append(head_after[1])
+    for ref_name, ref_val in refs_after:
+        ref_oid = ref_val[0] if isinstance(ref_val, tuple) else ref_val
+        if refs_before.get(ref_name) != ref_val and ref_oid and ref_oid != oid0 and ref_oid not in seen_oids:
+            seen_oids.add(ref_oid)
+            target_oids.append(ref_oid)
+
+    cmds: list[tuple[list[str], str]] = []
+    if head_before[0]:
+        for t_oid in target_oids:
+            cmds.append(
+                (
+                    [
+                        "git",
+                        "--no-optional-locks",
+                        "-C",
+                        str(base_root),
+                        "diff",
+                        "--no-ext-diff",
+                        "--name-only",
+                        "--no-renames",
+                        "-z",
+                        oid0,
+                        t_oid,
+                        "--",
+                    ],
+                    t_oid,
+                )
+            )
+    else:
+        for t_oid in target_oids:
+            cmds.append(
+                (
+                    ["git", "--no-optional-locks", "-C", str(base_root), "ls-tree", "-r", "--name-only", "-z", t_oid],
+                    t_oid,
+                )
+            )
+
+    found: set[str] = set()
+    try:
+        for cmd, t_oid in cmds:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+                check=False,
+                creationflags=cflags,
+            )
+            if proc.returncode != 0:
+                if t_oid:
+                    tp = subprocess.run(
+                        ["git", "--no-optional-locks", "-C", str(base_root), "cat-file", "-t", f"{t_oid}^{{}}"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=5,
+                        check=False,
+                        creationflags=cflags,
+                    )
+                    if tp.returncode == 0 and (tp.stdout or "").strip() == "blob":
+                        continue
+                return None
+            for tok in (proc.stdout or b"").split(b"\x00"):
+                if not tok:
+                    continue
+                try:
+                    raw_rel = _normalize_git_relpath(tok.decode("utf-8"))
+                except UnicodeError:
+                    return None
+                if not raw_rel or Path(raw_rel).anchor or ".." in Path(raw_rel).parts:
+                    return None
+                if _is_excluded_receipt_relpath(raw_rel, work_rel):
+                    continue
+                found.add(raw_rel)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sorted(found)
 
 
 def _capture_dirty_file_backups(
@@ -2388,7 +2742,48 @@ def _is_gitignore_relpath(rel: str) -> bool:
     norm = rel.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
-    return norm == ".gitignore" or norm.endswith("/.gitignore")
+    low = norm.lower()
+    return low == ".gitignore" or low.endswith("/.gitignore")
+
+
+_GIT_IGNORED_EXACT_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _git_ignored_entries(root: Path, work_rel: str = "") -> frozenset[str] | None:
+    """只读采集启动前精确被忽略的文件集合（排除回执与状态投射目录），失败或超上限闭锁返回 None。"""
+    base_root = core.strip_win_extended_drive(root)
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(base_root), "ls-files", "--others", "-i", "--exclude-standard", "-z"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=cflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    raw_out = proc.stdout or b""
+    if proc.returncode != 0 or len(raw_out) > _GIT_IGNORED_EXACT_MAX_BYTES:
+        return None
+    ig_files: set[str] = set()
+    for tok in raw_out.split(b"\x00"):
+        if not tok:
+            continue
+        try:
+            raw_rel = _normalize_git_relpath(tok.decode("utf-8"))
+        except UnicodeError:
+            return None
+        while raw_rel.startswith("./"):
+            raw_rel = raw_rel[2:]
+        clean_rel = raw_rel.rstrip("/")
+        if not clean_rel or Path(clean_rel).anchor or ".." in Path(clean_rel).parts:
+            return None
+        if _is_excluded_receipt_relpath(clean_rel, work_rel):
+            continue
+        ig_files.add(clean_rel)
+    return frozenset(ig_files)
 
 
 def _cleanup_empty_ancestors(path: Path, stop_root: Path) -> None:
@@ -2412,6 +2807,54 @@ def _cleanup_empty_ancestors(path: Path, stop_root: Path) -> None:
         break
 
 
+def _same_nt_file(root: Path, rel_a: str, rel_b: str) -> bool:
+    if os.name != "nt" or os.path.normcase(rel_a) != os.path.normcase(rel_b):
+        return False
+    p_a = root / rel_a
+    p_b = root / rel_b
+    fs_a = core.win_fs_path(p_a)
+    fs_b = core.win_fs_path(p_b)
+    try:
+        return (
+            not core.is_reparse_or_link(p_a)
+            and not core.is_reparse_or_link(p_b)
+            and os.path.lexists(fs_a)
+            and os.path.lexists(fs_b)
+            and os.path.samefile(fs_a, fs_b)
+        )
+    except OSError:
+        return False
+
+
+def _diff_git_ignored(
+    root: Path,
+    before_ig: frozenset[str],
+    after_ig: frozenset[str],
+) -> tuple[list[str], list[str]]:
+    """计算精确被忽略文件差集；禁用 casefold 合并，仅在 Windows 下对 normcase 相同且双侧 lexists+samefile 的同文件配对抵消。"""
+    raw_added = sorted(after_ig - before_ig)
+    raw_missing = sorted(before_ig - after_ig)
+    if os.name != "nt" or not raw_added or not raw_missing:
+        return raw_added, raw_missing
+    by_nc: dict[str, list[str]] = {}
+    for m in raw_missing:
+        by_nc.setdefault(os.path.normcase(m), []).append(m)
+    matched_added: set[str] = set()
+    matched_missing: set[str] = set()
+    for a in raw_added:
+        for m in by_nc.get(os.path.normcase(a), ()):
+            if m not in matched_missing and _same_nt_file(root, a, m):
+                matched_added.add(a)
+                matched_missing.add(m)
+                break
+    if not matched_added:
+        return raw_added, raw_missing
+    return (
+        [a for a in raw_added if a not in matched_added],
+        [m for m in raw_missing if m not in matched_missing],
+    )
+
+
 def _rollback_changed_files(
     cwd: Path,
     root: Path,
@@ -2422,10 +2865,64 @@ def _rollback_changed_files(
     index_identity: bytes,
     *,
     expect_full_restore: bool = True,
+    all_changed_files: Sequence[str] = (),
+    work_rel: str = "",
+    ignored_before: frozenset[str] | None = None,
+    allow_write_globs: Sequence[str] | None = None,
 ) -> str:
-    """回滚越界或违规变更（含彻底清理新建未跟踪文件 ??，同时保护因 .gitignore 被改而显露的既有文件）。"""
+    """回滚越界或违规变更（含彻底清理新建未跟踪文件 ?? 与越界新建 .gitignore，同时保护既有被忽略文件与疑似改名副本）。"""
     if _index_identity(root) != index_identity or _git_worktree_snapshot(cwd) != after:
         return "unavailable"
+    target_set = set(target_files)
+    unreverted_gitignore = any(_is_gitignore_relpath(p) for p in all_changed_files if p not in target_set)
+    if unreverted_gitignore and any(
+        rel not in backups and rel in after and after[rel][0] == "??" for rel in target_files
+    ):
+        return "unavailable"
+    ig_files = ignored_before if ignored_before is not None else frozenset()
+    ig_by_nc: dict[str, list[str]] = {}
+    if os.name == "nt":
+        for p in ig_files:
+            ig_by_nc.setdefault(os.path.normcase(p), []).append(p)
+
+    def _was_pre_ignored(rel: str) -> bool:
+        if rel in ig_files:
+            return True
+        if os.name == "nt":
+            return any(_same_nt_file(root, rel, p) for p in ig_by_nc.get(os.path.normcase(rel), ()))
+        return False
+
+    allow_list = list(allow_write_globs) if allow_write_globs else []
+    mutated = False
+    blocked_pre_ignored = False
+
+    def _try_unlink_new_file(rel: str, cur_snap: _GitSnapshot | None, *, check_digest: bool) -> bool:
+        nonlocal mutated
+        path = root / rel
+        fs_path = core.win_fs_path(path)
+        if not os.path.lexists(fs_path):
+            return True
+        if not core.is_safe_local_path(path) or core.is_reparse_or_link(path):
+            return False
+        st = fs_path.lstat()
+        if not (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 <= st.st_size <= _GIT_HASH_MAX_BYTES):
+            return False
+        if check_digest:
+            exp_sha = (
+                after[rel][3]
+                if rel in after
+                else (cur_snap[rel][3] if (cur_snap is not None and rel in cur_snap) else "")
+            )
+            if not exp_sha:
+                return False
+            cur_sha = hashlib.sha256(core.read_bounded_bytes(path, _GIT_HASH_MAX_BYTES)).hexdigest()
+            if cur_sha != exp_sha:
+                return False
+        fs_path.unlink()
+        _cleanup_empty_ancestors(path, root)
+        mutated = True
+        return True
+
     try:
         for rel in target_files:
             path = root / rel
@@ -2436,12 +2933,13 @@ def _rollback_changed_files(
                 st = fs_path.lstat()
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     return "unavailable"
-                if rel in after and not after[rel][3]:
+                if rel in after and (not after[rel][3] or (st.st_size > _GIT_HASH_MAX_BYTES and rel not in backups)):
                     return "unavailable"
 
-        # 第一阶段：先恢复已有备份文件与受跟踪文件（尤其是被篡改的 .gitignore）
+        # 阶段 1A：仅恢复 backups 与受跟踪文件，绝不对未跟踪或被忽略文件调 git restore
         untracked_candidates: list[str] = []
         restored_gitignore = False
+        pre_ig_missing = False
         for rel in target_files:
             path = root / rel
             fs_path = core.win_fs_path(path)
@@ -2449,15 +2947,23 @@ def _rollback_changed_files(
                 raw, mode = backups[rel]
                 core.atomic_write_bytes(path, raw, reject_hardlink=True)
                 fs_path.chmod(mode)
+                mutated = True
                 if _is_gitignore_relpath(rel):
                     restored_gitignore = True
             elif rel in backups:
                 fs_path.unlink(missing_ok=True)
                 _cleanup_empty_ancestors(path, root)
+                mutated = True
                 if _is_gitignore_relpath(rel):
                     restored_gitignore = True
-            elif rel in after and after[rel][0] == "??":
-                untracked_candidates.append(rel)
+            elif rel in ig_files or _was_pre_ignored(rel):
+                if not os.path.lexists(fs_path):
+                    pre_ig_missing = True
+                elif rel in after and after[rel][0] == "??":
+                    untracked_candidates.append(rel)
+            elif (rel in after and after[rel][0] == "??") or (rel not in before and rel not in after):
+                if os.path.lexists(fs_path):
+                    untracked_candidates.append(rel)
             else:
                 subprocess.run(
                     ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root),
@@ -2465,25 +2971,143 @@ def _rollback_changed_files(
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+                mutated = True
                 if _is_gitignore_relpath(rel):
                     restored_gitignore = True
 
-        # 第二阶段：彻底删除本次新建的未跟踪文件 ??（若恢复过 .gitignore，先重拍快照以排除重新被忽略的既有文件）
-        if untracked_candidates:
-            post_ignore_snap = _git_worktree_snapshot(cwd) if restored_gitignore else after
-            if post_ignore_snap is None:
+        # 阶段 1B 与阶段 2：先检查是否存在已消失的既有被忽略文件（疑似改名时禁删任何新建被忽略文件），否则按序清理越界新建文件
+        clean_failed = False
+        has_lost_pre_ig = pre_ig_missing
+        if untracked_candidates or restored_gitignore or ignored_before is not None:
+            cur_snap = _git_worktree_snapshot(cwd) if restored_gitignore else after
+            if cur_snap is None:
                 return "partial_failed"
-            for rel in untracked_candidates:
-                if rel not in before and rel in post_ignore_snap and post_ignore_snap[rel][0] == "??":
-                    path = root / rel
-                    core.win_fs_path(path).unlink(missing_ok=True)
-                    _cleanup_empty_ancestors(path, root)
+            cur_ig: frozenset[str] | None = None
+            seen_igs: set[str] = set()
+            while True:
+                cur_ig = _git_ignored_entries(root, work_rel) if ignored_before is not None else None
+                if ignored_before is not None and cur_ig is None:
+                    return "partial_failed"
+                if cur_ig is not None:
+                    ig_add_cur, ig_miss_cur = _diff_git_ignored(root, ig_files, cur_ig)
+                    if any(not os.path.lexists(core.win_fs_path(root / m)) for m in ig_miss_cur):
+                        has_lost_pre_ig = True
+                else:
+                    ig_add_cur = []
+                cand_pool = set(cur_snap) | set(untracked_candidates) | (set() if has_lost_pre_ig else set(ig_add_cur))
+                cand_igs = sorted(
+                    [
+                        r
+                        for r in cand_pool
+                        if r not in seen_igs
+                        and _is_gitignore_relpath(r)
+                        and r not in before
+                        and not _was_pre_ignored(r)
+                        and not (has_lost_pre_ig and (r not in after or (cur_ig is not None and r in cur_ig)))
+                        and os.path.lexists(core.win_fs_path(root / r))
+                        and (r in target_set or expect_full_restore or bool(_find_out_of_scope_files([r], allow_list)))
+                    ],
+                    key=lambda p: (p.count("/"), p),
+                )
+                if not cand_igs:
+                    break
+                progressed = False
+                for rel in cand_igs:
+                    seen_igs.add(rel)
+                    if not _try_unlink_new_file(rel, cur_snap, check_digest=(rel in after or rel in cur_snap)):
+                        clean_failed = True
+                        continue
+                    restored_gitignore = True
+                    cur_snap = _git_worktree_snapshot(cwd)
+                    if cur_snap is None:
+                        return "partial_failed"
+                    progressed = True
+                    break
+                if not progressed:
+                    break
+
+            if ignored_before is not None:
+                cur_ig = _git_ignored_entries(root, work_rel)
+                if cur_ig is None:
+                    return "partial_failed"
+                if any(not os.path.lexists(core.win_fs_path(root / m)) for m in _diff_git_ignored(root, ig_files, cur_ig)[1]):
+                    has_lost_pre_ig = True
+
+            phase2_targets: list[str] = [
+                r for r in untracked_candidates if not _is_gitignore_relpath(r) or r not in seen_igs
+            ]
+            if restored_gitignore and not has_lost_pre_ig:
+                phase2_set = set(phase2_targets)
+                for rel, state in sorted(cur_snap.items()):
+                    if (
+                        rel not in phase2_set
+                        and not _is_gitignore_relpath(rel)
+                        and rel not in before
+                        and state[0] == "??"
+                        and (expect_full_restore or bool(_find_out_of_scope_files([rel], allow_list)))
+                    ):
+                        phase2_targets.append(rel)
+                        phase2_set.add(rel)
+            for rel in phase2_targets:
+                if rel in before:
+                    continue
+                if _was_pre_ignored(rel):
+                    if rel in cur_snap and cur_snap[rel][0] == "??":
+                        blocked_pre_ignored = True
+                    continue
+                if has_lost_pre_ig and (rel not in after or after[rel][0] != "??" or (cur_ig is not None and rel in cur_ig)):
+                    continue
+                if not _try_unlink_new_file(rel, cur_snap, check_digest=(rel in after or rel in cur_snap)):
+                    clean_failed = True
+            if clean_failed:
+                return "partial_failed"
+            if blocked_pre_ignored or has_lost_pre_ig:
+                return "partial_failed" if mutated else "unavailable"
+
+        if ignored_before is not None:
+            ignored_after = _git_ignored_entries(root, work_rel)
+            if ignored_after is None:
+                return "partial_failed"
+            added_ig, missing_ig = _diff_git_ignored(root, ig_files, ignored_after)
+            if pre_ig_missing or any(not os.path.lexists(core.win_fs_path(root / m)) for m in missing_ig):
+                return "partial_failed" if mutated else "unavailable"
+            bad_new_ig = added_ig if expect_full_restore else _find_out_of_scope_files(added_ig, allow_list)
+            if bad_new_ig:
+                for p in bad_new_ig:
+                    if p in before or _was_pre_ignored(p):
+                        return "partial_failed"
+                    if not _try_unlink_new_file(p, None, check_digest=False):
+                        return "partial_failed"
+                ignored_after = _git_ignored_entries(root, work_rel)
+                if ignored_after is None:
+                    return "partial_failed"
+                rem_ig, missing_ig = _diff_git_ignored(root, ig_files, ignored_after)
+                if (expect_full_restore and rem_ig) or _find_out_of_scope_files(rem_ig, allow_list):
+                    return "partial_failed"
+            for p in missing_ig:
+                if (
+                    not os.path.lexists(core.win_fs_path(root / p))
+                    or expect_full_restore
+                    or bool(_find_out_of_scope_files([p], allow_list))
+                ):
+                    return "partial_failed" if mutated else "unavailable"
     except (OSError, ValueError, subprocess.SubprocessError):
         return "partial_failed"
 
     restored = _git_worktree_snapshot(cwd)
     if restored is None or _index_identity(root) != index_identity:
         return "partial_failed"
+
+    def _snap_entry_same(
+        b_st: tuple[str, int, int, str] | None,
+        r_st: tuple[str, int, int, str] | None,
+    ) -> bool:
+        if b_st is None or r_st is None:
+            return False
+        if b_st[3] and r_st[3]:
+            return (b_st[0], b_st[1], b_st[3]) == (r_st[0], r_st[1], r_st[3])
+        return b_st == r_st
+
     if expect_full_restore:
         if restored.keys() != before.keys():
             return "partial_failed"
@@ -2494,6 +3118,11 @@ def _rollback_changed_files(
                 return "partial_failed"
             if rel in before and rel not in restored:
                 return "partial_failed"
+        residual_diff = sorted(
+            p for p in (set(before) | set(restored)) if not _snap_entry_same(before.get(p), restored.get(p))
+        )
+        if _find_out_of_scope_files(residual_diff, allow_list):
+            return "partial_failed"
         check_keys = [rel for rel in target_files if rel in before]
 
     for rel in check_keys:
@@ -2513,6 +3142,7 @@ def _rollback_changed_files(
 def _git_worktree_snapshot(cwd: Path) -> _GitSnapshot | None:
     """只读采集 Git 工作树变更指纹 (xy_status, size, mtime_ns, sha256_if_le_4mib)，非 Git 目录返回 None。"""
     base_cwd = core.strip_win_extended_drive(cwd)
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
         proc = subprocess.run(
             [
@@ -2530,7 +3160,7 @@ def _git_worktree_snapshot(cwd: Path) -> _GitSnapshot | None:
             capture_output=True,
             timeout=5,
             check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+            creationflags=cflags,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2540,10 +3170,100 @@ def _git_worktree_snapshot(cwd: Path) -> _GitSnapshot | None:
     git_root = _resolve_git_root(base_cwd)
     if git_root is None:
         return None
+    try:
+        v_proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(git_root), "ls-files", "-v", "-z"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=cflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if v_proc.returncode != 0:
+        return None
+    hidden_tags: dict[str, str] = {}
+    for v_tok in (v_proc.stdout or b"").split(b"\x00"):
+        if not v_tok:
+            continue
+        if len(v_tok) < 3 or v_tok[1:2] != b" ":
+            return None
+        v_tag = v_tok[:1].decode("ascii", errors="replace")
+        if v_tag == "H":
+            continue
+        try:
+            v_rel = _normalize_git_relpath(v_tok[2:].decode("utf-8"))
+        except UnicodeError:
+            return None
+        if not v_rel or Path(v_rel).anchor or ".." in Path(v_rel).parts:
+            return None
+        hidden_tags.setdefault(v_rel, v_tag)
+
     work_rel = ""
     if base_cwd != git_root:
         with contextlib.suppress(ValueError):
             work_rel = base_cwd.relative_to(git_root).as_posix()
+
+    def _stat_digest(raw_rel: str, allow_missing: bool, *, force_hash: bool = False) -> tuple[int, int, str] | None:
+        file_path = git_root / raw_rel
+        fs_file = core.win_fs_path(file_path)
+        try:
+            st = fs_file.lstat()
+        except FileNotFoundError:
+            return (-1, -1, "") if allow_missing else None
+        except OSError:
+            return None
+        size = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+        sha256_hex = ""
+        try:
+            if force_hash:
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or core.is_reparse_or_link(file_path)
+                    or not core.is_safe_local_path(file_path)
+                    or size < 0
+                    or size > _GIT_HIDDEN_HASH_MAX_BYTES
+                ):
+                    return None
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                fd = os.open(fs_file, open_flags)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or not os.path.samestat(fst, st):
+                        return None
+                    hasher = hashlib.sha256()
+                    read_total = 0
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        read_total += len(chunk)
+                        if read_total > _GIT_HIDDEN_HASH_MAX_BYTES:
+                            return None
+                        hasher.update(chunk)
+                finally:
+                    os.close(fd)
+                if read_total != size:
+                    return None
+                end_st = fs_file.lstat()
+                if (
+                    not os.path.samestat(end_st, st)
+                    or int(end_st.st_size) != size
+                    or int(end_st.st_mtime_ns) != mtime_ns
+                ):
+                    return None
+                sha256_hex = hasher.hexdigest()
+            elif (
+                stat.S_ISREG(st.st_mode)
+                and not core.is_reparse_or_link(file_path)
+                and 0 <= size <= _GIT_HASH_MAX_BYTES
+            ):
+                sha256_hex = hashlib.sha256(core.read_bounded_bytes(file_path, _GIT_HASH_MAX_BYTES)).hexdigest()
+        except (OSError, ValueError):
+            return None
+        return (size, mtime_ns, sha256_hex)
 
     snap: _GitSnapshot = {}
     # 禁用重命名合并，使源路径的删除和目标路径的新增均接受范围检查。
@@ -2561,27 +3281,18 @@ def _git_worktree_snapshot(cwd: Path) -> _GitSnapshot | None:
             return None
         if _is_excluded_receipt_relpath(raw_rel, work_rel):
             continue
-        file_path = git_root / raw_rel
-        fs_file = core.win_fs_path(file_path)
-        size = -1
-        mtime_ns = -1
-        sha256_hex = ""
-        try:
-            st = fs_file.lstat()
-            size = int(st.st_size)
-            mtime_ns = int(st.st_mtime_ns)
-            if (
-                stat.S_ISREG(st.st_mode)
-                and not core.is_reparse_or_link(file_path)
-                and 0 <= size <= _GIT_HASH_MAX_BYTES
-            ):
-                sha256_hex = hashlib.sha256(core.read_bounded_bytes(file_path, _GIT_HASH_MAX_BYTES)).hexdigest()
-        except FileNotFoundError:
-            if "D" not in xy_status:
-                return None
-        except (OSError, ValueError):
+        is_hidden = raw_rel in hidden_tags
+        meta = _stat_digest(raw_rel, ("D" in xy_status) or is_hidden, force_hash=is_hidden)
+        if meta is None:
             return None
-        snap[raw_rel] = (xy_status, size, mtime_ns, sha256_hex)
+        snap[raw_rel] = (xy_status, *meta)
+    for raw_rel, v_tag in hidden_tags.items():
+        if raw_rel in snap:
+            continue
+        meta = _stat_digest(raw_rel, True, force_hash=True)
+        if meta is None:
+            return None
+        snap[raw_rel] = (f"~{v_tag}", *meta)
     return snap
 
 
@@ -2646,19 +3357,88 @@ def _local_state_receipt_dir(cwd: Path) -> Path:
 
 
 def _write_exclusive_json(target: Path, payload: dict[str, Any]) -> None:
-    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fs_target = core.win_fs_path(target)
-    core.win_fs_path(target.parent).mkdir(parents=True, exist_ok=True)
+    clean_target = core._ensure_safe_parent(target)
+    if core.is_reparse_or_link(clean_target):
+        raise ValueError(f"拒绝写入链接或重解析点目标: {clean_target}")
+    clean_text = core.sanitize_surrogates(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    raw = clean_text.encode("utf-8")
+    fs_target = core.win_fs_path(clean_target)
+    fs_parent = core.win_fs_path(clean_target.parent)
+    if os.path.lexists(fs_target):
+        raise FileExistsError(errno.EEXIST, "目标文件已存在", str(clean_target))
+    fs_tmp = fs_parent / f".excl_{uuid.uuid4().hex}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(fs_target, flags, 0o600 if os.name != "nt" else 0o666)
+    mode = 0o600 if os.name != "nt" else 0o666
+    fd = os.open(fs_tmp, flags, mode)
+    fp = None
     try:
-        with os.fdopen(fd, "wb") as fp:
-            fp.write(raw)
-            fp.flush()
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        raise
+        try:
+            fp = os.fdopen(fd, "wb")
+            try:
+                fp.write(raw)
+                fp.flush()
+            finally:
+                fp.close()
+        except BaseException:
+            if fp is None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise
+        if os.name == "nt":
+            os.rename(fs_tmp, fs_target)
+        else:
+            linked = False
+            try:
+                os.link(fs_tmp, fs_target)
+                linked = True
+            except OSError as exc:
+                if isinstance(exc, FileExistsError) or exc.errno == errno.EEXIST:
+                    raise
+                if os.path.lexists(fs_target):
+                    raise FileExistsError(errno.EEXIST, "目标文件已存在", str(clean_target)) from exc
+            if linked:
+                deferred_sig: BaseException | None = None
+                for _ in range(3):
+                    try:
+                        fs_tmp.unlink(missing_ok=True)
+                        break
+                    except (KeyboardInterrupt, _SignalInterrupt) as sig_exc:
+                        deferred_sig = sig_exc
+                    except OSError:
+                        break
+                if deferred_sig is not None:
+                    raise deferred_sig
+            else:
+                with contextlib.suppress(OSError):
+                    fs_tmp.unlink(missing_ok=True)
+                t_fd = os.open(fs_target, flags, mode)
+                t_fp = None
+                try:
+                    t_fp = os.fdopen(t_fd, "wb")
+                    try:
+                        t_fp.write(raw)
+                        t_fp.flush()
+                    finally:
+                        t_fp.close()
+                except BaseException:
+                    if t_fp is None:
+                        with contextlib.suppress(OSError):
+                            os.close(t_fd)
+                    with contextlib.suppress(OSError):
+                        fs_target.unlink(missing_ok=True)
+                    raise
+    finally:
+        fin_deferred: BaseException | None = None
+        for _ in range(3):
+            try:
+                fs_tmp.unlink(missing_ok=True)
+                break
+            except (KeyboardInterrupt, _SignalInterrupt) as sig_exc:
+                fin_deferred = sig_exc
+            except OSError:
+                break
+        if fin_deferred is not None:
+            raise fin_deferred
 
 
 def _safe_write_terminal_receipt(primary_json: Path, payload: dict[str, Any], *, work_dir: Path) -> Path:
@@ -2716,6 +3496,8 @@ def _normalize_contract_exit_code(
     """将顶层退出码严格收敛至 core.PEER_EXIT_CODES = {0, 1, 2, 3, 4, 5, 124, 130}。"""
     if error_code == "scope_violation":
         rc = 3
+    elif error_code == "readonly_violation":
+        rc = 1
     elif error_code in ("slice_budget_exceeded", "directory_wildcard_forbidden"):
         rc = 4
     elif interrupted or error_code == "interrupted":
@@ -3198,15 +3980,49 @@ def run_peer(
     env.update({"UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1", **oc_extra_env})
     snap_before = _git_worktree_snapshot(work_dir)
     git_root = _resolve_git_root(work_dir)
-    if snap_before is None and (allow_write_globs or isolated_candidate or (eff_readonly and git_root is not None)):
+    if ((allow_write_globs or isolated_candidate) and (snap_before is None or git_root is None)) or (
+        eff_readonly and ((snap_before is None) != (git_root is None))
+    ):
         return _reject_early(2, "snapshot_unavailable", "无法核对初始 Git 工作区，任务未启动", model_info)
-    index_identity = None
-    pre_dirty_backups = None
-    if git_root is not None and snap_before is not None and (isolated_candidate or allow_write_globs):
+    git_work_rel = ""
+    if git_root is not None and work_dir != git_root:
+        with contextlib.suppress(ValueError):
+            git_work_rel = work_dir.relative_to(git_root).as_posix()
+    head_before: _GitHeadState | None = None
+    index_identity: bytes | None = None
+    idx_entries_before: _GitIndexEntries | None = None
+    ignored_before: frozenset[str] | None = None
+    pre_dirty_backups: dict[str, tuple[bytes, int] | None] | None = None
+    if git_root is not None and snap_before is not None and (eff_readonly or allow_write_globs or isolated_candidate):
+        ignored_before = _git_ignored_entries(git_root, git_work_rel)
+        if ignored_before is None:
+            return _reject_early(2, "snapshot_unavailable", "无法核对初始 Git 忽略条目状态，任务未启动", model_info)
+        head_before = _git_head_state(git_root)
         index_identity = _index_identity(git_root)
-        pre_dirty_backups = _capture_dirty_file_backups(git_root, snap_before)
+        idx_entries_before = _git_index_entries(git_root, git_work_rel)
+        if head_before is None or index_identity is None or idx_entries_before is None:
+            return _reject_early(2, "snapshot_unavailable", "无法核对初始 Git HEAD 或索引状态，任务未启动", model_info)
+        if isolated_candidate or allow_write_globs:
+            pre_dirty_backups = _capture_dirty_file_backups(git_root, snap_before)
         if isolated_candidate and (index_identity is None or pre_dirty_backups is None):
             return _reject_early(2, "backup_unavailable", "无法确认候选版本、索引或完整备份，任务未启动", model_info)
+
+    def _merge_head_changed_paths(
+        worktree_diff: set[str],
+        cur_head: _GitHeadState,
+        idx_changed: set[str],
+        *,
+        h_moved: bool,
+    ) -> tuple[list[str], bool]:
+        assert snap_before is not None and git_root is not None and head_before is not None
+        cset = set(worktree_diff) | idx_changed
+        if not h_moved:
+            return sorted(cset), False
+        extra = _git_paths_changed_since_head(git_root, head_before, cur_head, git_work_rel)
+        if extra is None:
+            return sorted(cset), True
+        cset.update(extra)
+        return sorted(cset), False
 
     def rollback_changes(all_changes: list[str], oos_changes: list[str], current: _GitSnapshot) -> str:
         if isolated_candidate:
@@ -3215,11 +4031,19 @@ def run_peer(
             return _rollback_changed_files(
                 work_dir, git_root, all_changes, snap_before, current, pre_dirty_backups, index_identity,
                 expect_full_restore=True,
+                all_changed_files=all_changes,
+                work_rel=git_work_rel,
+                ignored_before=ignored_before,
+                allow_write_globs=allow_write_globs,
             )
         if allow_write_globs and oos_changes and git_root is not None and snap_before is not None and pre_dirty_backups is not None and index_identity is not None:
             return _rollback_changed_files(
                 work_dir, git_root, oos_changes, snap_before, current, pre_dirty_backups, index_identity,
                 expect_full_restore=False,
+                all_changed_files=all_changes,
+                work_rel=git_work_rel,
+                ignored_before=ignored_before,
+                allow_write_globs=allow_write_globs,
             )
         return "not_attempted_shared"
     start_t = time.monotonic()
@@ -3248,13 +4072,123 @@ def run_peer(
     aborted_by_interrupt = False
     aborted_sig_code: int | None = None
     running_receipt: dict[str, Any] = {}
+    receipt: dict[str, Any] = {}
     changed_files: list[str] | None = None
     changed_files_count: int | None = None
     out_of_scope_files: list[str] = []
     rollback_status = "not_required"
+    worktree_checked = False
     verify_exit_code: int | None = None
     final_text = ""
+    error_code = ""
+    error_detail = ""
+    exit_code: int | None = None
+    committed_exit_code: int | None = None
+    caught_interrupt: BaseException | None = None
+    finished_projected = False
     projection_name = f"receipt_{ts}_{canon}_{rid}_finished.json"
+    _receipt_contract_keys = frozenset(core.SUBAGENT_RECEIPT_KEYS)
+
+    def _is_valid_terminal_receipt_obj(obj: Any) -> bool:
+        if not (
+            isinstance(obj, dict)
+            and obj.get("status") == "completed"
+            and type(obj.get("exit_code")) is int
+            and obj["exit_code"] in core.PEER_EXIT_CODES
+            and _receipt_contract_keys.issubset(obj.keys())
+            and isinstance(obj.get("client"), str)
+            and bool(obj["client"])
+            and isinstance(obj.get("timestamp"), str)
+            and bool(obj["timestamp"])
+        ):
+            return False
+        if "target" in obj and (not isinstance(obj["target"], str) or not obj["target"]):
+            return False
+        obj.setdefault("target", obj["client"])
+        return True
+
+    def _safe_project_finished(rec_obj: Any) -> None:
+        nonlocal finished_projected
+        if finished_projected or not isinstance(rec_obj, dict):
+            return
+        if not (_receipt_contract_keys.issubset(rec_obj.keys()) and isinstance(rec_obj.get("timestamp"), str) and bool(rec_obj["timestamp"])):
+            return
+        _project_finished(work_dir, projection_name, rec_obj)
+        finished_projected = True
+
+    def _read_existing_terminal_receipt() -> tuple[int, dict[str, Any]] | None:
+        cands = [json_path, json_path.with_name(json_path.stem + ".final.json")]
+        with contextlib.suppress(OSError, ValueError):
+            cands.append(_local_state_receipt_dir(work_dir) / json_path.name)
+        for cand in cands:
+            try:
+                if not os.path.lexists(core.win_fs_path(cand)):
+                    continue
+                obj = json.loads(core.read_bounded_bytes(cand, 262_144).decode("utf-8"))
+            except (OSError, ValueError, RecursionError):
+                continue
+            if _is_valid_terminal_receipt_obj(obj):
+                return obj["exit_code"], obj
+        return None
+
+    def _build_fallback_receipt(fb_err: str, fb_rc: int, fb_verdict: str, fb_detail: str) -> dict[str, Any]:
+        fb_peak, fb_compacted = _finalize_stream_telemetry(telemetry_state)
+        _, token = _compute_receipt_verdict(
+            eff_readonly=eff_readonly,
+            exit_code=fb_rc,
+            error_code=fb_err,
+            verify_exit_code=verify_exit_code,
+            final_text=final_text,
+            compaction_detected=fb_compacted,
+        )
+        fb_summary = (
+            f"[{fb_err} | cleanup={cleanup_status}]"
+            if fb_detail == fb_err
+            else f"[{fb_err} | cleanup={cleanup_status}] {fb_detail[:260]}"
+        )
+        fb_scope_violation = (
+            False
+            if not worktree_checked
+            else bool(
+                out_of_scope_files
+                or (eff_readonly and changed_files)
+                or error_code in ("scope_violation", "readonly_violation")
+            )
+        )
+        fallback_body: dict[str, Any] = {
+            **running_receipt,
+            **model_info,
+            "ok": False,
+            "review_decision_explicit": token is not None,
+            "changed_files": changed_files,
+            "changed_files_count": changed_files_count,
+            "out_of_scope_files": out_of_scope_files or None,
+            "scope_violation": fb_scope_violation,
+            "rollback_status": rollback_status,
+            "verify_exit_code": verify_exit_code,
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "duration_sec": round(time.monotonic() - start_t, 2),
+            "cleanup_status": cleanup_status,
+            "stderr_line_count": stderr_buf.total_count,
+            "timed_out": timed_out,
+            "error_detail": fb_detail,
+            "summary": fb_summary,
+        }
+        return _ensure_receipt_contract(
+            fallback_body,
+            client=canon,
+            model=resolved_model,
+            preset=preset,
+            status="completed",
+            verdict=fb_verdict,
+            exit_code=fb_rc,
+            process_exit_code=proc.returncode if proc is not None else None,
+            error_code=fb_err,
+            review_decision_token=token,
+            compaction_detected=fb_compacted,
+            peak_input_tokens=fb_peak,
+        )
+
     try:
         try:
             if not core.is_safe_local_path(stream_path.parent) or os.path.lexists(core.win_fs_path(stream_path)):
@@ -3527,13 +4461,6 @@ def run_peer(
                 ok_clean = _run_cleanup_command(clean_cmd, cwd=work_dir, env=env, timeout=15.0)
                 cleanup_status = "removed" if ok_clean else "failed"
 
-        snap_mid = _git_worktree_snapshot(work_dir) if snap_before is not None else None
-        if snap_before is not None and snap_mid is not None:
-            changed_files = sorted(
-                p for p in (set(snap_before) | set(snap_mid)) if snap_before.get(p) != snap_mid.get(p)
-            )
-            changed_files_count = len(changed_files)
-
         parsed = _extract_stream_info(
             canon,
             raw_buf.lines,
@@ -3557,27 +4484,134 @@ def run_peer(
                 error_detail = _redact_diagnostic_text(stderr_tail)
         stream_error_detail = error_detail
 
-        out_of_scope_files = _find_out_of_scope_files(changed_files, allow_write_globs)
-        if snap_before is not None and snap_mid is None:
-            error_code = error_code or "snapshot_unavailable"
-            rollback_status = "unavailable"
-            error_detail = f"{error_detail} 工作区差异核对失败".strip()
-        elif eff_readonly and changed_files:
-            error_code = "readonly_violation"
-            rollback_status = rollback_changes(changed_files, changed_files, snap_mid)
-            ro_note = f"只读预设下检测到工作区文件变更 ({len(changed_files)}): {', '.join(changed_files[:6])}"
-            error_detail = f"{error_detail} | {ro_note}" if error_detail else ro_note
-        elif out_of_scope_files:
-            error_code = "scope_violation"
-            rollback_status = rollback_changes(changed_files or out_of_scope_files, out_of_scope_files, snap_mid)
-            sc_note = f"检测到超出 --allow-write 白名单的文件变更 ({len(out_of_scope_files)}): {', '.join(out_of_scope_files[:6])}"
-            error_detail = f"{error_detail} | {sc_note}" if error_detail else sc_note
-        elif isolated_candidate and _index_identity(git_root) != index_identity:
-            error_code = error_code or "candidate_changed"
-            rollback_status = "unavailable"
-            error_detail = f"{error_detail} 候选版本或 Git 索引发生变化".strip()
-        elif (timed_out or failure == "interrupted") and not eff_readonly and changed_files and (allow_write_globs or isolated_candidate):
-            rollback_status = rollback_changes(changed_files, out_of_scope_files, snap_mid)
+        snap_mid = _git_worktree_snapshot(work_dir) if snap_before is not None else None
+        head_after = _git_head_state(git_root) if (git_root is not None and head_before is not None) else None
+        idx_after = _index_identity(git_root) if (git_root is not None and head_before is not None) else None
+        idx_entries_after = (
+            _git_index_entries(git_root, git_work_rel)
+            if (git_root is not None and idx_entries_before is not None)
+            else None
+        )
+        ignored_mid = (
+            _git_ignored_entries(git_root, git_work_rel)
+            if (git_root is not None and ignored_before is not None)
+            else None
+        )
+        snap_check_failed = bool(
+            (snap_before is not None and snap_mid is None)
+            or (
+                head_before is not None
+                and (head_after is None or idx_after is None or idx_entries_after is None)
+            )
+            or (ignored_before is not None and ignored_mid is None)
+        )
+        idx_changed_paths = (
+            {
+                p
+                for p in (set(idx_entries_before) | set(idx_entries_after))
+                if idx_entries_before.get(p) != idx_entries_after.get(p)
+            }
+            if (idx_entries_before is not None and idx_entries_after is not None)
+            else set()
+        )
+        head_moved = bool(head_before is not None and head_after is not None and head_after != head_before)
+        index_moved = bool(
+            bool(idx_changed_paths)
+            or (
+                not snap_check_failed
+                and head_before is not None
+                and head_after is not None
+                and (
+                    (index_identity is not None and idx_after != index_identity)
+                    or (index_identity is None and idx_after is not None)
+                )
+            )
+        )
+        head_diff_failed = False
+        _cand_changed: list[str] | None = None
+        _cand_count: int | None = None
+        _worktree_diff = (
+            {p for p in (set(snap_before) | set(snap_mid)) if snap_before.get(p) != snap_mid.get(p)}
+            if (snap_before is not None and snap_mid is not None)
+            else set()
+        )
+        if git_root is not None and ignored_before is not None and ignored_mid is not None:
+            ig_added_mid, ig_missing_mid = _diff_git_ignored(git_root, ignored_before, ignored_mid)
+            _worktree_diff.update(ig_added_mid)
+            _worktree_diff.update(ig_missing_mid)
+        if snap_before is not None and snap_mid is not None and not snap_check_failed:
+            if head_before is not None and head_after is not None and (head_moved or index_moved):
+                _cand_changed, head_diff_failed = _merge_head_changed_paths(
+                    _worktree_diff, head_after, idx_changed_paths, h_moved=head_moved
+                )
+            else:
+                _cand_changed = sorted(_worktree_diff | idx_changed_paths)
+            _cand_count = len(_cand_changed)
+        elif _worktree_diff or idx_changed_paths:
+            _cand_changed = sorted(_worktree_diff | idx_changed_paths)
+            _cand_count = len(_cand_changed)
+
+        _cand_oos = _find_out_of_scope_files(_cand_changed, allow_write_globs)
+        _next_err = error_code
+        _next_detail = error_detail
+        _next_rb = rollback_status
+        _pending_rb: tuple[list[str], list[str], _GitSnapshot] | None = None
+        if eff_readonly and (_cand_changed or head_moved or index_moved):
+            _next_err = "readonly_violation"
+            if _cand_changed:
+                ro_note = f"只读预设下检测到工作区文件变更 ({len(_cand_changed)}): {', '.join(_cand_changed[:6])}"
+            else:
+                ro_note = "只读预设下检测到未授权的 Git HEAD 或索引变更"
+            _next_detail = f"{_next_detail} | {ro_note}" if _next_detail else ro_note
+            if head_moved or index_moved or snap_mid is None or snap_check_failed:
+                _next_rb = "unavailable"
+            else:
+                _next_rb = "interrupted"
+                _pending_rb = (_cand_changed or [], _cand_changed or [], snap_mid)
+        elif _cand_oos or (allow_write_globs and (head_moved or (index_moved and not idx_changed_paths))):
+            _next_err = "scope_violation"
+            if _cand_oos:
+                sc_note = f"检测到超出 --allow-write 白名单的文件变更 ({len(_cand_oos)}): {', '.join(_cand_oos[:6])}"
+            elif head_moved:
+                sc_note = "检测到未授权的 Git HEAD 提交变更（越出 --allow-write 工作树白名单）"
+            else:
+                sc_note = "检测到无法归因至 --allow-write 白名单路径的 Git 索引变更"
+            _next_detail = f"{_next_detail} | {sc_note}" if _next_detail else sc_note
+            if head_moved or index_moved or snap_mid is None or snap_check_failed:
+                _next_rb = "unavailable"
+            else:
+                _next_rb = "interrupted"
+                _pending_rb = (_cand_changed or _cand_oos, _cand_oos, snap_mid)
+        elif isolated_candidate and (head_moved or index_moved):
+            if not _next_err or _next_err not in ("timeout", "interrupted", *_QUOTA_AUTH_ERROR_CODES):
+                _next_err = "candidate_changed"
+            _next_rb = "unavailable"
+            _next_detail = f"{_next_detail} 候选版本或 Git 索引发生变化".strip()
+        elif snap_check_failed:
+            _next_err = _next_err or "snapshot_unavailable"
+            _next_rb = "unavailable"
+            _next_detail = f"{_next_detail} 工作区差异核对失败".strip()
+            _cand_changed = _cand_count = None
+        elif head_diff_failed:
+            _next_err = _next_err or "snapshot_unavailable"
+            _next_rb = "unavailable"
+            _next_detail = f"{_next_detail} Git 提交或索引差异核对失败".strip()
+        elif (timed_out or failure == "interrupted") and not eff_readonly and _cand_changed and (allow_write_globs or isolated_candidate):
+            if head_moved or index_moved or snap_mid is None:
+                _next_rb = "unavailable"
+            else:
+                _next_rb = "interrupted"
+                _pending_rb = (_cand_changed, _cand_oos, snap_mid)
+
+        error_code = _next_err
+        error_detail = _next_detail
+        rollback_status = _next_rb
+        changed_files = _cand_changed
+        changed_files_count = _cand_count
+        out_of_scope_files = _cand_oos
+        worktree_checked = True
+        if _pending_rb is not None:
+            rollback_status = rollback_changes(*_pending_rb)
 
         if not error_code:
             if proc_code:
@@ -3614,6 +4648,7 @@ def run_peer(
         ):
             verify_env = dict(os.environ)
             verify_env.update({"UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1"})
+            worktree_checked = False
             try:
                 verify_exit_code, verify_out = _run_verify_command(
                     clean_verify_cmd,
@@ -3625,42 +4660,214 @@ def run_peer(
                 # 自检中断也可能留下修改。异常继续向上传播，由终态回执保留原中断码。
                 if snap_before is not None:
                     snap_post_verify = _git_worktree_snapshot(work_dir)
-                    if snap_post_verify is not None:
-                        changed_files = sorted(
-                            p for p in (set(snap_before) | set(snap_post_verify)) if snap_before.get(p) != snap_post_verify.get(p)
+                    head_post = _git_head_state(git_root) if (git_root is not None and head_before is not None) else None
+                    idx_post = _index_identity(git_root) if (git_root is not None and head_before is not None) else None
+                    idx_entries_post = (
+                        _git_index_entries(git_root, git_work_rel)
+                        if (git_root is not None and idx_entries_before is not None)
+                        else None
+                    )
+                    ignored_post = (
+                        _git_ignored_entries(git_root, git_work_rel)
+                        if (git_root is not None and ignored_before is not None)
+                        else None
+                    )
+                    post_head_moved = bool(head_before is not None and head_post is not None and head_post != head_before)
+                    post_idx_changed = (
+                        {
+                            p
+                            for p in (set(idx_entries_before) | set(idx_entries_post))
+                            if idx_entries_before.get(p) != idx_entries_post.get(p)
+                        }
+                        if (idx_entries_before is not None and idx_entries_post is not None)
+                        else set()
+                    )
+                    step_idx_changed = (
+                        {
+                            p
+                            for p in (set(idx_entries_after) | set(idx_entries_post))
+                            if idx_entries_after.get(p) != idx_entries_post.get(p)
+                        }
+                        if (idx_entries_after is not None and idx_entries_post is not None)
+                        else set()
+                    )
+                    post_worktree_diff = (
+                        {
+                            p
+                            for p in (set(snap_before) | set(snap_post_verify))
+                            if snap_before.get(p) != snap_post_verify.get(p)
+                        }
+                        if snap_post_verify is not None
+                        else set()
+                    )
+                    if git_root is not None and ignored_before is not None and ignored_post is not None:
+                        ig_added_post, ig_missing_post = _diff_git_ignored(git_root, ignored_before, ignored_post)
+                        post_worktree_diff.update(ig_added_post)
+                        post_worktree_diff.update(ig_missing_post)
+                    step_ig_changed: set[str] = set()
+                    if git_root is not None and ignored_mid is not None and ignored_post is not None:
+                        step_ig_add, step_ig_miss = _diff_git_ignored(git_root, ignored_mid, ignored_post)
+                        step_ig_changed.update(step_ig_add)
+                        step_ig_changed.update(step_ig_miss)
+                    if (
+                        snap_post_verify is not None
+                        and (ignored_before is None or ignored_post is not None)
+                        and not (
+                            head_before is not None
+                            and (head_post is None or idx_post is None or idx_entries_post is None)
                         )
-                        changed_files_count = len(changed_files)
-                        post_oos = _find_out_of_scope_files(changed_files, allow_write_globs)
-                        if post_oos:
-                            out_of_scope_files = post_oos
-                            rollback_status = rollback_changes(changed_files, post_oos, snap_post_verify)
+                    ):
+                        post_index_moved = bool(
+                            bool(post_idx_changed)
+                            or (
+                                head_before is not None
+                                and head_post is not None
+                                and (
+                                    (index_identity is not None and idx_post != index_identity)
+                                    or (index_identity is None and idx_post is not None)
+                                )
+                            )
+                        )
+                        step_index_moved = bool(
+                            bool(step_idx_changed)
+                            or (
+                                head_before is not None
+                                and head_post is not None
+                                and (
+                                    (idx_after is not None and idx_post != idx_after)
+                                    or (idx_after is None and idx_post is not None)
+                                )
+                            )
+                        )
+                        post_diff_failed = False
+                        if head_before is not None and head_post is not None and (post_head_moved or post_index_moved or step_index_moved):
+                            _post_changed, post_diff_failed = _merge_head_changed_paths(
+                                post_worktree_diff,
+                                head_post,
+                                post_idx_changed,
+                                h_moved=post_head_moved,
+                            )
+                        else:
+                            _post_changed = sorted(post_worktree_diff | post_idx_changed)
+                        _post_count = len(_post_changed)
+                        post_oos = _find_out_of_scope_files(_post_changed, allow_write_globs)
+                        _v_err = error_code
+                        _v_rc = exit_code
+                        _v_detail = error_detail
+                        _v_rb = rollback_status
+                        _v_oos = out_of_scope_files
+                        _v_pending_rb: tuple[list[str], list[str], _GitSnapshot] | None = None
+                        if post_oos or (
+                            allow_write_globs
+                            and (
+                                post_head_moved
+                                or (post_index_moved and not post_idx_changed)
+                                or (step_index_moved and not step_idx_changed)
+                            )
+                        ):
+                            _v_oos = post_oos
+                            _v_err = "scope_violation"
+                            _v_rc = 3
+                            if post_oos:
+                                pv_note = f"自检命令产生了超出 --allow-write 白名单的变更 ({len(post_oos)}): {', '.join(post_oos[:6])}"
+                            elif post_head_moved:
+                                pv_note = "自检命令产生了未授权的 Git HEAD 提交变更（越出 --allow-write 工作树白名单）"
+                            else:
+                                pv_note = "自检命令产生了无法归因至 --allow-write 白名单路径的 Git 索引变更"
+                            _v_detail = f"{_v_detail} | {pv_note}" if _v_detail else pv_note
+                            if post_head_moved or post_index_moved or step_index_moved:
+                                _v_rb = "unavailable"
+                            else:
+                                _v_rb = "interrupted"
+                                _v_pending_rb = (_post_changed, post_oos, snap_post_verify)
+                        elif isolated_candidate and (post_head_moved or post_index_moved or step_index_moved):
+                            if not _v_err or _v_err in ("compaction_detected", "compaction_degraded"):
+                                _v_err = "candidate_changed"
+                            _v_rc = _normalize_contract_exit_code(
+                                timed_out=timed_out,
+                                interrupted=(failure == "interrupted"),
+                                error_code=_v_err,
+                                compaction_detected=compaction_detected,
+                            )
+                            _v_rb = "unavailable"
+                            _v_detail = f"{_v_detail} 自检后候选版本或 Git 索引发生变化".strip()
+                        elif post_diff_failed:
+                            if not _v_err or _v_err in ("compaction_detected", "compaction_degraded"):
+                                _v_err = "snapshot_unavailable"
+                            _v_rc = _normalize_contract_exit_code(
+                                timed_out=timed_out,
+                                interrupted=(failure == "interrupted"),
+                                error_code=_v_err,
+                                compaction_detected=compaction_detected,
+                            )
+                            _v_rb = "unavailable"
+                            _v_detail = f"{_v_detail} 自检后 Git 提交或索引差异核对失败".strip()
+                        elif verify_exit_code is None and _post_changed and (allow_write_globs or isolated_candidate):
+                            if post_head_moved or post_index_moved or step_index_moved:
+                                _v_rb = "unavailable"
+                            else:
+                                _v_rb = "interrupted"
+                                _v_pending_rb = (_post_changed, post_oos, snap_post_verify)
+                        error_code = _v_err
+                        exit_code = _v_rc
+                        error_detail = _v_detail
+                        rollback_status = _v_rb
+                        changed_files = _post_changed
+                        changed_files_count = _post_count
+                        out_of_scope_files = _v_oos
+                        worktree_checked = True
+                        if _v_pending_rb is not None:
+                            rollback_status = rollback_changes(*_v_pending_rb)
+                    else:
+                        _known_post_changed = sorted(
+                            post_worktree_diff | post_idx_changed | step_idx_changed | step_ig_changed
+                        )
+                        _known_post_oos = _find_out_of_scope_files(_known_post_changed, allow_write_globs)
+                        if _known_post_oos or (post_head_moved and allow_write_globs):
                             error_code = "scope_violation"
                             exit_code = 3
-                            pv_note = f"自检命令产生了超出 --allow-write 白名单的变更 ({len(post_oos)}): {', '.join(post_oos[:6])}"
+                            if _known_post_oos:
+                                pv_note = f"自检命令产生了超出 --allow-write 白名单的变更 ({len(_known_post_oos)}): {', '.join(_known_post_oos[:6])}"
+                            else:
+                                pv_note = "自检命令产生了未授权的 Git HEAD 提交变更（越出 --allow-write 工作树白名单）"
                             error_detail = f"{error_detail} | {pv_note}" if error_detail else pv_note
-                        elif isolated_candidate and _index_identity(git_root) != index_identity:
-                            error_code = error_code or "candidate_changed"
+                            changed_files = _known_post_changed or None
+                            changed_files_count = len(_known_post_changed) if _known_post_changed else None
+                            out_of_scope_files = _known_post_oos
+                        elif isolated_candidate and (post_head_moved or bool(post_idx_changed) or bool(step_idx_changed)):
+                            if not error_code or error_code in ("compaction_detected", "compaction_degraded"):
+                                error_code = "candidate_changed"
                             exit_code = _normalize_contract_exit_code(
                                 timed_out=timed_out,
                                 interrupted=(failure == "interrupted"),
                                 error_code=error_code,
                                 compaction_detected=compaction_detected,
                             )
-                            rollback_status = "unavailable"
                             error_detail = f"{error_detail} 自检后候选版本或 Git 索引发生变化".strip()
-                        elif verify_exit_code is None and changed_files and (allow_write_globs or isolated_candidate):
-                            rollback_status = rollback_changes(changed_files, post_oos, snap_post_verify)
-                    else:
-                        changed_files = changed_files_count = None
-                        error_code = error_code or "snapshot_unavailable"
-                        exit_code = _normalize_contract_exit_code(
-                            timed_out=timed_out,
-                            interrupted=(failure == "interrupted"),
-                            error_code=error_code,
-                            compaction_detected=compaction_detected,
-                        )
+                            changed_files = _known_post_changed or None
+                            changed_files_count = len(_known_post_changed) if _known_post_changed else None
+                            out_of_scope_files = []
+                        else:
+                            _v_err = (
+                                "snapshot_unavailable"
+                                if (not error_code or error_code in ("compaction_detected", "compaction_degraded"))
+                                else error_code
+                            )
+                            _v_rc = _normalize_contract_exit_code(
+                                timed_out=timed_out,
+                                interrupted=(failure == "interrupted"),
+                                error_code=_v_err,
+                                compaction_detected=compaction_detected,
+                            )
+                            error_code = _v_err
+                            exit_code = _v_rc
+                            error_detail = f"{error_detail} 自检后工作区差异核对失败".strip()
+                            changed_files = changed_files_count = None
+                            out_of_scope_files = []
                         rollback_status = "unavailable"
-                        error_detail = f"{error_detail} 自检后工作区差异核对失败".strip()
+                        worktree_checked = True
+                else:
+                    worktree_checked = True
             if verify_exit_code != 0:
                 v_tag = f"[verify_failed rc={verify_exit_code}]"
                 v_note = f"{v_tag} {verify_out}".strip() if verify_out else v_tag
@@ -3731,7 +4938,11 @@ def run_peer(
             "changed_files": changed_files,
             "changed_files_count": changed_files_count,
             "out_of_scope_files": out_of_scope_files or None,
-            "scope_violation": bool(out_of_scope_files or (eff_readonly and changed_files)),
+            "scope_violation": bool(
+                out_of_scope_files
+                or (eff_readonly and changed_files)
+                or error_code in ("scope_violation", "readonly_violation")
+            ),
             "snapshot_timing": "before_primary_and_after_verify",
             "rollback_status": rollback_status,
             "verify_exit_code": verify_exit_code,
@@ -3752,66 +4963,155 @@ def run_peer(
             peak_input_tokens=peak_input_tokens,
         )
         written_rcpt_path = _safe_write_terminal_receipt(json_path, receipt, work_dir=work_dir)
-        receipt["receipt_file"] = str(written_rcpt_path)
+        committed_exit_code = exit_code
         terminal_receipt_written = True
+        receipt["receipt_file"] = str(written_rcpt_path)
         with contextlib.suppress(OSError):
             core.win_fs_path(running_json_path).unlink(missing_ok=True)
-        _project_finished(work_dir, projection_name, receipt)
+        _safe_project_finished(receipt)
         return exit_code, {**receipt, "final_text": final_text}
-    except (KeyboardInterrupt, _SignalInterrupt):
+    except (KeyboardInterrupt, _SignalInterrupt) as exc:
         aborted_by_interrupt = True
         aborted_sig_code = 130
+        caught_interrupt = exc
         raise
-    finally:
-        if running_receipt_written and not terminal_receipt_written:
-            fb_err = "interrupted" if (aborted_by_interrupt or failure == "interrupted") else "internal_error"
-            fb_rc = 130 if fb_err == "interrupted" else 1
-            if error_code == "scope_violation":
-                fb_rc = 3
-            fb_peak, fb_compacted = _finalize_stream_telemetry(telemetry_state)
-            _, token = _compute_receipt_verdict(
-                eff_readonly=eff_readonly, exit_code=fb_rc, error_code=fb_err,
-                verify_exit_code=verify_exit_code, final_text=final_text,
-                compaction_detected=fb_compacted,
+    except Exception as exc:
+        disk_hit = _read_existing_terminal_receipt()
+        if terminal_receipt_written or disk_hit is not None:
+            terminal_receipt_written = True
+            disk_rc, disk_obj = disk_hit if disk_hit is not None else (None, None)
+            eff_rc = (
+                disk_rc
+                if disk_rc is not None
+                else (committed_exit_code if committed_exit_code in core.PEER_EXIT_CODES else 1)
             )
-            fallback_body: dict[str, Any] = {
-                **running_receipt,
-                **model_info,
-                "ok": False,
-                "review_decision_explicit": token is not None,
-                "changed_files": changed_files,
-                "changed_files_count": changed_files_count,
-                "out_of_scope_files": out_of_scope_files or None,
-                "scope_violation": bool(out_of_scope_files or (eff_readonly and changed_files)),
-                "rollback_status": rollback_status,
-                "verify_exit_code": verify_exit_code,
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                "duration_sec": round(time.monotonic() - start_t, 2),
-                "cleanup_status": cleanup_status,
-                "stderr_line_count": stderr_buf.total_count,
-                "timed_out": timed_out,
-                "error_detail": fb_err,
-                "summary": f"[{fb_err} | cleanup={cleanup_status}]",
-            }
-            fallback_receipt = _ensure_receipt_contract(
-                fallback_body,
-                client=canon,
-                model=resolved_model,
-                preset=preset,
-                status="completed",
-                verdict="rejected_scope_violation" if error_code == "scope_violation" else "failed_process",
-                exit_code=fb_rc,
-                process_exit_code=proc.returncode if proc is not None else None,
-                error_code=error_code if error_code == "scope_violation" else fb_err,
-                review_decision_token=token,
-                compaction_detected=fb_compacted,
-                peak_input_tokens=fb_peak,
-            )
-            with contextlib.suppress(OSError, ValueError):
-                _safe_write_terminal_receipt(json_path, fallback_receipt, work_dir=work_dir)
-                _project_finished(work_dir, projection_name, fallback_receipt)
+            committed_exit_code = eff_rc
+            eff_obj = disk_obj if disk_obj is not None else receipt
+            if running_receipt_written:
                 with contextlib.suppress(OSError):
                     core.win_fs_path(running_json_path).unlink(missing_ok=True)
+            if eff_obj:
+                with contextlib.suppress(OSError, ValueError):
+                    _safe_project_finished(eff_obj)
+            return eff_rc, {**eff_obj, "final_text": final_text}
+        if running_receipt_written:
+            if not worktree_checked:
+                changed_files = None
+                changed_files_count = None
+                out_of_scope_files = []
+                rollback_status = "not_checked_interrupted"
+            err_note = _redact_diagnostic_text(f"internal_error: {type(exc).__name__}")
+            if worktree_checked and error_code in ("scope_violation", "readonly_violation"):
+                fb_err = error_code
+                fb_rc = 3 if error_code == "scope_violation" else 1
+                fb_verdict = "rejected_scope_violation"
+                base_det = _redact_diagnostic_text(error_detail, max_chars=500) if error_detail else fb_err
+                fb_detail = _redact_diagnostic_text(f"{base_det} | {err_note}", max_chars=560)
+            else:
+                fb_err = "internal_error"
+                fb_rc = 1
+                fb_verdict = "failed_process"
+                fb_detail = err_note
+            fallback_receipt = _build_fallback_receipt(fb_err, fb_rc, fb_verdict, fb_detail)
+            committed_exit_code = fb_rc
+            with contextlib.suppress(OSError, ValueError):
+                written_fb = _safe_write_terminal_receipt(json_path, fallback_receipt, work_dir=work_dir)
+                terminal_receipt_written = True
+                fallback_receipt["receipt_file"] = str(written_fb)
+            if running_receipt_written:
+                with contextlib.suppress(OSError):
+                    core.win_fs_path(running_json_path).unlink(missing_ok=True)
+            with contextlib.suppress(OSError, ValueError):
+                _safe_project_finished(fallback_receipt)
+            return fb_rc, {**fallback_receipt, "final_text": final_text}
+        raise
+    finally:
+        try:
+            active_exc = sys.exc_info()[1]
+            intr_exc = active_exc if isinstance(active_exc, (KeyboardInterrupt, _SignalInterrupt)) else caught_interrupt
+            if running_receipt_written and not terminal_receipt_written:
+                disk_hit = _read_existing_terminal_receipt()
+                if disk_hit is not None:
+                    disk_rc, disk_obj = disk_hit
+                    terminal_receipt_written = True
+                    committed_exit_code = disk_rc
+                    if running_receipt_written:
+                        with contextlib.suppress(OSError):
+                            core.win_fs_path(running_json_path).unlink(missing_ok=True)
+                    with contextlib.suppress(OSError, ValueError):
+                        _safe_project_finished(disk_obj)
+                    if intr_exc is not None:
+                        with contextlib.suppress(AttributeError, TypeError):
+                            setattr(intr_exc, "terminal_exit_code", disk_rc)
+                else:
+                    if not worktree_checked:
+                        changed_files = None
+                        changed_files_count = None
+                        out_of_scope_files = []
+                        rollback_status = "not_checked_interrupted"
+                    if worktree_checked and error_code in ("scope_violation", "readonly_violation"):
+                        fb_err = error_code
+                        fb_rc = 3 if error_code == "scope_violation" else 1
+                        fb_verdict = "rejected_scope_violation"
+                        fb_detail = _redact_diagnostic_text(error_detail, max_chars=560) if error_detail else fb_err
+                    else:
+                        fb_err = (
+                            "interrupted"
+                            if (aborted_by_interrupt or failure == "interrupted" or intr_exc is not None)
+                            else "internal_error"
+                        )
+                        fb_rc = 130 if fb_err == "interrupted" else 1
+                        fb_verdict = "failed_process"
+                        fb_detail = fb_err
+                    fallback_receipt = _build_fallback_receipt(fb_err, fb_rc, fb_verdict, fb_detail)
+                    with contextlib.suppress(OSError, ValueError):
+                        written_fb = _safe_write_terminal_receipt(json_path, fallback_receipt, work_dir=work_dir)
+                        committed_exit_code = fb_rc
+                        terminal_receipt_written = True
+                        fallback_receipt["receipt_file"] = str(written_fb)
+                    if running_receipt_written:
+                        with contextlib.suppress(OSError):
+                            core.win_fs_path(running_json_path).unlink(missing_ok=True)
+                    with contextlib.suppress(OSError, ValueError):
+                        _safe_project_finished(fallback_receipt)
+                    after_hit = _read_existing_terminal_receipt()
+                    final_sig_rc = after_hit[0] if after_hit is not None else fb_rc
+                    if intr_exc is not None:
+                        with contextlib.suppress(AttributeError, TypeError):
+                            setattr(intr_exc, "terminal_exit_code", final_sig_rc)
+            elif terminal_receipt_written:
+                if running_receipt_written:
+                    with contextlib.suppress(OSError):
+                        core.win_fs_path(running_json_path).unlink(missing_ok=True)
+                if not finished_projected:
+                    proj_cand = (_read_existing_terminal_receipt() or (None, receipt))[1]
+                    with contextlib.suppress(OSError, ValueError):
+                        _safe_project_finished(proj_cand)
+                if intr_exc is not None:
+                    sync_rc = committed_exit_code if committed_exit_code in core.PEER_EXIT_CODES else exit_code
+                    if sync_rc in core.PEER_EXIT_CODES:
+                        with contextlib.suppress(AttributeError, TypeError):
+                            setattr(intr_exc, "terminal_exit_code", sync_rc)
+            if running_receipt_written:
+                with contextlib.suppress(OSError):
+                    core.win_fs_path(running_json_path).unlink(missing_ok=True)
+        except (KeyboardInterrupt, _SignalInterrupt) as fin_sig:
+            fin_hit = _read_existing_terminal_receipt()
+            if fin_hit is not None:
+                fin_rc: int | None = fin_hit[0]
+            else:
+                fin_rc = committed_exit_code if committed_exit_code in core.PEER_EXIT_CODES else None
+            if not finished_projected:
+                fin_cand = fin_hit[1] if fin_hit is not None else receipt
+                with contextlib.suppress(OSError, ValueError):
+                    _safe_project_finished(fin_cand)
+            if running_receipt_written:
+                with contextlib.suppress(OSError):
+                    core.win_fs_path(running_json_path).unlink(missing_ok=True)
+            if fin_rc in core.PEER_EXIT_CODES:
+                with contextlib.suppress(AttributeError, TypeError):
+                    setattr(fin_sig, "terminal_exit_code", fin_rc)
+            raise
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -3870,77 +5170,97 @@ def main(argv: list[str] | None = None) -> int:
         prompt = sys.stdin.read()
     else:
         prompt = ""
+    code: int | None = None
+    committed_sig_rc: int | None = None
     prev_signals: dict[int, Any] = {}
     try:
-        if threading.current_thread() is threading.main_thread() and not args.dry_run:
-            signal_handled = False
+        try:
+            if threading.current_thread() is threading.main_thread() and not args.dry_run:
+                signal_handled = False
 
-            def _on_term_signal(signum: int, _frame: Any) -> None:
-                nonlocal signal_handled
-                if not signal_handled:
-                    signal_handled = True
-                    raise _SignalInterrupt(signum)
+                def _on_term_signal(signum: int, _frame: Any) -> None:
+                    nonlocal signal_handled
+                    if not signal_handled:
+                        signal_handled = True
+                        raise _SignalInterrupt(signum)
 
-            for sig_name in ("SIGTERM", "SIGBREAK"):
-                sig_obj = getattr(signal, sig_name, None)
-                if sig_obj is not None:
-                    with contextlib.suppress(ValueError, OSError):
-                        prev_h = signal.getsignal(sig_obj)
-                        signal.signal(sig_obj, _on_term_signal)
-                        prev_signals[sig_obj] = prev_h
-        code, result = run_peer(
-            target=args.target,
-            cwd=Path(args.cwd),
-            prompt=prompt,
-            preset=args.preset,
-            model=args.model,
-            effort=args.effort,
-            headless=args.headless,
-            readonly=args.readonly,
-            skills=args.skills,
-            timeout=args.timeout,
-            dsh_auth=args.dsh_auth,
-            dry_run=args.dry_run,
-            verify_cmd=args.verify_cmd,
-            allow_write=args.allow_write,
-            isolated_candidate=args.isolated_candidate,
-            slice_files=args.slice_files or None,
-            audit_mode=args.audit,
-            fanout=args.fanout,
-            context_window_override=args.context_window,
-        )
-    except (ValueError, OSError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-        return 2
-    except (KeyboardInterrupt, _SignalInterrupt):
-        return 130
-    finally:
-        for sig_obj, prev_h in prev_signals.items():
-            if callable(prev_h) or prev_h in (signal.SIG_DFL, signal.SIG_IGN):
-                with contextlib.suppress(ValueError, OSError):
-                    signal.signal(sig_obj, prev_h)
+                for sig_name in ("SIGTERM", "SIGBREAK"):
+                    sig_obj = getattr(signal, sig_name, None)
+                    if sig_obj is not None:
+                        with contextlib.suppress(ValueError, OSError):
+                            prev_h = signal.getsignal(sig_obj)
+                            signal.signal(sig_obj, _on_term_signal)
+                            prev_signals[sig_obj] = prev_h
+            code, result = run_peer(
+                target=args.target,
+                cwd=Path(args.cwd),
+                prompt=prompt,
+                preset=args.preset,
+                model=args.model,
+                effort=args.effort,
+                headless=args.headless,
+                readonly=args.readonly,
+                skills=args.skills,
+                timeout=args.timeout,
+                dsh_auth=args.dsh_auth,
+                dry_run=args.dry_run,
+                verify_cmd=args.verify_cmd,
+                allow_write=args.allow_write,
+                isolated_candidate=args.isolated_candidate,
+                slice_files=args.slice_files or None,
+                audit_mode=args.audit,
+                fanout=args.fanout,
+                context_window_override=args.context_window,
+            )
+        except (ValueError, OSError) as exc:
+            code = 2
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return 2
+        except (KeyboardInterrupt, _SignalInterrupt) as exc:
+            raw_sig_rc = getattr(exc, "terminal_exit_code", 130)
+            committed_sig_rc = raw_sig_rc if (type(raw_sig_rc) is int and raw_sig_rc in core.PEER_EXIT_CODES) else 130
+            return committed_sig_rc
+        finally:
+            deferred_fin_sig: BaseException | None = None
+            for sig_obj, prev_h in prev_signals.items():
+                if callable(prev_h) or prev_h in (signal.SIG_DFL, signal.SIG_IGN):
+                    try:
+                        signal.signal(sig_obj, prev_h)
+                    except (ValueError, OSError):
+                        pass
+                    except (KeyboardInterrupt, _SignalInterrupt) as sig_exc:
+                        deferred_fin_sig = sig_exc
+            if deferred_fin_sig is not None:
+                raise deferred_fin_sig
 
-    if args.dry_run or result.get("launched_interactive") or (code != 0 and not result.get("final_text")):
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    else:
-        print(result.get("final_text") or "")
-        tail = (
-            f"\n[peer_agent] target={result['target']} exit={code} "
-            f"resolved_model={result.get('actual_model')} confirmed_model={result.get('confirmed_model')} "
-            f"verdict={result.get('verdict')} rollback={result.get('rollback_status')} "
-            f"cleanup={result.get('cleanup_status') or 'not_required'}"
-        )
-        if result.get("peak_input_tokens") is not None:
-            tail += f" peak_in={result['peak_input_tokens']}"
-        if result.get("compaction_detected"):
-            tail += " compacted=true"
-        if result.get("error_code"):
-            tail += f" error={result['error_code']}"
-        if result.get("verify_exit_code") is not None:
-            tail += f" verify_rc={result['verify_exit_code']}"
-        tail += f" receipt={result.get('receipt_file')}"
-        print(tail)
-    return code
+        if args.dry_run or result.get("launched_interactive") or (code != 0 and not result.get("final_text")):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(result.get("final_text") or "")
+            tail = (
+                f"\n[peer_agent] target={result.get('target') or result.get('client')} exit={code} "
+                f"resolved_model={result.get('actual_model')} confirmed_model={result.get('confirmed_model')} "
+                f"verdict={result.get('verdict')} rollback={result.get('rollback_status')} "
+                f"cleanup={result.get('cleanup_status') or 'not_required'}"
+            )
+            if result.get("peak_input_tokens") is not None:
+                tail += f" peak_in={result['peak_input_tokens']}"
+            if result.get("compaction_detected"):
+                tail += " compacted=true"
+            if result.get("error_code"):
+                tail += f" error={result['error_code']}"
+            if result.get("verify_exit_code") is not None:
+                tail += f" verify_rc={result['verify_exit_code']}"
+            tail += f" receipt={result.get('receipt_file')}"
+            print(tail)
+        return code
+    except (KeyboardInterrupt, _SignalInterrupt) as exc:
+        if type(code) is int and code in core.PEER_EXIT_CODES:
+            return code
+        if type(committed_sig_rc) is int and committed_sig_rc in core.PEER_EXIT_CODES:
+            return committed_sig_rc
+        sig_rc = getattr(exc, "terminal_exit_code", 130)
+        return sig_rc if (type(sig_rc) is int and sig_rc in core.PEER_EXIT_CODES) else 130
 
 
 if __name__ == "__main__":
