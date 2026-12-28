@@ -177,9 +177,9 @@
       "mutant_id": "L2-12-SLICE-IGNORE-RAW-UTF8-CAP",
       "domain": "l2_interop",
       "target_file": "runtime/l2_interop/slice_budget.py",
-      "invariant_description": "破坏子代理分片双约束预算的原始 UTF-8 字节硬上限不变量（slice_budget.py#L132-L134）：将 bytes_ok 恒置为 True，仅检查 40% Token 窗口比例而忽略常规态 240 KiB / 深度审查态 120 KiB 的 raw_utf8_bytes 硬上限，导致大上下文窗口（如 1M tokens）下超 240 KiB 的巨型单分片逃逸 raw_utf8_bytes_cap / audit_raw_utf8_bytes_cap 拦截。",
-      "original_snippet": "    wildcard_ok = not wildcard_rejected\n    bytes_ok = 0 <= raw_utf8_bytes <= eff_max_bytes\n    token_ok = 0 <= est_tokens <= max_tokens_allowed",
-      "mutated_snippet": "    wildcard_ok = not wildcard_rejected\n    bytes_ok = True\n    token_ok = 0 <= est_tokens <= max_tokens_allowed",
+      "invariant_description": "破坏子代理分片双约束预算的原始 UTF-8 字节硬上限不变量（slice_budget.py#L224-L226）：将 bytes_ok 恒置为 True，仅检查 40% Token 窗口比例而忽略常规态 240 KiB / 深度审查态 120 KiB 的 raw_utf8_bytes 硬上限，导致大上下文窗口（如 1M tokens）下超 240 KiB 的巨型单分片逃逸 raw_utf8_bytes_cap / audit_raw_utf8_bytes_cap 拦截。",
+      "original_snippet": "    wildcard_ok = files is not None\n    bytes_ok = 0 <= raw_utf8_bytes <= eff_max_bytes\n    token_ok = 0 <= est_tokens <= max_tokens_allowed",
+      "mutated_snippet": "    wildcard_ok = files is not None\n    bytes_ok = True\n    token_ok = 0 <= est_tokens <= max_tokens_allowed",
       "verification_command": [
         "-m",
         "unittest",
