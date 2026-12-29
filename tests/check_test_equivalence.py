@@ -35,10 +35,11 @@ from unittest import mock
 
 SPECS = "tests/fixtures/mutation/mutation_specs.json"
 SCRIPT = Path(__file__).resolve()
+_HOST_PATH = type(SCRIPT)
 DOMAINS = {k: f"tests/test_{k}.py" for k in ("l0_core", "l1_continuity", "l2_interop", "history", "axioms")}
 DOMAINS["l3_meta"] = "tests/test_l3_meta_install.py"
 IGNORE = shutil.ignore_patterns(".git", ".agents", "__pycache__", ".pytest_cache", "*.pyc", ".integration-evidence")
-INDEX_KEYS = {"i", "idx", "index", "step", "case_index"}
+INDEX_KEYS = {"i", "idx", "index", "case_index"}
 _prefixes = ()
 
 
@@ -94,15 +95,23 @@ def _candidate_files(tests: Path):
     return (p for p in sorted(tests.rglob("*.py")) if p not in excluded and p.is_file())
 
 
-def _subtest_sites(tests: Path) -> set[tuple[Path, int]]:
-    sites = set()
+def _test_sites(tests: Path, candidate: bool):
+    sites, constants = set(), defaultdict(set)
 
     def visit(node, owner=None):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for stmt in node.body:
                 visit(stmt, node)
             return
-        if (owner is not None and isinstance(node, ast.Call)
+        if isinstance(node, ast.Call):
+            expr = next((k.value for k in node.keywords if k.arg == "expr"), None)
+            if expr is None and node.args:
+                unbound = (isinstance(node.func, ast.Attribute) and node.func.attr in {"assertTrue", "assertFalse"}
+                           and isinstance(node.args[0], ast.Name) and node.args[0].id == "self")
+                expr = node.args[1] if unbound and len(node.args) > 1 else node.args[0]
+            if isinstance(expr, ast.Constant) and type(expr.value) is bool:
+                constants[path].add((node.lineno, node.col_offset, node.end_lineno, node.end_col_offset))
+        if (candidate and owner is not None and isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute) and node.func.attr == "subTest"):
             sites.add((path, owner.lineno))
             # 装饰过的函数以首个装饰器所在行作为 co_firstlineno。
@@ -113,10 +122,10 @@ def _subtest_sites(tests: Path) -> set[tuple[Path, int]]:
 
     for file in _candidate_files(tests):
         source = file.read_text(encoding="utf-8")
-        if "subTest" in source:
+        if (candidate and "subTest" in source) or "True" in source or "False" in source:
             path = file.resolve()
             visit(ast.parse(source, filename=str(path)))
-    return sites
+    return sites, constants
 
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -309,7 +318,7 @@ def _fingerprint(value, trace=None) -> str:
                 data = json.dumps(stable(cursor), separators=(",", ":")).encode("utf-8")
                 return (type(x).__name__, base64.urlsafe_b64encode(data).decode("ascii"))
             if trace is not None and trace.history_ids:
-                text = re.sub(r"\b[0-9a-f]{16,24}\b", lambda m: trace.history_ids.get(m[0], m[0]), text)
+                text = re.sub(r"\b[0-9a-f]{16,32}\b", lambda m: trace.history_ids.get(m[0], m[0]), text)
             # 在 repr 转义反斜杠之前处理路径，保留临时目录的语义前缀。
             for prefix in _prefixes:
                 text = text.replace(prefix, "<TMP>")
@@ -321,8 +330,7 @@ def _fingerprint(value, trace=None) -> str:
                 text = number_text(text, field)
             text = _TIME_FIELD.sub(lambda m: m[1] + number_text(m[3], m[2]), text)
             text = re.sub(r"\d{8}_\d{6}_[a-z0-9_-]+_[0-9a-f]{8}", "<RECEIPT>", text)
-            text = re.sub(r"(<TMP>[/\\]+tmp[/\\]+[\w.-]*?|(?<![\w-])(?:tmp|(?:test|cae)[-_][\w-]*?))"
-                          r"[a-z0-9_]{8}(?![\w-])", r"\1<RND>", text)
+            text = re.sub(r"(<TMP>[/\\]+tmp[/\\]+[\w.-]*?)[a-z0-9_]{8}(?![\w-])", r"\1<RND>", text)
             return (type(x).__name__, repr(text))
         return (type(x).__name__, repr(x))
     text = repr(stable(value))
@@ -334,7 +342,11 @@ def _event(kind, bound, trace):
     args = dict(bound.arguments)
     if kind.startswith("assert"):
         del args[next(iter(args))]
-    if "kwargs" in args and isinstance(args["kwargs"], dict):
+    if kind in _MOCK_ASSERTIONS:
+        # Mock 的 msg、delta 等关键字属于被模拟调用本身。
+        return kind, _fingerprint(args, trace), [], {}
+    forwarded = kind.startswith(("assertRaises", "assertWarns")) and args.get("args")
+    if not forwarded and "kwargs" in args and isinstance(args["kwargs"], dict):
         args.update(args.pop("kwargs"))
     args.pop("msg", None)
     types = []
@@ -350,8 +362,9 @@ def _event(kind, bound, trace):
         if (type(first) is float and type(args.get(right)) in (int, float)
                 and any(abs(first - (t2 - t1)) <= 1e-9 for t1, t2 in combinations(trace.samples, 2))):
             args[left] = "<ELAPSED_SEC>"
-            # _stronger 对上界沿用候选值不得大于基线值的规则。
             limits["upper_bound"] = float(args.pop(right))
+        elif type(first) is int and type(args.get(right)) is int:
+            limits["upper_bound"] = args.pop(right)
     if "places" in args and args.get("delta") is None and args["places"] is None:
         args["places"] = 7
     for k in ("places", "delta", "rtol", "atol", "rel_tol", "abs_tol"):
@@ -369,6 +382,10 @@ def _entered(cm, trace, event, pending):
         yield result
 
 
+_MOCK_ASSERTIONS = {
+    k: (owner, fn) for owner in (mock.NonCallableMock, mock.AsyncMockMixin)
+    for k, fn in vars(owner).items() if k.startswith("assert_") and callable(fn)
+}
 _NATIVE_TESTCASE = {
     k: v for k, v in vars(unittest.TestCase).items()
     if k.startswith(("assert", "fail")) or k in {
@@ -377,7 +394,7 @@ _NATIVE_TESTCASE = {
 
 
 class _Trace(unittest.TestResult):
-    def __init__(self, restore, sites=()):
+    def __init__(self, restore, sites=(), constants=None):
         super().__init__()
         self.restore = restore
         self.cases, self.mapping, self.patched = {}, {}, set()
@@ -386,6 +403,7 @@ class _Trace(unittest.TestResult):
         self.sites = set(sites)
         self.site_lines = {line for _, line in self.sites}
         self.paths = {}
+        self.constants = constants or {}
         self.fixture_skips = []
         self.unentered = []
         self.stack, self.params = [], []
@@ -411,22 +429,30 @@ class _Trace(unittest.TestResult):
                     self.mtime_values.update((stamp, stamp // 1_000, stamp // 1_000_000_000))
 
         def record_patch(_, args):
-            if args[0].in_dict is os.environ:
-                self.entry_envs.clear()
+            patch = args[0]
+            if patch.in_dict is os.environ:
+                before, applied = patch._original, dict(os.environ)
+                changed = {k for k in before.keys() | applied.keys() if before.get(k) != applied.get(k)}
+                self.env_patches[patch] = {k: (before.get(k), applied.get(k)) for k in changed}
+
+        def undo_patch(_, args):
+            self.env_patches.pop(args[0], None)
 
         for owner in (Path, os):
             for name in ("stat", "lstat"):
                 self._watch(owner, name, record_stat)
         for name in ("monotonic", "perf_counter"):
             self._watch(time, name, lambda value, _: self.samples.append(value))
-        for name in ("_patch_dict", "_unpatch_dict"):
-            self._watch(mock._patch_dict, name, record_patch)
+        self._watch(mock._patch_dict, "_patch_dict", record_patch)
+        self._watch(mock._patch_dict, "_unpatch_dict", undo_patch)
         for module in (math, cmath):
             self._patch(module, "isclose", self._wrap(f"{module.__name__}.isclose", module.isclose))
         # 先包装原生断言，导入时绑定的别名与测试执行时使用同一个对象。
         for key, fn in _NATIVE_TESTCASE.items():
             if key.startswith("assert") and vars(unittest.TestCase).get(key) is fn:
                 self._patch(unittest.TestCase, key, self._wrap(key, fn))
+        for key, (owner, fn) in _MOCK_ASSERTIONS.items():
+            self._patch(owner, key, self._wrap(key, fn))
         original = unittest.TestCase.subTest
 
         @contextmanager
@@ -439,8 +465,18 @@ class _Trace(unittest.TestResult):
             # 越过 contextlib.__enter__，按同一嵌套层的 with 指令比较相邻轮次。
             caller = sys._getframe(2)
             site = caller.f_code, caller.f_lasti, len(self.stack)
-            self.case["leak"] |= self.entry_envs.get(site, entry_env) != entry_env
-            self.entry_envs[site] = entry_env
+            # 只还原当轮仍在作用域内的补丁，不抹掉前轮的环境快照。
+            outside = entry_env.copy()
+            for changes in reversed(self.env_patches.values()):
+                for key, (before, applied) in changes.items():
+                    if outside.get(key) != applied:
+                        continue
+                    if before is None:
+                        outside.pop(key, None)
+                    else:
+                        outside[key] = before
+            self.case["leak"] |= self.entry_envs.get(site, outside) != outside
+            self.entry_envs[site] = outside
             named = {k: v if k in INDEX_KEYS and type(v) is int else _fingerprint(v, self)
                      for k, v in kw.items() if k != "msg"}
             self.stack.append(_fingerprint((a, kw), self))
@@ -477,6 +513,8 @@ class _Trace(unittest.TestResult):
     def watch_history(self, history):
         # 只记录本次初始化生成的设备后缀和库标识，原函数与断言始终使用真实值。
         sources = {history._enable.__code__, history.store.enroll.__code__}
+        if sched := sys.modules.get("runtime.history.history_schedule"):
+            sources.add(sched._windows.__code__)
 
         def record_id(value, _):
             if sys._getframe(2).f_code in sources:
@@ -489,13 +527,18 @@ class _Trace(unittest.TestResult):
                 self.history_ids[value] = f"<CASE:{_fingerprint(parts, self)}>"
 
         self._watch(history.secrets, "token_hex", record_id)
-        self._watch(history.store, "digest", record_project)
+        for owner in {history.store, getattr(history, "sanitize", history.store)}:
+            if hasattr(owner, "digest"):
+                self._watch(owner, "digest", record_project)
+        if sched := sys.modules.get("runtime.history.history_schedule"):
+            self._watch(sched, "_identity", lambda val, _: self.history_ids.setdefault(
+                val[0].removeprefix("cae-history-"), "<SCHED_HOME>"))
 
     def _record(self, code):
         if code.co_firstlineno in self.site_lines and not code.co_filename.startswith("<"):
             filename = code.co_filename
             if filename not in self.paths:
-                self.paths[filename] = Path(filename).resolve()
+                self.paths[filename] = _HOST_PATH(filename).resolve()
             self.called.add((self.paths[filename], code.co_firstlineno))
 
     def _wrap(self, kind, original):
@@ -505,14 +548,22 @@ class _Trace(unittest.TestResult):
 
         @wraps(original)
         def observe(*a, **kw):
+            caller = sys._getframe(1)
             if self.case is None or (kind.startswith("assert") and
-                                     sys._getframe(1).f_globals.get("__name__") == "unittest.case"):
+                                     caller.f_globals.get("__name__") in {"unittest.case", "unittest.mock"}):
                 return original(*a, **kw)
             if kind in ("math.isclose", "cmath.isclose"):
                 res = bool(original(*a, **kw))
                 self.case["trace"].append(_event(f"{kind}:{res}", sig.bind(*a, **kw), self))
                 return res
             event = _event(kind, sig.bind(*a, **kw), self)
+            if kind in ("assertTrue", "assertFalse") and self.constants:
+                # 运行值同为 True 或 False 时，仍须区分表达式和字面量。按调用列区分同行断言。
+                sites = self.constants.get(_HOST_PATH(caller.f_code.co_filename).resolve())
+                if sites:
+                    pos = inspect.getframeinfo(caller, context=0).positions
+                    if (pos.lineno, pos.col_offset, pos.end_lineno, pos.end_col_offset) in sites:
+                        event[3]["literal_bool"] = True
             if not context:
                 self.case["trace"].append(event)
                 return original(*a, **kw)
@@ -566,7 +617,7 @@ class _Trace(unittest.TestResult):
         self.samples: list[float] = []
         self.history_ids = {}
         self.base_env = dict(os.environ)
-        self.entry_envs = {}
+        self.entry_envs, self.env_patches = {}, {}
         self.current_test = test
         name = f"{type(test).__name__}.{test._testMethodName}"
         self.case = self.cases.setdefault(name, dict(runs=0, skips=[], rows=[], trace=[], leak=False, empty=False))
@@ -615,12 +666,17 @@ class _Trace(unittest.TestResult):
 
 def _collect(root, module, candidate):
     global _prefixes
-    _prefixes = {str(root.parent), root.parent.as_posix(), repr(str(root.parent))[1:-1],
-                 repr(repr(str(root.parent)))[2:-2]}
+    base_p = str(root.parent)
+    posix_p = root.parent.as_posix()
+    raw_p = {base_p, posix_p, repr(base_p)[1:-1], repr(repr(base_p))[2:-2]}
+    if len(posix_p) >= 2 and posix_p[1] == ":":
+        raw_p.add(f"/mnt/{posix_p[0].lower()}{posix_p[2:]}")
+    raw_p.update(p.lower() for p in list(raw_p))
+    _prefixes = tuple(sorted(raw_p, key=len, reverse=True))
     package = "tests." if (root / "tests" / "__init__.py").is_file() else ""
     # 导入测试模块前包装，确保 from math import isclose 等别名也能记录。
     with ExitStack() as restore:
-        result = _Trace(restore, _subtest_sites(root / "tests") if candidate else ())
+        result = _Trace(restore, *_test_sites(root / "tests", candidate))
         target = importlib.import_module(package + Path(module).stem)
         if history := sys.modules.get("runtime.history.history_core"):
             result.watch_history(history)
@@ -725,32 +781,41 @@ def _worker(module: str, candidate: bool) -> int:
 
 
 def _cleanup_dir(path: Path) -> None:
-    def _clear_ro(fn, p, exc):
-        if os.name != "nt" or not isinstance(exc, PermissionError):
-            raise exc
-        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-        fn(p)
+    """只清理调用方创建的临时树。遇到只读文件时先恢复目录访问权限，不跟随链接。"""
+    if os.name == "nt" and not str(path).startswith("\\\\?\\"):
+        raw = str(path.absolute())
+        path = Path("\\\\?\\UNC\\" + raw[2:] if raw.startswith("\\\\") else "\\\\?\\" + raw)
+
+    def writable(node):
+        if node.is_symlink() or node.is_junction():
+            return
+        is_dir = node.is_dir()
+        node.chmod(node.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR | (stat.S_IXUSR if is_dir else 0))
+        if is_dir:
+            for child in node.iterdir():
+                writable(child)
 
     for attempt in range(12):
-        if not path.exists():
-            return
         try:
-            shutil.rmtree(path, onexc=_clear_ro)
-            return
-        except PermissionError:
-            if os.name != "nt":
-                raise
-            if attempt < 11:
-                time.sleep(0.25)
-
-    # 仅固定槽位需要立即腾出原名，其他临时目录交给 TemporaryDirectory 收尾。
-    if path.name == "run_slot" and path.exists():
-        for n in count(1):
-            try:
-                path.rename(path.with_name(f"slot_stale_{n}"))
+            if not path.exists():
                 return
-            except FileExistsError:
-                continue
+            if attempt:
+                writable(path)
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt == 11:
+                raise
+            time.sleep(0.25)
+
+
+@contextmanager
+def _temp_tree(*, prefix="eq_", **kwargs):
+    root = Path(tempfile.mkdtemp(prefix=prefix, **kwargs))
+    try:
+        yield root
+    finally:
+        _cleanup_dir(root)
 
 
 def _run(snapshot, module, *, candidate=False):
@@ -818,16 +883,21 @@ def _duplicate_vector(rows):
     for _, _, layers in rows:
         for key, value in layers[-1].items():
             if key in INDEX_KEYS:
-                series[len(layers) - 1, key].append(value)
-    indices = {key for key, values in series.items()
-               if len(values) > 1 and all(type(v) is int for v in values)
-               and any(b == a + 1 for a, b in pairwise(values))
-               and all(b == a + 1 or (b in (0, 1) and a >= 1) for a, b in pairwise(values))}
+                series[_fingerprint(layers[:-1]), key].append(value)
+    indices = set()
+    for key, values in series.items():
+        if len(values) < 2 or not all(type(v) is int for v in values):
+            continue
+        if any(a == b for a, b in pairwise(values)):
+            return True
+        if (any(b == a + 1 for a, b in pairwise(values))
+                and all(b == a + 1 or (b in (0, 1) and a >= 1) for a, b in pairwise(values))):
+            indices.add(key)
     seen = set()
     for _, trace, layers in rows:
         named = tuple((depth, key, value) for depth, layer in enumerate(layers)
                       for key, value in sorted(layer.items()))
-        filtered = tuple(item for item in named if item[:2] not in indices)
+        filtered = tuple(item for item in named if (_fingerprint(layers[:item[0]]), item[1]) not in indices)
         if not filtered and not trace:
             continue
         signature = json.dumps(trace, sort_keys=True)
@@ -867,10 +937,10 @@ def _compare(module, left, right, issues, added, base, cand, snapshot):
         if len(budgets) == 1:
             kind, old_cap = budgets[0]
             cand_kind, cap = cand_budgets.get(name, (None, old_cap))
-            _, a, b, *_ = inspect.signature(getattr(unittest.TestCase, kind)).parameters
+            _, a, *_ = inspect.signature(getattr(unittest.TestCase, kind)).parameters
 
             def event(lines, bound):
-                return kind, _fingerprint({a: lines, b: bound}), [], {}
+                return kind, _fingerprint({a: lines}), [], {"upper_bound": bound}
 
             # JSON 将事件元组转成列表。只从归并组中移除一次匹配，保留其余断言及子测试。
             expected = event(base_lines, old_cap)
@@ -887,7 +957,21 @@ def _compare(module, left, right, issues, added, base, cand, snapshot):
             else:
                 bad_budget = True
         rows = case["rows"]
-        if case["runs"] < max((c["runs"] for c in group), default=0):
+        # 多合一时每个旧场景须有独立执行位置，内层 subTest 不能充当额外的外层场景。
+        def executions(c):
+            outer = sum(len(layers) == 1 for _, _, layers in c["rows"]) if len(group) > 1 else 0
+            return max(c["runs"], outer)
+
+        missing_run = executions(case) < sum(map(executions, group))
+        if len(group) > 1 and case["runs"] < sum(c["runs"] for c in group):
+            # 归并为表格时，原来独立执行的断言也必须在各自的行内一起出现。
+            required = [(p, t) for c in group for p, t, layers in c["rows"] if len(layers) == 1]
+            required.extend((None, c["trace"]) for c in group if not c["rows"] and c["runs"] == 1)
+            outer = [(p, t) for p, t, layers in rows if len(layers) == 1]
+            missing_run |= not _covers(required, outer, lambda a, b: (
+                (a[0] is None or a[0] == b[0]) and _covers(a[1], b[1], _stronger)
+            ))
+        if missing_run:
             issues["cases"].append(f"{key} missing_execution")
         if Counter(case["skips"]) - Counter(s for c in group for s in c["skips"]):
             issues["cases"].append(f"{key} added_skip")
@@ -923,8 +1007,32 @@ def _target(spec, modules=None):
     return module, module
 
 
+# 标准汇总把跳过的子测试与方法混计。另记实际执行过的子测试。
+class _VerificationResult(unittest.TextTestResult):
+    executed = False
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.executed = True
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is None:
+            self.executed = True
+
+    def stopTestRun(self):
+        if self.executed and len(self.skipped) >= self.testsRun:
+            self.stream.writeln("EXECUTED_WITH_SKIPS")
+        super().stopTestRun()
+
+
+def _verification_runner():
+    return ("import unittest\n" + inspect.getsource(_VerificationResult)
+            + "\nunittest.main(module=None, testRunner=unittest.TextTestRunner(resultclass=_VerificationResult, verbosity=0))")
+
+
 def _run_unittest(repo, selector):
-    proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "-m", "unittest", selector],
+    proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", _verification_runner(), selector],
                           cwd=repo, env=_environment(repo.parent), capture_output=True, timeout=480)
     return proc.returncode, proc.stderr
 
@@ -933,17 +1041,43 @@ def _run_budget_unittest(repo, selector):
     import venv
 
     # -I 不搜索工作目录。仅向临时解释器的搜索路径加入这份副本。
-    builder = venv.EnvBuilder()
+    builder = venv.EnvBuilder(symlinks=(os.name != "nt"))
     ctx = builder.ensure_directories(str(repo.parent / "venv"))
     builder.create_configuration(ctx)
     builder.setup_python(ctx)
     Path(ctx.lib_path, "snapshot.pth").write_text(f"{repo}\n{repo / 'tests'}\n", encoding="utf-8")
-    cmd = [sys.executable, "-I", "-B", "-X", "utf8", "-m", "unittest", selector]
+    cmd = [sys.executable, "-I", "-B", "-X", "utf8", "-c", _verification_runner(), selector]
     if os.name != "nt":  # POSIX 通过 argv[0] 定位 pyvenv.cfg。
         cmd[0] = ctx.env_exec_cmd
     proc = subprocess.run(cmd, executable=ctx.env_exec_cmd, cwd=repo, env=_environment(repo.parent),
                           capture_output=True, timeout=480)
     return proc.returncode, proc.stderr
+
+
+def _unittest_result(rc, log):
+    """只认 unittest 末尾汇总。进程退出、加载异常、全跳过都不能证明断言失败。"""
+    text = log.decode("utf-8", "replace") if isinstance(log, bytes) else log
+    runs = re.findall(r"(?m)^Ran (\d+) tests?\b", text)
+    ran = int(runs[-1]) if runs else 0
+    summary = re.search(r"(?m)^(OK|FAILED)(?: \(([^()\n]*)\))?\s*\Z", text)
+    counts = dict(re.findall(r"([\w ]+?)=(\d+)", summary[2] or "")) if summary else {}
+    counts = {k.strip(): int(v) for k, v in counts.items()}
+    skipped = counts.get("skipped", 0)
+    if rc in (2, 5) or (runs and ran == 0):
+        status = "INVALID_VERIFICATION"
+    elif not summary or not runs or counts.get("errors") or re.search(
+            r"(?m)^(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError):", text):
+        status = "INFRA_FAILURE"
+    elif (skipped >= ran and not counts.get("failures") and "EXECUTED_WITH_SKIPS" not in text.splitlines()
+          and not re.search(r"(?m)^  \S+ \(.+\) .+ \.\.\. skipped ", text)):
+        status = "INVALID_VERIFICATION"
+    elif rc == 0 and summary[1] == "OK" and not counts.get("failures"):
+        status = "SURVIVED"
+    elif rc == 1 and summary[1] == "FAILED" and counts.get("failures") and not counts.get("unexpected successes"):
+        status = "KILLED"
+    else:
+        status = "INFRA_FAILURE"
+    return status, ran, skipped
 
 
 def _probe_line_budget(snapshot: Path, rel: str, method_key: str, kind: str, cap: int, cand_lines: int,
@@ -955,55 +1089,41 @@ def _probe_line_budget(snapshot: Path, rel: str, method_key: str, kind: str, cap
     selector = f"{package}{Path(rel).stem}.{method_key}"
     runner = _run_budget_unittest if subprocess_runner else _fixture_unittest
     for lines in (limit, limit + 1):
-        with tempfile.TemporaryDirectory(dir=snapshot.parent, ignore_cleanup_errors=(os.name == "nt")) as tmp:
-            root = Path(tmp)
-            try:
-                repo = shutil.copytree(snapshot, root / "repo")
-                path = repo / rel
-                if not path.resolve().is_relative_to(repo.resolve()) or not path.is_file():
-                    return False
-                data = path.read_bytes()
-                if len(data.decode("utf-8").splitlines()) != cand_lines:
-                    return False
-                with path.open("ab") as stream:
-                    if data and not data.endswith(b"\n"):
-                        stream.write(b"\n")
-                    stream.write(b"# budget-pad\n" * (lines - cand_lines))
-                rc, log = runner(repo, selector)
-                if (b"Ran 1 test in " not in log or b"skipped" in log
-                        or re.search(rb"(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError):", log)):
-                    return False
-                if lines == limit:
-                    if rc != 0:
-                        return False
-                elif rc == 0 or b"FAILED (failures=1)" not in log:
-                    return False
-            finally:
-                _cleanup_dir(root)
+        with _temp_tree(dir=snapshot.parent) as root:
+            repo = shutil.copytree(snapshot, root / "repo")
+            path = repo / rel
+            if not path.resolve().is_relative_to(repo.resolve()) or not path.is_file():
+                return False
+            data = path.read_bytes()
+            if len(data.decode("utf-8").splitlines()) != cand_lines:
+                return False
+            with path.open("ab") as stream:
+                if data and not data.endswith(b"\n"):
+                    stream.write(b"\n")
+                stream.write(b"# budget-pad\n" * (lines - cand_lines))
+            rc, log = runner(repo, selector)
+            status, ran, skipped = _unittest_result(rc, log)
+            expected = "SURVIVED" if lines == limit else "KILLED"
+            if status != expected or ran != 1 or skipped or (lines > limit and b"FAILED (failures=1)" not in log):
+                return False
     return True
 
 
 def _probe(snapshot, selector, mutation=None, *, runner=_run_unittest):
-    with tempfile.TemporaryDirectory(dir=snapshot.parent, ignore_cleanup_errors=(os.name == "nt")) as tmp:
-        root = Path(tmp)
-        try:
-            repo = shutil.copytree(snapshot, root / "repo")
-            if mutation:
-                target = repo / mutation["target_file"]
-                if not target.resolve().is_relative_to(repo.resolve()) or not target.is_file():
-                    return None, False
-                code = target.read_bytes()
-                old, new = (mutation[k].encode() for k in ("original_snippet", "mutated_snippet"))
-                if not old or old == new or code.count(old) != 1:
-                    return None, False
-                target.write_bytes(code.replace(old, new, 1))
-            rc, log = runner(repo, selector)
-            valid = (re.search(rb"Ran [1-9]\d* tests? in ", log) and
-                     not re.search(rb"(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError):", log))
-            failure = re.search(rb"FAILED \((?:failures|errors)=[1-9]", log)
-            return rc, bool(valid and (rc == 0 or failure))
-        finally:
-            _cleanup_dir(root)
+    with _temp_tree(dir=snapshot.parent) as root:
+        repo = shutil.copytree(snapshot, root / "repo")
+        if mutation:
+            target = repo / mutation["target_file"]
+            if not target.resolve().is_relative_to(repo.resolve()) or not target.is_file():
+                return None, False
+            code = target.read_bytes()
+            old, new = (mutation[k].encode() for k in ("original_snippet", "mutated_snippet"))
+            if not old or old == new or code.count(old) != 1:
+                return None, False
+            target.write_bytes(code.replace(old, new, 1))
+        rc, log = runner(repo, selector)
+        status, _, _ = _unittest_result(rc, log)
+        return rc, status in {"SURVIVED", "KILLED"}
 
 
 def _same_snippets(base, spec, cand, *, candidate):
@@ -1111,6 +1231,11 @@ def _mutations(base, candidate, modules, issues, *, probe=_probe):
     results, clean = [], {}
     base_mutants = json.loads((base / SPECS).read_bytes())["mutants"]
     mutants = json.loads(path.read_bytes())["mutants"]
+    for specs in (base_mutants, mutants):
+        repeated = sorted(mid for mid, n in Counter(m["mutant_id"] for m in specs).items() if n > 1)
+        if repeated:
+            issues["mutations"].extend(f"{mid} duplicate_mutant_id" for mid in repeated)
+            return []
     cand_by_id = {m["mutant_id"]: m for m in mutants}
     known = {m["mutant_id"] for m in base_mutants}
     for spec in base_mutants + [m for mid, m in cand_by_id.items() if mid not in known]:
@@ -1143,15 +1268,11 @@ def _mutations(base, candidate, modules, issues, *, probe=_probe):
 
 
 def _verify(base, candidate, modules=None, skip=False):
-    with tempfile.TemporaryDirectory(prefix="eq_", ignore_cleanup_errors=(os.name == "nt")) as tmp:
-        root = Path(tmp)
-        try:
-            left, right = root / "base", root / "candidate"
-            _snapshot(base, left)
-            _snapshot(candidate, right)
-            return _check_trees(left, right, modules, skip)
-        finally:
-            _cleanup_dir(root)
+    with _temp_tree() as root:
+        left, right = root / "base", root / "candidate"
+        _snapshot(base, left)
+        _snapshot(candidate, right)
+        return _check_trees(left, right, modules, skip)
 
 
 def _check_trees(left, right, modules, skip, *, run=_run, probe=_probe):
@@ -1205,7 +1326,7 @@ def _fixture_unittest(repo, selector):
     stream = io.StringIO()
     with _fixture_imports(repo):
         program = unittest.main(module=None, argv=["unittest", selector], exit=False,
-                                testRunner=unittest.TextTestRunner(stream=stream))
+                                testRunner=unittest.TextTestRunner(stream=stream, resultclass=_VerificationResult, verbosity=0))
     return int(not program.result.wasSuccessful()), stream.getvalue().encode("utf-8")
 
 
@@ -1254,6 +1375,21 @@ self.assertFalse(complex_close(x, y, abs_tol=1e-2))
 self.assertClose(x, x, rtol=0.01, atol=0.02)
 with self.assertRaisesRegex(ValueError, "bad"):
     raise ValueError("bad")
+"""
+    body += """from unittest.mock import Mock, call
+probe = Mock()
+probe.assert_not_called()
+probe(x, msg=y)
+probe.assert_called()
+probe.assert_called_once()
+probe.assert_called_with(x, msg=y)
+probe.assert_called_once_with(x, msg=y)
+probe.assert_any_call(x, msg=y)
+probe.assert_has_calls([call(x, msg=y)])
+self.assertTrue(x < y)
+self.assertFalse(x > y)
+self.assertLess(y, 100)
+self.assertLessEqual(x, 100)
 """
     contexts = (("assertWarns(UserWarning)", "warnings.warn('warn')"),
                 ("assertWarnsRegex(UserWarning, 'warn')", "warnings.warn('warn')"),
@@ -1310,6 +1446,8 @@ class S(unittest.TestCase):
     cases = [
         [("valid", table, "killed"),
          ("restored", table + restored, "killed"),
+         ("business_step", table + indexed.replace("i=i", "step=i"), "killed"),
+         ("integer_80", table.replace(", 100)", ", 80)"), "killed"),
          ("tighter_time", table.replace(" - start, 1.0)", " - start, 0.9)"), "killed"),
          ("stricter_false", table.replace("tol=1e-2", "tol=1e-1"), "killed"),
          ("stricter", table.replace("delta=0.25", "delta=0.5").replace(
@@ -1322,6 +1460,9 @@ class S(unittest.TestCase):
          ("zip_indirect", table.replace(loop, "        flag = True\n" + loop.replace("strict=True", "strict=flag")),
           "zip_strict")],
         [(label, table.replace(key, value), "assertion_changed") for label, key, value in (
+            ("literal_true", "assertTrue(x < y)", "assertTrue(True)"),
+            ("literal_false", "assertFalse(x > y)", "assertFalse(False)"),
+            ("integer_120", ", 100)", ", 120)"),
             ("cursor_filter", '"f": "filter"', '"f": "other"'),
             ("elapsed", "monotonic() - start, 1.0", "monotonic() - start, 2.0"),
             ("elapsed_equal", "perf_counter() - start, 1.0", "perf_counter() - start, 2.0"),
@@ -1341,6 +1482,8 @@ class S(unittest.TestCase):
          ("empty_helper", table + "\n    def test_helper(self):\n        from eq_helper import rows\n        rows(self)\n",
           "empty_subtest_table"),
          ("indexed", table + indexed, "duplicate_vector"),
+         ("repeated_index", table + indexed.replace("i in (0, 1)", "i in (0, 0, 1)").replace(
+             "value=3", "value=i"), "duplicate_vector"),
          ("index_only", table + index_only, "duplicate_vector"),
          ("msg_only", table + index_only.replace("i=i", "str(i)"), "duplicate_vector"),
          ("restarted", table + restarted, "duplicate_vector"),
@@ -1363,6 +1506,11 @@ class S(unittest.TestCase):
           "env_leak"),
          ("between", table + "            if x == 1: os.environ['EQ_TEST'] = '1'\n        del os.environ['EQ_TEST']\n",
           "env_leak"),
+         ("between_patch", table + """            env = os.environ
+            if x == 1: env["EQ_TEST"] = "1"
+            with unittest.mock.patch.dict(os.environ, EQ_OTHER="ok"): pass
+        del env["EQ_TEST"]
+""", "env_leak"),
          ("deferred", table.replace(loop, loop + "            if x == 1:\n"
                                     "                os.environ['EQ_TEST'] = '1'\n"
                                     "                self.addCleanup(os.environ.pop, 'EQ_TEST')\n"), "env_leak"),
@@ -1373,6 +1521,11 @@ class S(unittest.TestCase):
          ("shared", table.replace(loop, "        seen = []\n" + loop) + "                seen.append(x)\n", "shared_container")],
         [("survivor", table, "survived"), ("import", table, "invalid"), ("unmatched", table, "zero_mutations")],
     ]
+    for call in (line for line in body.splitlines() if line.startswith("probe.assert_")):
+        cases[1].append((call.split("(")[0], table.replace(call, "pass"), "assertion_count"))
+    for label, guard in (("merged_missing_row", "if x == 1:"), ("merged_empty_rows", "if x:")):
+        merged = table.replace("with self.subTest(x=x):", guard + "\n                with self.subTest(x=x): pass\n            if x:")
+        cases[4].append((label, merged, "missing_execution"))
     # 同一循环内重新构造的对象应当逐轮独立。
     cases[0].append(("fresh", table.replace(loop, "        seen = []\n" + loop + "            seen = []\n")
                      + "                seen.append(x)\n", "killed"))
@@ -1403,11 +1556,11 @@ class S(unittest.TestCase):
         cases[5].append((name, source + "                seen.insert(0, x)\n", "shared_container"))
 
     groups = []
-    with tempfile.TemporaryDirectory(prefix="eq_test_") as tmp, ExitStack() as restore:
-        env = _environment(Path(tmp))
+    with _temp_tree(prefix="eq_test_") as tmp, ExitStack() as restore:
+        env = _environment(tmp)
         restore.enter_context(patch.dict(os.environ, env, clear=True))
         restore.enter_context(patch.object(tempfile, "tempdir", env["TMP"]))
-        base, candidate = Path(tmp, "old"), Path(tmp, "new")
+        base, candidate = tmp / "old", tmp / "new"
         module = "tests/test_axioms.py"
         for root in (base, candidate):
             (root / SPECS).parent.mkdir(parents=True)
@@ -1462,6 +1615,12 @@ class S(unittest.TestCase):
                     mixed = _mutations(base, candidate, [module, *missing], issues, probe=in_process_probe)
                     results["partial_mutations"] = (mixed == report["mutations"] and
                         issues["mutations"] == [f"{mod} zero_mutations" for mod in sorted(missing)])
+                    for order in (0, 1):
+                        duplicates = [spec, dict(spec, target_file="other.py")][::1 - 2 * order]
+                        (candidate / SPECS).write_text(json.dumps({"mutants": duplicates}), encoding="utf-8")
+                        bad = {"mutations": []}
+                        found = _mutations(base, candidate, [module], bad, probe=in_process_probe)
+                        results[f"duplicate_id_{order}"] = not found and bad["mutations"] == ["sample duplicate_mutant_id"]
                     for status, specs in (("missing_spec", []), ("tampered_spec", [dict(spec, target_file="other.py")])):
                         (candidate / SPECS).write_text(json.dumps({"mutants": specs}), encoding="utf-8")
                         found = _mutations(base, candidate, [module], issues, probe=in_process_probe)
@@ -1522,6 +1681,37 @@ class S(unittest.TestCase):
                 results[name] = matched and report["ok"] == (expected == "killed")
             groups.append(results)
 
+        for label, rc, summary in (("all_skipped", 0, "OK (skipped=2)"), ("errors", 1, "FAILED (errors=1)"),
+                                   ("mixed_errors", 1, "FAILED (failures=1, errors=1)")):
+            log = f"Ran 2 tests in 0.1s\n\n{summary}\n".encode()
+            groups[6][label] = _probe(base, module, runner=lambda *_: (rc, log)) == (rc, False)
+        def sample(source):
+            (candidate / module).write_text(header + indent(source, " " * 8), encoding="utf-8")
+            return run(candidate, module, candidate=True)["cases"]["T.test_values"]
+
+        checks = groups[3]
+        checks["keyword_bool"] = sample("unittest.TestCase.assertTrue(self, expr=True)")["trace"][0][3].get("literal_bool")
+        checks["business_string"] = _fingerprint("test-original") != _fingerprint("test-replaced")
+        checks["async_mock"] = bool(sample("import asyncio, unittest.mock\nf = unittest.mock.AsyncMock()\n"
+                                           "asyncio.run(f(3))\nf.assert_awaited_once_with(3)")["trace"])
+        call = "def fn(**kw): raise ValueError\nself.assertRaises(ValueError, fn, msg="
+        checks["callable_msg"] = sample(call + "123)")["trace"] != sample(call + "456)")["trace"]
+        nested = sample("for name in ('one', 'two'):\n    with self.subTest(name=name):\n"
+                        "        with self.subTest(i=0): self.assertTrue(name)")
+        checks["nested_index"] = not _duplicate_vector(nested["rows"])
+        for expected, action in (("SURVIVED", "self.assertTrue(1)"), ("KILLED", "self.fail()"),
+                                 ("INVALID_VERIFICATION", "self.skipTest('all')")):
+            sample("with self.subTest(i=0): self.skipTest('row')\nwith self.subTest(i=1): " + action)
+            rc, log = _fixture_unittest(candidate, "tests.test_axioms.T.test_values")
+            checks["subtest_" + expected] = _unittest_result(rc, log)[0] == expected
+        repeated = "self.assertEqual(1, 1)\n"
+        common = "        with self.subTest(x=1): " + repeated
+        (base / module).write_text(header + common + "    def test_last(self): " + repeated, encoding="utf-8")
+        (candidate / module).write_text(header.replace("    def test_values", declaration + "    def test_values")
+                                        + common + "        with self.subTest(x=2): pass\n        " + repeated,
+                                        encoding="utf-8")
+        merged = _check_trees(base, candidate, [module], True)
+        checks["distinct_rows"] = "missing_execution" in str(merged["issues"]["cases"])
         budget = "from pathlib import Path\n" + header + "        src = Path(__file__).read_text(encoding='utf-8')\n"
         budget += "        self.assertLessEqual(len(src.splitlines()), 100)\n"
         (base / module).write_text(budget + "\n", encoding="utf-8")

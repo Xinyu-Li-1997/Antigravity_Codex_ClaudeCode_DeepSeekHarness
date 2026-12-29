@@ -4,13 +4,15 @@
 
 ## 一、课题初始化与四节基准文件
 
-在任一已配置客户端中直接打开课题根目录即可开始工作，无需向课题仓库复制本配置仓库模板。需要跨会话保持命题假设与有效数据批次记录时，可将 `.cae/project_anchors.md` 保存为普通 UTF-8 文本文件（不使用符号链接）；去除首尾空白并统一为 LF（Line Feed，换行符）换行后，全文宜控制在 `2048` 字符以内（超出时恢复钩子优先完整保活第 2、3、4 节并对超长第 1 节做带精确行号的尾部截断，`audit-anchors` 亦会给出截断提示）。日常对话不自动改写该文件，仅在用户明确要求更新时整篇修订。课题基准文件与 `cae-axioms` 的工作区外五文件公理锁定摘要完全解耦，更新 `.cae/project_anchors.md` 无需重新运行 `lock-project`。
+在已配置的客户端中打开课题根目录即可开始工作，无需复制本仓库模板。需要跨会话保留命题假设与有效数据批次时，可将 `.cae/project_anchors.md` 保存为普通 UTF-8 文本文件，不使用符号链接。恢复钩子默认最多保留 2,048 个字符，注入总量还受 2,048 个 UTF-8 字节的上限约束。附加标题和分隔空行也占用字节预算，可用空间还可能因回执告警而减少。钩子优先保留第 2 至第 4 节，空间不足时这些章节也可能截断。请结合 `audit-anchors` 提示核对原文。
+
+日常对话不自动改写该文件，仅在用户明确要求更新时整篇修订。更新课题基准不影响工作区外的五文件公理锁定摘要，无需重新运行 `lock-project`。
 
 课题中的大型二进制数据或场文件（如 `.vtk`、`.cgns`、`.h5`）及外部参考资料目录建议在 `.gitignore` 或 `.ignore` 中排除，并在基准文件第二节给出关键配置与主验证入口的相对文件链接。
 
 ### 标准四节课题基准模板（`.cae/project_anchors.md`）
 
-链接路径统一以 `.cae/` 所在目录为基准，采用工作区内相对 Markdown 链接（如 `../docs/...`、`../src/...`）。空白模板不预设特定连续或离散学科结构：第一节仅记录原问题定义、允许调用的输入信息边界、开放参数与未缩放原问题终验判据，不混入具体源码路径、行号或内部工作表示；第二节记录有效数据批次标识与真实文件相对链接；第三节记录内部工作表示、推进回退规则与全周期资源度量标准；第四节记录已否决方案与待抽提反例。文件头部固定包含 `active_batch_id` 与带时区 ISO-8601（国际标准化组织日期时间表示法）时间戳 `last_reorganized_at`（`audit-anchors` 默认核验下列新通用四节标题，同时整组向下兼容旧版四节标题，拒绝半新半旧混用）：
+Markdown 相对链接以基准文件所在目录 `.cae/` 为起点，目标须在工作区内（如 `../docs/...`、`../src/...`）。空白模板不预设特定连续或离散学科结构：第一节仅记录原问题定义、允许调用的输入信息边界、开放参数与未缩放原问题终验判据，不混入具体源码路径、行号或内部工作表示；第二节记录有效数据批次标识与真实文件相对链接；第三节记录内部工作表示、推进回退规则与全周期资源度量标准；第四节记录已否决方案与待抽提反例。文件头部固定包含 `active_batch_id` 与带时区 ISO-8601（国际标准化组织日期时间表示法）时间戳 `last_reorganized_at`（`audit-anchors` 默认核验下列新通用四节标题，同时整组向下兼容旧版四节标题，拒绝半新半旧混用）：
 
 ```markdown
 ---
@@ -43,7 +45,7 @@ last_reorganized_at: 2026-12-25T10:00:00Z
 
 ### 五客户端基准读取方式
 
-- **Codex 与 Claude Code**：在首次 `UserPromptSubmit` 时单次读取课题基准文件，上下文压缩或恢复后在 `SessionStart` 中提供恢复摘要。
+- **Codex 与 Claude Code** 在普通 `SessionStart` 也可加载课题基准。首次 `UserPromptSubmit` 先检查加载状态，按需补入基准。压缩或恢复后，`SessionStart` 提供摘要。`PostToolUse` 分别记录 `request_user_input` 和 `AskUserQuestion` 的答复，`Stop` 在启用归档后异步触发采集。
 - **Antigravity**：在 `SessionStart` 或首次 `PreInvocation` 单次读取课题基准文件，出现新 `CHECKPOINT` 后提供压缩恢复摘要。三端钩子均包含硬超时非阻塞保护，事件细则见[客户端钩子事件约定](architecture-and-hooks.md#二客户端钩子事件约定无-pretooluse)。
 - **DeepSeek Harness（DSH）与 OpenCode**：依托客户端原生上下文压缩运行，不注册外部钩子；开启新会话或发生长会话压缩后，可在提示词中要求先只读查阅 `.cae/project_anchors.md`。
 
@@ -57,9 +59,9 @@ last_reorganized_at: 2026-12-25T10:00:00Z
 
 | 客户端 | 上下文净窗口与配置检查要点 |
 | --- | --- |
-| **Antigravity** | 默认按 `512K` 有效净窗口核算分片；自动调用 `agy models` 核对现役可用型号，注意检查是否存在环境变量应用程序接口（Application Programming Interface，简称 API）密钥覆盖账号订阅配额。 |
-| **Codex** | 按所选模型家族与 `config.toml` 是否显式配置扩容窗口区分 `272K` 或 `500K` 默认净窗口与 `872K` 扩容净窗口；识别 `config.toml` 已配置推理挡位（含 `max`、`ultra`、`persistent`）并对不支持型号安全回退；四张 `readonly-*` TOML（Tom's Obvious Minimal Language）格式只读卡片自动继承父会话选定模型。 |
-| **OpenCode** | 按本机已就绪供应商凭据选用 `provider/model` 模型并经 `opencode models` 实时核对；`opencode.json` 默认启用 `-opencode.provider.openai-context-caps` 与 `15%` 自动压缩余量，归属规则见[OpenCode 配置归属与恢复](architecture-and-hooks.md#opencode-配置归属与恢复)。 |
+| **Antigravity** | 按所选型号的有效净窗口核算分片，缺省为 `512K`；自动调用 `agy models` 核对现役可用型号，注意检查是否存在环境变量应用程序接口（Application Programming Interface，简称 API）密钥覆盖账号订阅配额。 |
+| **Codex** | 用 `codex debug models` 在本机离线核对型号与推理挡位。配置窗口以型号上限为限，缺省时用型号默认窗口。再按模型有效比例折算净窗口（缺省 95%，向下取整）。无头 `clean` 忽略用户窗口配置。四张 `readonly-*` 卡继承父会话模型。 |
+| **OpenCode** | 按本机已就绪供应商凭据选用 `provider/model` 模型并经 `opencode models` 实时核对。`opencode.json` 通过 `-opencode.provider.openai-context-caps` 默认禁用内置上下文限制插件，自动压缩余量为 `15%`，归属规则见[OpenCode 配置归属与恢复](architecture-and-hooks.md#opencode-配置归属与恢复)。 |
 | **Claude Code** | 未携带 `[1m]` 后缀的型号按 `200K` 有效净窗口核算，携带 `[1m]` 后缀按 `1M` 有效净窗口核算；使用自定义兼容端点时同步核对子代理槽位与 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`。 |
 | **DeepSeek Harness** | 默认有效净窗口 `1M`；核对 `cordis.patch.yml` 所选模型、推理挡位、双侧认证来源与原生文件沙箱。 |
 
@@ -74,35 +76,38 @@ Antigravity、Codex、Claude Code 与 OpenCode 四端均部署 `readonly-reader`
 | **Antigravity** | `/plan`、`/grill-me`、`/swarm`、`/run-workflow`、`/boost`、`/goal`、`/btw`、`/compact`、`invoke_subagent`、`run_workflow` | `~/.gemini/config/plugins/user-guard/skills/` | 用 `/grill-me` 与 `/plan` 明确问题前提与修改范围；互不重叠文件分片用 `/swarm`，批量只读筛查用 `/run-workflow`，复杂单点推导用 `/boost`，长程验证用 `/goal`，旁路确认用 `/btw`。 |
 | **Codex** | `/plan`、`/review`、`/goal`、`/agents`、`/hooks`、`/skills`、`request_user_input`、`spawn_agent` | `~/.codex/skills/` | 用 `/plan` 配合 `request_user_input` 确认未定前提；并行模块读取或无先验审查调用 `spawn_agent`（委派 `readonly-clean` 或 `readonly-auditor`），代码复核可用 `/review`。 |
 | **Claude Code** | `/plan`、`/code-review`、`/goal`、`/agents`、`/compact`、`/hooks`、`AskUserQuestion`、`Agent`、`--worktree` | `~/.claude/skills/` | 用 `AskUserQuestion` 与 `/plan` 确认方案；独立分支改造结合 `--worktree` 与 `Agent`；无先验只读审查委派禁用 8 项写入与联网工具且 `omitClaudeMd: true` 的 `readonly-clean`。 |
-| **OpenCode** | `/plan`、`/models`、`/connect`、`/compact`、`/agents`、`/skills`、`question`、`subagent` | `~/.config/opencode/skills/` | 先在 `/plan` 只读主代理下配合 `question` 确认方案，切换模型或凭据用 `/models` 与 `/connect`；只读审查委派 `permission` 隔离的 `readonly-clean`（`skill: deny`），获批后切回 `build` 执行。 |
+| **OpenCode** | `/plan`、`/models`、`/connect`、`/compact`、`/agents`、`/skills`、`question`、`subagent` | `~/.config/opencode/skills/` | 先在 `/plan` 只读主代理下配合 `question` 确认方案，切换模型或凭据用 `/models` 与 `/connect`；四张只读卡均设 `grep: deny`，无先验审查使用另设 `skill: deny` 的 `readonly-clean`，获批后切回 `build` 执行。 |
 | **DeepSeek Harness** | `/plan`（`plan`）、`/goal`（`goal`）、`compact`、`ask_user_question`、`subagent`、`agent_team`、`workflow` | `~/.dsh/skills/` | 用 `ask_user_question` 与 `/plan` 定稿方案；无交集多文件分片用 `agent_team`、分阶段顺序工序用 `workflow`、局部只读核查用内置 `subagent`。 |
 
 派发本端或跨端子代理时，统一按目标模型有效净窗口不超过 `40%` 且文件原始 UTF-8 字节不超过 `240 KiB`（`--audit` 独立审查模式不超过 `120 KiB`）划分短生命周期任务，由主会话直传明确的文件路径与行号线索，不直接传入目录、通配符或长篇原始会话日志。各端规划模式产物归档边界见[会话归属、附件与回执](private-history.md#会话归属附件与回执)。
 
 ## 三、跨客户端选型预演与受控调度
 
-当用户明确点名调用其他客户端但尚未指定具体模型与挡位时，运行 `cae-interop` 离线选型卡命令（标准输出严格小于 `200` 字节），仅将生成的本机 `file:///` 临时页面链接交给用户点选：
+当用户明确点名调用其他客户端但尚未指定具体模型与挡位时，运行 `cae-interop` 离线选型卡命令（标准输出严格小于 `200` 字节），仅将生成的本机临时页面的文件链接交给用户点选：
 
 ```powershell
 <Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-interop/scripts/peer_agent.py" --card
 ```
 
-用户确认目标客户端、模型、推理挡位与预设后，先用 `slice_budget.py` 校验待传文件的上下文窗口比例与字节上限，并以 `--dry-run` 预演命令行参数与认证就绪状态：
+以下示例假设已选定 Codex，脚本安装在默认配置目录，`review.txt` 是已备好的 UTF-8 指令文件。指令应明确要求只读核对 `src/verifier.py` 第 20 至 80 行，报告问题位置和未验证范围。`--prompt-file` 与 `--prompt` 互斥。用 `--slice-file` 指定含首尾的行段，预演时按目标型号的有效净窗口流式核算指令和行段的合计用量。
 
 ```powershell
-<Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-interop/scripts/slice_budget.py" --file src/verifier.py --window-tokens 272000 --audit
-<Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-interop/scripts/peer_agent.py" --target codex --cwd . --preset clean --dry-run
+$scripts = Join-Path $HOME ".codex/skills/cae-interop/scripts"
+python3.14 -B -X utf8 "$scripts/peer_agent.py" --target codex --cwd . --preset clean --audit --slice-file "src/verifier.py#L20-L80" --prompt-file review.txt --dry-run
 ```
 
 预演通过后执行后台无头调用（无头 Codex 自动附加 `--no-subagents`、`--disable multi_agent_v2`、`--disable multi_agent` 阻断嵌套子代理），并在采纳子任务回执前运行 `r6_verify.py` 逐处核验回执中的 `path#L<start>-L<end>` 原文件行号区间与审查提示词无先验要求：
 
 ```powershell
-<Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-interop/scripts/peer_agent.py" --target codex --cwd . --preset clean --prompt "只读核对 src/verifier.py 的核心实现、边界条件与单元测试，列出精确文件路径、行号依据与未验证范围。"
-<Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-interop/scripts/r6_verify.py" --repo-root . --receipt-file "<回执JSON路径>" --cleanroom-prompt "只读核对 src/verifier.py 的核心实现、边界条件与单元测试，列出精确文件路径、行号依据与未验证范围。" --require-citations
+python3.14 -B -X utf8 "$scripts/peer_agent.py" --target codex --cwd . --preset clean --audit --slice-file "src/verifier.py#L20-L80" --prompt-file review.txt
+python3.14 -B -X utf8 "$scripts/r6_verify.py" --repo-root . --receipt-file "<回执JSON路径>" --cleanroom-prompt (Get-Content -LiteralPath review.txt -Raw -Encoding utf8) --require-citations
 ```
 
+默认回执保存在工作区外的本机状态目录，按工作目录区分。如需另存，用 `--receipt-dir` 指定目录。只读任务的指定目录及回退目录都必须在工作目录之外。
+
 - **分片体积与写入白名单**：按[可用模型目录核对与离线选型预演](../template/skills/cae-interop/SKILL.md#可用模型目录核对与离线选型预演)选定预设，按[输入分片体积与并发子任务上限](../template/skills/cae-interop/SKILL.md#输入分片体积与并发子任务上限)控制主会话单轮并发子任务数（`--fanout <= 6`）与单份回执体积（`<= 4096 B`）；`work` 可写任务须显式传入 `--allow-write` 白名单与 `--verify-cmd` 自动验证命令。
-- **退出码判读与逐行复核**：对照[退出码约定、事件流统计与越界回滚](../template/skills/cae-interop/SKILL.md#退出码约定事件流统计与越界回滚)处理 `{0, 1, 2, 3, 4, 5, 124, 130}` 退出码（退出码 `5` 表示检出运行期上下文有损压缩，只读审查 `APPROVE` 自动降级为 `needs_evidence`；退出码 `3` 表示修改超出 `--allow-write` 白名单并已自动回滚及清理新建未跟踪文件），再按[回执引用行号与无先验提示词核验](../template/skills/cae-interop/SKILL.md#回执引用行号与无先验提示词核验)核实原文件行号后由主会话决定是否采纳。
+- **越界处理**。退出码 `3` 表示超出写入范围。检查回执的 `rollback_status` 和工作树差异。共享工作树已有未提交改动或出现未能归属的并发变更时，调度器停止破坏性删除并保留现场。仅对已确认独占的隔离候选目录使用 `--isolated-candidate`，允许违规时按基线全量回滚清理。
+- **审查结论**。结论单独写在最后一个非空行，以 `VERDICT:` 开头。退出码 `5` 表示检出运行期有损压缩且没有其他错误。发生压缩时，`VERDICT: APPROVE` 降为 `needs_evidence`。按[退出码约定](../template/skills/cae-interop/SKILL.md#退出码约定事件流统计与越界回滚)核实执行状态，并在采纳前[复核原文件行号](../template/skills/cae-interop/SKILL.md#回执引用行号与无先验提示词核验)。
 
 ## 四、跨领域五大高频场景实战提示词模板
 
@@ -113,7 +118,7 @@ Antigravity、Codex、Claude Code 与 OpenCode 四端均部署 `readonly-reader`
 ```text
 /plan 请先只读浏览当前课题目录与已有技术文档（获批前不修改任何文件），协助确立本课题的问题定义与四节基准：
 1. 先明确原问题的目标映射或命题定义、允许调用的输入信息边界（严格隔离训练或校准输入与测试留出集）、未定开放参数，以及直接回到未缩放原问题定义的独立终验判据，不将下游内部工作坐标或正则化松弛代理混作原命题本身。
-2. 排查原问题是否实际引入了附加数学结构，仅对真实存在的结构列出前提假设：（a）含不等式约束时，区分无目标函数的约束可行根、一阶 KKT 驻点或最优性问题；（b）含精确有理矩阵或算子恒等式时，明确有理数域检验对象与浮点微扰边界；（c）含参数延拓或连续算子离散化时，明确弧长追踪或离散尺度一致逆稳定与物理正则性假设；原问题未引入的结构严禁强套。
+2. 排查原问题是否实际引入了附加数学结构，仅对真实存在的结构列出前提假设：（a）含不等式约束时，区分无目标函数的约束可行根、一阶 KKT 驻点或最优性问题；（b）含精确有理矩阵或算子恒等式时，明确有理数域检验对象与浮点微扰边界；（c）含参数延拓或连续算子离散化时，分别核对弧长追踪条件，或核对目标分支、两点逆稳定性与物理正则性假设。仅对原问题具有的结构提出要求。
 3. 前提确认后，按“一、研究命题与前提假设、二、当前数据批次与基准文件索引、三、工作表示、实现约定与适用边界、四、已否决方案与待抽提反例”四节结构在方案正文中拟定 .cae/project_anchors.md 草案（第二节记录与头部一致的 active_batch_id 及工作区相对文件链接），获批写入临时草稿并通过 cae-axioms 的 audit-anchors 核验后再替换正式文件。
 ```
 
@@ -122,8 +127,11 @@ Antigravity、Codex、Claude Code 与 OpenCode 四端均部署 `readonly-reader`
 ```text
 请加载 cae-axioms 技能，对待审形式推导开展基于 Lean 4.36.0 Init 的前提溯源核验，排查隐含假设遗漏或前提自相矛盾：
 1. 将抽象公理结构与待证蕴涵关系整理为 ProjectAxioms.lean（定义受限上下文结构体 Ctx、显式前提 Gamma 与目标命题 phi，确保载体与关系谓词真实参与命题耦合；严禁用缺乏目标算子与度量结构的简单离散算术贴上目标领域变量名充当结构性定理证明）与 Claim.lean，不在 Ctx 中夹带证明项或类型类，不引入三大经典公理之外的自定义公理。
-2. 运行 cae_axioms.py audit-claim 在独立临时沙盒从源码重编并执行内核重放，按矛盾阻断优先序如实汇报命题诊断状态（KERNEL_ALARM 或 LOCK_BROKEN -> PREMISES_INCONSISTENT -> PROVED 或 REFUTED -> CONDITIONAL_STRICT 或 EQUIVALENT_MOD_PREMISES -> INDEPENDENT、NOT_ENTAILED、NOT_REFUTED 或 OPEN），并注明经典逻辑存在性证明与具体数值算法构造性验证之间的适用边界。
-3. 若未处于 REFUTED 且当前前提尚不足以推出目标命题，构造候选补充前提 Claim.delta（须通过 T0 64 轮有界展开预筛）与条件蕴涵证明（cond_proof），补齐合取子句逐项不可删减反例（delta_t1_1..m）、联合相容见证（delta_t2）及严格充分（delta_t3）或前提下充要必要性（delta_nec）见证；随后由隔离只读审查角色（readonly-auditor，DSH 使用内置只读子代理）对照回执 echoed_definitions 人工排查结论前置、语义等价改写或无共享变元拼接。
+2. 运行 cae_axioms.py audit-claim，依次进行语法扫描、隔离重编和内核重放。按优先级报告 claim_status，并说明经典逻辑存在性证明适用的范围，另行核实数值算法的构造性条件。
+   claim_status 的优先顺序为 KERNEL_ALARM、LOCK_BROKEN、PREMISES_INCONSISTENT、PROVED 或 REFUTED、PROVED_RELATIVE 或 REFUTED_RELATIVE、INDEPENDENT、NOT_ENTAILED 或 NOT_REFUTED、OPEN。
+3. 当前前提不足以推出目标且未否证目标时，可提交 Claim.delta 与条件蕴涵证明 cond_proof。先核对 T0 有界展开语法预检，再核对逐项不可删减反例 delta_t1_1..m、联合相容见证 delta_t2，以及严格充分见证 delta_t3 或必要性证明 delta_nec。
+   单独报告 delta_status，取值为 STRICT_SUFFICIENT、EQUIVALENT_MOD_GAMMA、UNWITNESSED 或 REJECTED。未提交 Claim.delta 或触发内核警报、锁定失效、前提矛盾时，该字段为 null。
+   请隔离只读审查角色 readonly-auditor（DSH 使用内置只读子代理）对照 echoed_definitions 排查结论前置、语义等价改写或无共享变元拼接。
 4. 仅当我确认公理定稿需封版锁定或需外审匿名化时，再提示我在交互终端运行 lock-project 或执行 anonymize。
 ```
 
@@ -148,7 +156,7 @@ Antigravity、Codex、Claude Code 与 OpenCode 四端均部署 `readonly-reader`
 
 ```text
 请先加载 cae-history 技能只读回溯本课题近期跨客户端会话记录，再加载 cae-writing 技能协助起草或审校技术文档、学术文稿与审稿回复信：
-1. 执行 cae_history.py status 确认本机归档与检索索引同步完成，再运行 since --after 2026-12-01 --cwd . --with-user-turns（按实际回溯起点替换 --after 日期，若 next_cursor 非空则传入 --cursor 连续翻页读取完整）或 search 检索关键词，汇总历次前提变更、当前有效数据批次与已否决方案（若我要求更新 .cae/project_anchors.md，先生成草稿通过 audit-anchors 校验后再提请替换）。
+1. 执行 cae_history.py status 核对本机归档与检索索引。再按实际起点运行 since --after 2026-12-01 --cwd . --with-user-turns 或用 search 检索关键词。若 next_cursor 非空，传入 --cursor <上一页的 next_cursor> 继续遍历会话摘要。逐个检查 omitted_turns 和 truncated，回查归档正文核实被省略或截断的发言。汇总前提变更、当前有效数据批次与已否决方案。若我要求更新 .cae/project_anchors.md，先生成草稿，通过 audit-anchors 校验后再提请替换。
 2. 成稿前先核定唯一有效批次 active_batch_id 与前提数据事实单：锁定全文一符一义符号与量纲表，严格按各层已证实证据签发结论（形式核验仅签发显式前提下的经典演绎结论，同算子细化不签发真解确认，一阶驻点不签发局部或全局最优），定量实验按原问题实际结构对照 cae-numerical 披露对应指标与源码行号。
 3. 按目标体裁规范（软件技术文档、中英文期刊、专著、结题报告或审稿回复）独立上下文成稿，严格遵守 prose-baseline.md 专业书面语（顶层概览与通用模板先陈述普适逻辑主线，不越级罗列具体学科名录与局部机制清单）；回复审稿意见时忠实复原评审原意，准确区分逻辑推导或核心不变量实质缺陷、显式简化前提下的合理近似、以及公式图表排版笔误。
 4. 初稿完成后由隔离只读审查角色（readonly-auditor，DSH 使用内置只读子代理）逐项回查原公式、原始实验记录、有效数字与图表编号，复核隐私脱敏与署名合规边界，列明已核实范围与未决事项。
@@ -159,15 +167,15 @@ Antigravity、Codex、Claude Code 与 OpenCode 四端均部署 `readonly-reader`
 ![形式化公理与推导前提核验流程图](assets/axiom-machine-panorama.svg)
 
 - **形式化公理与推导前提溯源（`cae-axioms`）**：在课题 `ProjectAxioms.lean` 与 `Claim.lean` 上运行 `cae_axioms.py audit-claim` 完成隔离沙盒重编、受限 `Ctx` 文法与 `ND(c)` 非退化模型校验、矛盾阻断优先序诊断及已提交补充子句逐项不可删减性分级；定稿公理在交互终端运行 `lock-project` 建立工作区外五文件锁定摘要；外审前运行 `anonymize` 执行标识符一对一匿名化并重编校验。详细流程见[形式化前提核验器使用说明](axiom-machine-guide.md)。
-- **两级构造性计算验证规范（`cae-numerical`）**：不捆绑脱离课题上下文的外部伪脚本，要求在课题自身代码库中直接调用原问题定义完成第一级普适终验、证据独立性定界与全周期资源计量，并仅按原问题实际附加数学结构条件触发第二级专项检验，详见[构造性计算验证参考手册](../template/skills/cae-numerical/references/verification-baseline.md)。
+- **两级构造性计算验证规范（`cae-numerical`）**：不提供脱离课题代码的独立验证脚本，要求在课题自身代码库中直接调用原问题定义完成第一级普适终验、证据独立性定界与全周期资源计量，并仅按原问题实际附加数学结构条件触发第二级专项检验，详见[构造性计算验证参考手册](../template/skills/cae-numerical/references/verification-baseline.md)。
 - **按证据层级签发的技术与学术写作（`cae-writing`）**：遵循“核心问题提纲 → 前提与数据事实清单 → 独立上下文连贯成稿”流程，锁定唯一有效批次 `active_batch_id`，按各层实证边界据实签发结论并对照 `cae-numerical` 披露实验指标。
-- **会话历史归档与检索（`cae-history`）**：按[私人历史库指南](private-history.md)维护本机归档、全文索引与可选私人云盘同步，通过 `status` 检查 `local_capture_ok`、`local_index_ok` 与 `cloud_sync_status`，通过 `since --after <起始时间> --cwd . --cursor <游标>` 执行最新活动优先分页查询。
+- **会话历史归档与检索（`cae-history`）**：按[私人历史库指南](private-history.md)维护本机归档、全文索引与可选私人云盘同步，通过 `status` 检查 `local_capture_ok`、`local_index_ok` 与 `cloud_sync_status`，通过 `since --after <起始时间> --cwd . --cursor <游标>` 按最近活动时间倒序查询会话摘要，首页省略 `--cursor`。
 
 ### 课题基准文件按需更新流程
 
 日常对话不自动改写 `.cae/project_anchors.md`。仅当用户明确要求整理更新课题基准文件时，按以下五步执行：
 
-1. **归档状态核查与时间窗完整翻页**：若已接入跨设备私人云盘，先执行 `sync` 拉取其他设备归档记录；随后运行 `status` 确认 `local_capture_ok: true` 且 `local_index_ok: true`，记录本次查询截止时刻 `scan_until`（带时区 ISO-8601 格式）。运行 `since` 按最新活动会话优先读取本课题增量记录；若返回 `next_cursor` 非空（`truncated: true`），继续传入 `--cursor <next_cursor>` 翻页直至 `next_cursor` 为 `null`，并结合 `.agents/subagent_receipts/` 及完整归档正文核实关键前提与验证决定：
+1. **核查归档状态并遍历会话摘要**。若已接入私人云盘，先执行 `sync` 获取其他设备的归档。再用 `status` 核查三项状态并记录带时区的截止时刻 `scan_until`。用 `since` 固定时间窗和筛选条件，按最近活动时间倒序查询。每页成功后，若 `next_cursor` 非空，则传入 `--cursor <next_cursor>` 继续查询。逐个检查会话的 `omitted_turns` 和 `truncated`。对省略或截断的发言回查归档正文，并结合工作区外的子任务回执核实关键前提与验证决定。
 
    ```powershell
    <Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-history/scripts/cae_history.py" sync
@@ -183,7 +191,9 @@ Antigravity、Codex、Claude Code 与 OpenCode 四端均部署 `readonly-reader`
    <Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-axioms/scripts/cae_axioms.py" audit-anchors --file .cae/project_anchors.draft.md --repo-root .
    ```
 
-5. **用户审定与安全推进时间戳**：向用户展示四节变更差集与检查退出码，获明确批准后原子替换 `.cae/project_anchors.md`（不影响已锁定的工作区外五文件公理摘要）。仅当 `local_capture_ok` 与 `local_index_ok` 均为 `true`、`cloud_sync_status` 为 `"ok"`（或纯本机模式 `"unconfigured"`），且 `since` 已翻至末页（`next_cursor` 为 `null`、`omitted_sessions == 0`，或返回有效空时间窗 `status == "no_match"` 且 `reason == "no_match"`）时，方可将头部 `last_reorganized_at` 更新至 `scan_until`。
+5. **用户审定与时间戳更新**。向用户展示四节改动与检查退出码，获明确批准后原子替换 `.cae/project_anchors.md`。仅在以下条件均满足时，才将 `last_reorganized_at` 更新至 `scan_until`。
+   - `local_capture_ok` 与 `local_index_ok` 均为 `true`，且 `cloud_sync_status` 为 `ok` 或纯本机模式的 `unconfigured`。
+   - `since` 每页均返回 `status: ok`，末页 `next_cursor` 为 `null`、`omitted_sessions` 为 0，且已核实省略或截断的相关发言。若首页无匹配会话，须确认 `status` 和 `reason` 均为 `no_match` 且 `total_matched` 为 0。遇到 `index_missing`、`index_unreadable` 等错误时，即使游标为空、剩余会话数为 0，也须保留原时间戳。
 
 ### 多设备离线包（`git bundle`）与双侧配置同步规程
 

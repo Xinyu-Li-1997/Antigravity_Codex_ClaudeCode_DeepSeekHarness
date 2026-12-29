@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import json
@@ -12,9 +13,12 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
 
@@ -209,6 +213,86 @@ def _lean_runtime_env(tc: dict[str, Any], extra_lean_paths: list[Path] | None = 
     return env
 
 
+def _prune_auditor_temps(directory: Path, now: float) -> None:
+    for path in directory.glob(".tmp_*"):
+        with contextlib.suppress(OSError):
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < now - 600 and not core.is_reparse_or_link(path):
+                path.unlink()
+
+
+_KMA_CACHE_DIR_RE = re.compile(r"[0-9a-f]{16}-[0-9a-f]{12}-4\.36\.0")
+
+
+def _prune_auditor_cache(cache_dir: Path) -> None:
+    parent = cache_dir.parent
+    now = time.time()
+    # Windows 不能删除打开的锁文件。目录锁覆盖兄弟构建锁释放到目录删除之间的间隙。
+    with core.advisory_file_lock(parent / ".prune.lock", timeout_sec=0):
+        for other in parent.iterdir():
+            if other.name == cache_dir.name or not _KMA_CACHE_DIR_RE.fullmatch(other.name):
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                st = other.lstat()
+                if not stat.S_ISDIR(st.st_mode) or core.is_reparse_or_link(other):
+                    continue
+                anchor = other / ".build.lock"
+                had_anchor = os.path.lexists(anchor)
+                with core.advisory_file_lock(anchor, timeout_sec=0):
+                    # 可能恰在扫描后完成构建。只有首次创建锁文件时才排除它对目录时间的影响。
+                    locked = other.lstat()
+                    if not os.path.samestat(st, locked):
+                        continue
+                    stale = (locked if had_anchor else st).st_mtime < now - 120
+                    if stale:
+                        # 持有目录锁与构建锁期间不会加入新读者。活跃读者的锁超时会跳过本目录。
+                        for reader in other.glob(".use-*.lock"):
+                            with core.advisory_file_lock(reader, timeout_sec=0):
+                                pass
+                    if not stale:
+                        _prune_auditor_temps(other, now)
+                if stale and not core.is_reparse_or_link(other) and os.path.samestat(st, other.lstat()):
+                    shutil.rmtree(other)
+
+
+@contextlib.contextmanager
+def _auditor_build_lock(cache_dir: Path) -> Iterator[None]:
+    deadline = time.monotonic() + 120
+    with contextlib.ExitStack() as build:
+        # 等待同一版本时释放目录锁，允许其他版本独立构建。
+        while True:
+            with core.advisory_file_lock(cache_dir.parent / ".prune.lock", timeout_sec=deadline - time.monotonic()):
+                cache_dir.mkdir(mode=0o700, exist_ok=True)
+                try:
+                    build.enter_context(core.advisory_file_lock(cache_dir / ".build.lock", timeout_sec=0))
+                    break
+                except TimeoutError:
+                    if time.monotonic() >= deadline:
+                        raise
+            time.sleep(0.05)
+        # 编译期间只持有当前版本的构建锁。
+        yield
+        if not (cache_dir / "KernelMetaAudit.olean").is_file():
+            return
+        with contextlib.suppress(OSError, ValueError):
+            _prune_auditor_temps(cache_dir, time.time())
+            os.utime(cache_dir, None)
+    with contextlib.suppress(OSError, ValueError):
+        _prune_auditor_cache(cache_dir)
+
+
+@contextlib.contextmanager
+def _auditor_use(aud: dict[str, Any]) -> Iterator[None]:
+    """短暂持有构建锁登记读者，允许同版本的多个核验并行运行。"""
+    cache = aud["cache_dir"]
+    reader = cache / f".use-{secrets.token_hex(12)}.lock"
+    with contextlib.ExitStack() as stack:
+        with _auditor_build_lock(cache):
+            stack.callback(reader.unlink, missing_ok=True)
+            stack.enter_context(core.advisory_file_lock(reader))
+        yield
+
+
 def ensure_compiled_auditor(kernel_lean_path: Path, *, tc: dict[str, Any] | None = None, lean_cmd: str = "") -> dict[str, Any]:
     """按 KernelMetaAudit.lean SHA-256 与 Lean 4.36.0 版本在临时目录缓存预编译 .olean 与动态库。"""
     if tc is None:
@@ -224,10 +308,17 @@ def ensure_compiled_auditor(kernel_lean_path: Path, *, tc: dict[str, Any] | None
     src_bytes = core.read_bounded_bytes(kernel_lean_path, 4 * 1024 * 1024)
     src_sha = hashlib.sha256(src_bytes).hexdigest()
     lean_exe_sha = hashlib.sha256(Path(tc["lean_executable"]).read_bytes()).hexdigest()[:12]
-    cache_dir = Path(tempfile.gettempdir()) / f"cae-kma-{src_sha[:16]}-{lean_exe_sha}-{PINNED_LEAN_VERSION}"
-    if core.is_reparse_or_link(cache_dir):
+    parent_cache = Path(tempfile.gettempdir()) / (
+        f"cae-kma-cache-{os.getuid()}" if os.name != "nt" and hasattr(os, "getuid") else "cae-kma-cache"
+    )
+    cache_dir = parent_cache / f"{src_sha[:16]}-{lean_exe_sha}-{PINNED_LEAN_VERSION}"
+    if core.is_reparse_or_link(parent_cache) or core.is_reparse_or_link(cache_dir):
         return {"ok": False, "rejection_code": "UNSAFE_CACHE_DIR", "error": f"审计器缓存目录为链接: {cache_dir}"}
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    parent_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != "nt" and hasattr(os, "getuid"):
+        st = parent_cache.lstat()
+        if st.st_uid != os.getuid() or st.st_mode & 0o022:
+            return {"ok": False, "rejection_code": "UNSAFE_CACHE_DIR", "error": "审计器缓存父目录归属或权限不安全"}
 
     dll_ext = ".dll" if os.name == "nt" else (".dylib" if sys.platform == "darwin" else ".so")
     dll_path = cache_dir / f"KernelMetaAudit{dll_ext}"
@@ -237,81 +328,49 @@ def ensure_compiled_auditor(kernel_lean_path: Path, *, tc: dict[str, Any] | None
     leanc_cand = Path(tc["lean_bin_dir"]) / leanc_name
     env = _lean_runtime_env(tc, [cache_dir])
 
-    with core.advisory_file_lock(cache_dir / ".build.lock", timeout_sec=120.0):
-        if core.is_safe_local_path(olean_path) and core.win_fs_path(olean_path).is_file() and runner_lean.is_file():
-            if dll_path.is_file():
-                return {
-                    "ok": True,
-                    "mode": "dynlib",
-                    "cache_dir": cache_dir,
-                    "runner_cmd": [tc["lean_executable"], f"--load-dynlib={dll_path}", "--run", str(runner_lean)],
-                    "auditor_sha256": src_sha,
-                    "toolchain": tc,
-                }
-            return {
-                "ok": True,
-                "mode": "olean",
-                "cache_dir": cache_dir,
-                "runner_cmd": [tc["lean_executable"], "--run", str(runner_lean)],
-                "auditor_sha256": src_sha,
-                "toolchain": tc,
-            }
+    with _auditor_build_lock(cache_dir):
+        if not (core.is_safe_local_path(olean_path) and core.win_fs_path(olean_path).is_file() and runner_lean.is_file()):
+            src_copy = cache_dir / "KernelMetaAudit.lean"
+            core.atomic_write_bytes(src_copy, src_bytes, reject_hardlink=True)
+            core.atomic_write_text(runner_lean, "import KernelMetaAudit\n", reject_hardlink=True)
 
-        src_copy = cache_dir / "KernelMetaAudit.lean"
-        c_path = cache_dir / "KernelMetaAudit.c"
-        core.atomic_write_bytes(src_copy, src_bytes, reject_hardlink=True)
-        core.atomic_write_text(runner_lean, "import KernelMetaAudit\n", reject_hardlink=True)
+            token = secrets.token_hex(8)
+            tmp_olean = cache_dir / f".tmp_{token}.olean"
+            tmp_c = cache_dir / f".tmp_{token}.c"
+            tmp_dll = cache_dir / f".tmp_{token}{dll_ext}"
+            compile_cmd = [tc["lean_executable"], "-o", str(tmp_olean)]
+            use_leanc = leanc_cand.is_file()
+            if use_leanc:
+                compile_cmd.extend(["-c", str(tmp_c)])
+            try:
+                comp, err = _run_subprocess([*compile_cmd, str(src_copy)], cwd=cache_dir, env=env, timeout=180)
+                if comp is None or comp.returncode != 0 or not tmp_olean.is_file():
+                    return {
+                        "ok": False,
+                        "rejection_code": "AUDITOR_COMPILE_FAILED",
+                        "error": err or ((comp.stdout + "\n" + comp.stderr).strip() if comp else "未生成审计器"),
+                    }
+                if use_leanc:
+                    link_p, _ = _run_subprocess(
+                        [str(leanc_cand), "-shared", "-O2", "-o", str(tmp_dll), str(tmp_c)],
+                        cwd=cache_dir, env=env, timeout=180,
+                    )
+                    if link_p is not None and link_p.returncode == 0 and tmp_dll.is_file():
+                        os.replace(tmp_dll, dll_path)
+                # 最后发布 .olean，编译中断时下一次调用仍会重新构建。
+                os.replace(tmp_olean, olean_path)
+            finally:
+                for tmp in (tmp_olean, tmp_c, tmp_dll):
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
 
-        if leanc_cand.is_file():
-            comp_c, err_c = _run_subprocess(
-                [tc["lean_executable"], "-o", str(olean_path), "-c", str(c_path), str(src_copy)],
-                cwd=cache_dir,
-                env=env,
-                timeout=180,
-            )
-            if comp_c is None or comp_c.returncode != 0:
-                return {
-                    "ok": False,
-                    "rejection_code": "AUDITOR_COMPILE_FAILED",
-                    "error": err_c or (comp_c.stdout + "\n" + comp_c.stderr).strip(),
-                }
-            tmp_dll = cache_dir / f".tmp_{secrets.token_hex(4)}{dll_ext}"
-            link_p, _ = _run_subprocess(
-                [str(leanc_cand), "-shared", "-O2", "-o", str(tmp_dll), str(c_path)],
-                cwd=cache_dir,
-                env=env,
-                timeout=180,
-            )
-            if link_p is not None and link_p.returncode == 0 and tmp_dll.is_file():
-                os.replace(tmp_dll, dll_path)
-                return {
-                    "ok": True,
-                    "mode": "dynlib",
-                    "cache_dir": cache_dir,
-                    "runner_cmd": [tc["lean_executable"], f"--load-dynlib={dll_path}", "--run", str(runner_lean)],
-                    "auditor_sha256": src_sha,
-                    "toolchain": tc,
-                }
-            tmp_dll.unlink(missing_ok=True)
-        else:
-            comp_o, err_o = _run_subprocess(
-                [tc["lean_executable"], "-o", str(olean_path), str(src_copy)],
-                cwd=cache_dir,
-                env=env,
-                timeout=180,
-            )
-            if comp_o is None or comp_o.returncode != 0:
-                return {
-                    "ok": False,
-                    "rejection_code": "AUDITOR_COMPILE_FAILED",
-                    "error": err_o or (comp_o.stdout + "\n" + comp_o.stderr).strip(),
-                }
-
+        dynlib = dll_path.is_file()
+        load_args = [f"--load-dynlib={dll_path}"] if dynlib else []
         return {
             "ok": True,
-            "mode": "olean",
+            "mode": "dynlib" if dynlib else "olean",
             "cache_dir": cache_dir,
-            "runner_cmd": [tc["lean_executable"], "--run", str(runner_lean)],
+            "runner_cmd": [tc["lean_executable"], *load_args, "--run", str(runner_lean)],
             "auditor_sha256": src_sha,
             "toolchain": tc,
         }
@@ -328,12 +387,14 @@ def resolve_axiom_state_dir() -> Path:
     return core.strip_win_extended_drive(base / "cae-harness").absolute()
 
 
-def resolve_axiom_locks_dir(*, create: bool = False) -> Path:
+def resolve_axiom_locks_dir(*, create: bool = False, project_root: Path | None = None) -> Path:
     state_root = resolve_axiom_state_dir()
     # 兼容直接指向 axiom_locks 子目录或父级状态目录
     locks_dir = state_root if state_root.name == "axiom_locks" else (state_root / "axiom_locks")
     if not core.is_safe_local_path(locks_dir):
         raise ValueError(f"不安全的仓外公理锁目录: {locks_dir}")
+    if project_root is not None and locks_dir.resolve().is_relative_to(project_root.resolve()):
+        raise ValueError("公理锁目录必须位于课题根目录之外")
     if create:
         core.win_fs_path(locks_dir).mkdir(parents=True, exist_ok=True)
     return locks_dir
@@ -341,8 +402,10 @@ def resolve_axiom_locks_dir(*, create: bool = False) -> Path:
 
 def workspace_lock_id(project_root: Path) -> str:
     clean = core.strip_win_extended_drive(Path(project_root)).expanduser().resolve()
-    norm = os.path.normcase(os.path.normpath(str(clean))).replace("\\", "/")
-    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:24]
+    norm = os.path.normcase(os.path.normpath(str(clean)))
+    if os.name == "nt":
+        norm = norm.replace("\\", "/")
+    return hashlib.sha256(os.fsencode(norm)).hexdigest()[:24]
 
 
 def _sha256_file(path: Path, max_bytes: int = 128 * 1024 * 1024) -> str:
@@ -366,7 +429,10 @@ def _parse_axiom_lock_config(cfg_path: Path, *, raw_bytes: bytes | None = None) 
         return False, {}, f"读取 .cae/axiom_lock.json 失败: {exc}"
     if not isinstance(raw, dict):
         return False, {}, ".cae/axiom_lock.json 根节点须为 JSON 对象"
-    target = str(raw.get("target") or "phi").strip()
+    target = raw.get("target", "phi")
+    if not isinstance(target, str):
+        return False, {}, "target 须为字符串标识符"
+    target = target.strip()
     if not _TARGET_IDENT_RE.match(target) or target in ("Gamma", "Γ"):
         return False, {}, f"非法 target 标识符: {target!r}"
     assume_c = raw.get("assume_consistent", False)
@@ -427,10 +493,11 @@ def _lock_project_impl(
     if not core.is_safe_local_path(axioms_path) or not core.win_fs_path(axioms_path).is_file():
         return {"ok": False, "exit_code": 1, "error": f"缺少待加锁的公理基准文件: {axioms_path}"}
 
-    if not core.win_fs_path(cfg_path).exists():
-        core.atomic_write_json(cfg_path, default_axiom_lock_config(), reject_hardlink=True)
+    new_config = not core.win_fs_path(cfg_path).exists()
     try:
-        cfg_bytes = core.read_bounded_bytes(cfg_path, 256 * 1024)
+        resolve_axiom_locks_dir(project_root=root)
+        cfg_bytes = ((json.dumps(default_axiom_lock_config(), ensure_ascii=False, indent=2) + "\n").encode()
+                     if new_config else core.read_bounded_bytes(cfg_path, 256 * 1024))
         ax_bytes = core.read_bounded_bytes(axioms_path, 8 * 1024 * 1024)
     except (OSError, ValueError) as exc:
         return {"ok": False, "exit_code": 1, "error": f"读取待加锁文件失败: {exc}"}
@@ -476,13 +543,13 @@ def _lock_project_impl(
     except OSError as exc:
         return {"ok": False, "exit_code": 2, "error": f"打开交互终端失败: {exc}"}
 
-    if not isinstance(answer, str) or not secrets.compare_digest(answer.strip(), challenge):
+    if not isinstance(answer, str) or not answer.isascii() or not secrets.compare_digest(answer.strip(), challenge):
         return {"ok": False, "exit_code": 2, "error": "TTY 随机挑战码校验未通过，已取消加锁。"}
 
     meta_py_path = Path(__file__).resolve()
     lean_exe_path = Path(tc["lean_executable"]).resolve()
     ws_id = workspace_lock_id(root)
-    locks_dir = resolve_axiom_locks_dir(create=True)
+    locks_dir = resolve_axiom_locks_dir(create=True, project_root=root)
     lock_file = locks_dir / f"{ws_id}.json"
 
     record = {
@@ -500,7 +567,12 @@ def _lock_project_impl(
             "lean_binary_sha256": _sha256_file(lean_exe_path),
         },
     }
-    core.atomic_write_json(lock_file, record, reject_hardlink=True, dir_mode=0o700)
+    try:
+        if new_config:
+            core.write_new_bytes(cfg_path, cfg_bytes)
+        core.atomic_write_json(lock_file, record, reject_hardlink=True, dir_mode=0o700)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "exit_code": 1, "error": f"写入公理锁失败: {exc}"}
     return {
         "ok": True,
         "exit_code": 0,
@@ -572,7 +644,7 @@ def verify_project_lock(
     root = core.strip_win_extended_drive(Path(project_root)).expanduser().resolve()
     ws_id = workspace_lock_id(root)
     try:
-        locks_dir = resolve_axiom_locks_dir(create=False)
+        locks_dir = resolve_axiom_locks_dir(create=False, project_root=root)
     except ValueError as exc:
         return {
             "ok": False,
@@ -649,6 +721,10 @@ def verify_project_lock(
     lean_exe_resolved = Path(lean_exe).resolve()
     meta_py_resolved = Path(__file__).resolve()
     mismatched: list[str] = []
+    if saved.get("workspace_id") != ws_id:
+        mismatched.append("workspace_id")
+    if not isinstance(saved.get("workspace_root"), str) or Path(saved["workspace_root"]) != root:
+        mismatched.append("workspace_root")
     try:
         cfg_bytes = core.read_bounded_bytes(cfg_path, 256 * 1024)
         ax_sha = (
@@ -854,6 +930,25 @@ def evaluate_certificate_lattice(
     }
 
 
+def _valid_kernel_result(report: Any) -> bool:
+    if not isinstance(report, dict) or type(report.get("ok")) is not bool:
+        return False
+    if report.get("rejected") is True:
+        return not report["ok"] and isinstance(report.get("rejection_code"), str)
+    slots = report.get("slots")
+    count = report.get("delta_conjunct_count")
+    verified = report.get("delta_t1_verified")
+    return (
+        report["ok"] and report.get("rejected") is False
+        and isinstance(slots, dict) and all(type(v) is bool for v in slots.values())
+        and all(type(report.get(k)) is bool for k in ("has_delta", "t0_ok"))
+        and type(count) is int and isinstance(verified, list) and count == len(verified)
+        and all(type(v) is bool for v in verified)
+        and all(isinstance(report.get(k), list) and all(isinstance(s, str) for s in report[k])
+                for k in ("exempt_nd_fields", "used_axioms"))
+    )
+
+
 def audit_claim(
     *,
     claim_path: Path,
@@ -886,7 +981,7 @@ def audit_claim(
     if axioms_path is not None:
         clean_ax = core.strip_win_extended_drive(Path(axioms_path)).expanduser().absolute()
         if eff_root is None:
-            eff_root = clean_ax.parent.parent.resolve() if clean_ax.parent.name == ".cae" else clean_ax.parent.resolve()
+            eff_root = clean_ax.parent.parent.resolve() if clean_ax.parent == clean_ax.parent.parent / ".cae" else clean_ax.parent.resolve()
     else:
         if eff_root is None:
             eff_root = Path.cwd().resolve()
@@ -1015,7 +1110,7 @@ def audit_claim(
             "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
         }
 
-    with tempfile.TemporaryDirectory(prefix="cae-meta-sandbox-") as tmp:
+    with _auditor_use(aud), tempfile.TemporaryDirectory(prefix="cae-meta-sandbox-") as tmp:
         sbox = Path(tmp)
         sb_ax = sbox / "ProjectAxioms.lean"
         sb_cl = sbox / "Claim.lean"
@@ -1043,11 +1138,12 @@ def audit_claim(
                 "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
             }
         scan_json = core.extract_trailing_json_object(scan_proc.stdout)
-        if not isinstance(scan_json, dict):
+        if (scan_proc.returncode != 0 or not isinstance(scan_json, dict)
+                or type(scan_json.get("ok")) is not bool or type(scan_json.get("rejected")) is not bool):
             return {
                 "ok": False,
                 "rejected": True,
-                "rejection_code": "SYNTAX_SCAN_MALFORMED",
+                "rejection_code": "SYNTAX_SCAN_FAILED" if scan_proc.returncode else "SYNTAX_SCAN_MALFORMED",
                 "claim_status": "LOCK_BROKEN",
                 "delta_status": None,
                 "lock_status": lock_status,
@@ -1080,9 +1176,10 @@ def audit_claim(
             )
             if comp is None or comp.returncode != 0:
                 return {
-                    "ok": True,
+                    "ok": comp is not None,
                     "rejected": True,
-                    "rejection_code": "LEAN_COMPILE_ERROR",
+                    "rejection_code": "LEAN_COMPILE_ERROR" if comp is not None else "LEAN_COMPILE_FAILED",
+                    "failed_module": mod_name,
                     "claim_status": "LOCK_BROKEN",
                     "delta_status": None,
                     "lock_status": lock_status,
@@ -1110,11 +1207,11 @@ def audit_claim(
                 "echoed_definitions": echoed_pre,
             }
         kjson = core.extract_trailing_json_object(aud_proc.stdout)
-        if not isinstance(kjson, dict):
+        if aud_proc.returncode != 0 or not _valid_kernel_result(kjson):
             return {
                 "ok": False,
                 "rejected": True,
-                "rejection_code": "KERNEL_AUDIT_MALFORMED",
+                "rejection_code": "KERNEL_AUDIT_FAILED" if aud_proc.returncode else "KERNEL_AUDIT_MALFORMED",
                 "claim_status": "LOCK_BROKEN",
                 "delta_status": None,
                 "lock_status": lock_status,
@@ -1136,20 +1233,19 @@ def audit_claim(
             "disclosure": [],
         }
 
-    slots_raw = kjson.get("slots") if isinstance(kjson.get("slots"), dict) else {}
-    slots_bool = {k: bool(v) for k, v in slots_raw.items()}
-    t1_raw = kjson.get("delta_t1_verified") if isinstance(kjson.get("delta_t1_verified"), list) else []
-    applied_exempt = [str(x) for x in (kjson.get("exempt_nd_fields") or [])]
+    slots_bool = kjson["slots"]
+    t1_raw = kjson["delta_t1_verified"]
+    applied_exempt = kjson["exempt_nd_fields"]
 
     lattice = evaluate_certificate_lattice(
         rejected=False,
         lock_status=lock_status,
         assume_consistent=assume_consistent,
         slots=slots_bool,
-        has_delta=bool(kjson.get("has_delta", False)),
-        t0_ok=bool(kjson.get("t0_ok", False)),
-        delta_conjunct_count=int(kjson.get("delta_conjunct_count", 0)),
-        delta_t1_verified=[bool(x) for x in t1_raw],
+        has_delta=kjson["has_delta"],
+        t0_ok=kjson["t0_ok"],
+        delta_conjunct_count=kjson["delta_conjunct_count"],
+        delta_t1_verified=t1_raw,
         exempt_nd_fields=applied_exempt,
         echoed_definitions=echoed,
     )
@@ -1165,11 +1261,11 @@ def audit_claim(
         "lean_version": PINNED_LEAN_VERSION,
         "used_axioms": list(kjson.get("used_axioms") or []),
         "slots": slots_bool,
-        "has_delta": bool(kjson.get("has_delta", False)),
-        "t0_ok": bool(kjson.get("t0_ok", False)),
+        "has_delta": kjson["has_delta"],
+        "t0_ok": kjson["t0_ok"],
         "t0_reason": str(kjson.get("t0_reason") or ""),
-        "delta_conjunct_count": int(kjson.get("delta_conjunct_count", 0)),
-        "delta_t1_verified": [bool(x) for x in t1_raw],
+        "delta_conjunct_count": kjson["delta_conjunct_count"],
+        "delta_t1_verified": t1_raw,
         "derived_closure": lattice["derived_closure"],
         "alarm_reasons": lattice["alarm_reasons"],
         "exempt_nd_fields": applied_exempt,
@@ -1206,7 +1302,7 @@ def anonymize_lean_files(
     ax_bytes = core.read_bounded_bytes(clean_ax, 8 * 1024 * 1024)
     cl_bytes = core.read_bounded_bytes(clean_cl, 8 * 1024 * 1024) if clean_cl is not None else b""
 
-    with tempfile.TemporaryDirectory(prefix="cae-anon-work-") as tmp:
+    with _auditor_use(aud), tempfile.TemporaryDirectory(prefix="cae-anon-work-") as tmp:
         work = Path(tmp)
         orig_dir = work / "orig"
         anon_out_tmp = work / "anon_out"
@@ -1230,7 +1326,7 @@ def anonymize_lean_files(
             timeout=60,
         )
         scan_j = core.extract_trailing_json_object(scan_p.stdout if scan_p else "")
-        if not isinstance(scan_j, dict) or not scan_j.get("ok"):
+        if scan_p is None or scan_p.returncode or not isinstance(scan_j, dict) or scan_j.get("ok") is not True:
             return {"ok": False, "error": scan_e or f"源码未通过语法白名单检查: {scan_j}"}
 
         c_ax, c_ax_err = _run_subprocess(
@@ -1505,8 +1601,16 @@ def run_fixture_suite(
         core.atomic_write_text(fdir / "ProjectAxioms.lean", ax_true, reject_hardlink=True)
         core.atomic_write_text(fdir / "Claim.lean", cl_true, reject_hardlink=True)
         env_f = _lean_runtime_env(tc, [fdir])
-        _run_subprocess([tc["lean_executable"], "-o", str(fdir / "ProjectAxioms.olean"), str(fdir / "ProjectAxioms.lean")], cwd=fdir, env=env_f, timeout=60)
-        _run_subprocess([tc["lean_executable"], "-o", str(fdir / "Claim.olean"), str(fdir / "Claim.lean")], cwd=fdir, env=env_f, timeout=60)
+        for name in ("ProjectAxioms", "Claim"):
+            obj = fdir / f"{name}.olean"
+            setup, err = _run_subprocess(
+                [tc["lean_executable"], "-o", str(obj), str(fdir / f"{name}.lean")], cwd=fdir, env=env_f, timeout=60,
+            )
+            if setup is None or setup.returncode or not obj.is_file() or obj.stat().st_size == 0:
+                detail = (setup.stderr or setup.stdout) if setup is not None else err
+                return {"ok": False, "forged_olean_blocked": False, "total_cases": len(cases),
+                        "failures": [*failures, {"case_id": "forged_workspace_olean_guard", "ok": False,
+                                                "detail": f"{name}.olean 准备失败: {detail}"}]}
         # 保留工作区内已编译好的真命题 .olean，将源码篡改为永假命题 phi := False 且不重编工作区 .olean
         ax_false = "import Init\n\nstructure Ctx where\n  X : Type\n\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := False\n"
         core.atomic_write_text(fdir / "ProjectAxioms.lean", ax_false, reject_hardlink=True)
@@ -1516,7 +1620,11 @@ def run_fixture_suite(
             lean_cmd=lean_cmd,
             kernel_lean_path=k_path,
         )
-    forged_blocked = bool(forged_rep.get("rejected") is True and forged_rep.get("claim_status") == "LOCK_BROKEN")
+    forged_blocked = (
+        forged_rep.get("ok") is True and forged_rep.get("rejected") is True
+        and forged_rep.get("claim_status") == "LOCK_BROKEN" and forged_rep.get("failed_module") == "Claim"
+        and forged_rep.get("rejection_code") == "LEAN_COMPILE_ERROR"
+    )
     if not forged_blocked:
         failures.append({"case_id": "forged_workspace_olean_guard", "ok": False, "detail": str(forged_rep)})
 

@@ -58,11 +58,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--check", action="store_true", help="配合 --export-panorama 使用：仅核对现有静态 SVG 是否与生成脚本一致")
     p.add_argument("--panorama-output", default="", help="配合 --export-panorama 使用：可选指定架构流程图 .svg 的输出路径")
     p.add_argument("--uninstall", action="store_true", help="精确卸载受管文件与受管规则区段（保留区段外自定义规则与 fleet_profile.local.json）")
-    p.add_argument("--target-dir", default="", help="Antigravity 插件安装目录（默认 ~/.gemini/config/plugins/user-guard）")
-    p.add_argument("--codex-home", default="", help="Codex 配置目录（默认 ~/.codex）")
-    p.add_argument("--claude-home", default="", help="Claude Code 配置目录（默认 ~/.claude）")
-    p.add_argument("--dsh-home", default="", help="DeepSeek Harness 配置目录（默认 ~/.dsh）")
-    p.add_argument("--opencode-home", default="", help="OpenCode 配置目录（默认 ~/.config/opencode，优先遵循 OPENCODE_CONFIG_DIR）")
+    p.add_argument("--target-dir", help="Antigravity 插件安装目录（默认 ~/.gemini/config/plugins/user-guard）")
+    p.add_argument("--codex-home", help="Codex 配置目录（默认 ~/.codex）")
+    p.add_argument("--claude-home", help="Claude Code 配置目录（默认 ~/.claude）")
+    p.add_argument("--dsh-home", help="DeepSeek Harness 配置目录（默认 ~/.dsh）")
+    p.add_argument("--opencode-home", help="OpenCode 配置目录（默认 ~/.config/opencode，优先遵循 OPENCODE_CONFIG_DIR）")
     return p
 
 
@@ -132,7 +132,11 @@ def _run_wsl_cascade(extra_args: list[str], *, timeout: int = 90) -> dict[str, A
         raw_err = (proc.stderr or proc.stdout or "wsl_cascade_failed").strip()[:4096]
         err = evolve.redact_secret_tokens(raw_err)[:240]
         return {"ok": False, "returncode": proc.returncode, "error": err, "result": parsed}
-    return {"ok": bool(parsed.get("ok", True)), "returncode": proc.returncode, "result": parsed}
+    ok = parsed.get("ok") is True
+    if "--audit-upgrade" in extra_args and "ok" not in parsed:
+        summary = parsed.get("summary")
+        ok = isinstance(summary, dict) and summary.get("all_aligned") is True
+    return {"ok": ok, "returncode": proc.returncode, "result": parsed}
 
 
 def _wsl_options(args: argparse.Namespace) -> list[str]:
@@ -152,6 +156,10 @@ def _main(argv: list[str] | None = None) -> int:
         raise ValueError("--check 和 --panorama-output 须与 --export-panorama 一同使用")
     if args.offline and not args.full_scan:
         raise ValueError("--offline 须与 --full-scan 一同使用")
+    for option in ("target_dir", "codex_home", "claude_home", "dsh_home", "opencode_home"):
+        value = getattr(args, option)
+        if value is not None and not value.strip():
+            raise ValueError(f"--{option.replace('_', '-')} 目录不能为空")
     targets = deploy.ClientTargets.resolve(
         target_dir=args.target_dir,
         codex_home=args.codex_home,
@@ -172,11 +180,9 @@ def _main(argv: list[str] | None = None) -> int:
         if _should_cascade_wsl(args, sandbox=sandbox):
             wsl_res = _run_wsl_cascade(["--audit-upgrade", *_wsl_options(args)], timeout=45)
             report["wsl"] = wsl_res
-            wsl_aligned = bool(
-                wsl_res.get("ok")
-                and isinstance(wsl_res.get("result"), dict)
-                and ((wsl_res["result"].get("summary") or {}).get("all_aligned", False))
-            )
+            remote = wsl_res.get("result")
+            summary = remote.get("summary") if isinstance(remote, dict) else None
+            wsl_aligned = wsl_res.get("ok") is True and isinstance(summary, dict) and summary.get("all_aligned") is True
             report["summary"]["wsl_all_aligned"] = wsl_aligned
             report["summary"]["dual_side_aligned"] = bool(report["summary"]["all_aligned"] and wsl_aligned)
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -188,6 +194,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.export_panorama:
+        args.check = args.check or args.dry_run
         raw_out = str(args.panorama_output or "").strip()
         if raw_out:
             res = runtime_panorama.export_or_check_panorama_svg(

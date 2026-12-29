@@ -4,15 +4,26 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import html
 import json
 import os
 import secrets
 import stat
+import sys
 import tempfile
+import time
+import re
 from pathlib import Path
 from typing import Any
+
+sys.dont_write_bytecode = True
+
+_SCRIPTS = Path(__file__).resolve().parent
+if not __package__ and (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file():
+    if str(_SCRIPTS.parent.parent) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS.parent.parent))
 
 try:
     from runtime.l0_core import core
@@ -20,6 +31,10 @@ try:
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
+    if _exc.__traceback__.tb_next is not None:
+        raise
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
     import catalog  # type: ignore[no-redef]
     import core  # type: ignore[no-redef]
 
@@ -72,7 +87,10 @@ def _sanitize_fleet_for_html(fleet: dict[str, Any]) -> dict[str, Any]:
 
 def _render_html(fleet: dict[str, Any]) -> str:
     sanitized = _sanitize_fleet_for_html(fleet)
-    payload_json = json.dumps(sanitized, ensure_ascii=False).replace("</", "<\\/")
+    payload_json = (
+        json.dumps(sanitized, ensure_ascii=False).replace("</", "<\\/")
+        .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    )
     cards_html: list[str] = []
     for cid in catalog.CLIENTS:
         info = sanitized["clients"].get(cid, {})
@@ -102,6 +120,7 @@ def _render_html(fleet: dict[str, Any]) -> str:
                 slug = html.escape(str(m.get("slug") or ""))
                 tag = " [当前]" if m.get("active") else ""
                 opts.append(f'<option value="{slug}">{slug}{tag}</option>')
+        effort_disabled = " disabled" if cid in ("dsh", "opencode") and not opts else ""
         if not opts:
             opts.append('<option value="">（沿用客户端默认）</option>')
         preset_opts = [
@@ -118,7 +137,7 @@ def _render_html(fleet: dict[str, Any]) -> str:
               <p class="meta">CLI 版本：{ver} ｜ 认证：{hint}</p>
               <label>模型：<select class="sel-model" onchange="syncEfforts('{cid}', this.closest('.card'))">{''.join(opts)}</select></label>
               <label>推理挡位：
-                <select class="sel-effort">
+                <select class="sel-effort"{effort_disabled}>
                   <option value="">默认</option>
                   <option value="none">none</option>
                   <option value="off">off</option>
@@ -185,12 +204,14 @@ def _render_html(fleet: dict[str, Any]) -> str:
       const effortSel = card.querySelector('.sel-effort');
       const models = ((FLEET.clients || {{}})[client] || {{}}).models || [];
       const cur = models.find(m => m && m.slug === modelSel.value);
+      effortSel.disabled = !modelSel.value && (client === "dsh" || client === "opencode");
+      if (effortSel.disabled) effortSel.value = '';
       const allowed = cur && Array.isArray(cur.efforts) && cur.efforts.length > 0
         ? new Set(cur.efforts.map(x => String(x).toLowerCase()))
         : null;
       for (const opt of effortSel.options) {{
         if (!opt.value) continue;
-        const ok = !allowed || allowed.has(opt.value.toLowerCase());
+        const ok = !effortSel.disabled && (!allowed || allowed.has(opt.value.toLowerCase()));
         opt.disabled = !ok;
         opt.hidden = !ok;
       }}
@@ -204,7 +225,7 @@ def _render_html(fleet: dict[str, Any]) -> str:
       const preset = card.querySelector('.sel-preset').value;
       const parts = ['--target ' + client, '--preset ' + preset];
       if (model) parts.push('--model ' + model);
-      if (effort) parts.push('--effort ' + effort);
+      if (effort && (model || (client !== "dsh" && client !== "opencode"))) parts.push('--effort ' + effort);
       document.getElementById('token').textContent = parts.join(' ');
       document.getElementById('result').style.display = 'block';
     }}
@@ -274,6 +295,30 @@ def _pick_card_path(target_dir: Path, ts: str, token: str, ready: list[str]) -> 
     return None
 
 
+_MANAGED_CARD_RE = re.compile(r"(?:peer-card-[0-9]{8}_[0-9]{6}-[0-9a-f]{6}|c-[0-9a-f]{6})\.html")
+
+
+def _prune_selection_cards(current: Path) -> None:
+    """给刚生成的卡片留一个名额，只处理受管目录中的长、短两种卡片名。"""
+    with contextlib.suppress(TimeoutError, OSError, ValueError), core.advisory_file_lock(
+        current.parent / ".prune.lock", timeout_sec=0.0, dir_mode=0o700
+    ):
+        now = time.time()
+        cutoff = now - 86400
+        cards: list[tuple[float, Path]] = []
+        for path in current.parent.iterdir():
+            if path == current or not _MANAGED_CARD_RE.fullmatch(path.name):
+                continue
+            with contextlib.suppress(OSError):
+                st = path.lstat()
+                if stat.S_ISREG(st.st_mode) and not core.is_reparse_or_link(path):
+                    cards.append((st.st_mtime, path))
+        for index, (mtime, path) in enumerate(sorted(cards, reverse=True)):
+            if (index >= 15 and mtime < now - 60) or mtime < cutoff:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
+
 def generate_selection_card(
     *,
     profile_path: Path | None = None,
@@ -324,6 +369,9 @@ def generate_selection_card(
         raise RuntimeError(f"选型卡输出路径与回退临时目录均超过 {_MAX_SHORT_LINE_BYTES} 字节，无法生成完整短路径")
 
     core.atomic_write_text(card_path, _render_html(fleet), reject_hardlink=True, dir_mode=0o700)
+    if is_managed_temp:
+        with contextlib.suppress(Exception):
+            _prune_selection_cards(card_path)
     uri = card_path.resolve().as_uri()
     short_line = _format_short_line(uri, ready, card_path)
     return card_path, uri, short_line

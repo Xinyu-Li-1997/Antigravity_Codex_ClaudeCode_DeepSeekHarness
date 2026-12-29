@@ -61,6 +61,75 @@ def _make_valid_anchor_text(
         "",
     ])
 
+class TestAxiomInputs(unittest.TestCase):
+    def test_document_tokens_and_readonly_fallback(self):
+        spec = (SKILL_ROOT / "references/formal-audit-spec.md").read_text(encoding="utf-8")
+        skill = (SKILL_ROOT / "SKILL.md").read_bytes()
+        for token in ("I1", "PROVED", "REFUTED"):
+            stripped = re.sub(rf"\b{token}\b", "", spec, flags=re.ASCII)
+            with self.subTest(token=token), mock.patch.object(core, "read_bounded_bytes", side_effect=[stripped.encode(), skill]), \
+                    mock.patch.object(meta_audit, "ensure_compiled_auditor", return_value={"ok": False}):
+                errors = cae_axioms.verify_skill_bundle(SKILL_ROOT)["errors"]
+                self.assertTrue(any(e.get("invariant", e.get("status")) == token for e in errors))
+        with mock.patch.object(cae_axioms, "detect_upstream_repo_root", return_value=None), \
+                mock.patch.object(tempfile, "gettempdir", return_value=str(REPO_ROOT)), mock.patch.object(Path, "mkdir") as mkdir:
+            out = cae_axioms.default_panorama_svg_output(create=False)
+            self.assertEqual(panorama.export_or_check_panorama_svg(out, check=True)["reason"], "missing_file")
+            mkdir.assert_not_called()
+
+    def test_manifest_and_target_types(self):
+        for raw in (b"{", b'{"cases":[null]}', b'{"cases":[{}]}', b'{"cases":[{"files":null}]}'):
+            with self.subTest(raw=raw), mock.patch.object(core, "read_bounded_bytes", return_value=raw):
+                self.assertFalse(cae_axioms._verify_static_fixtures_manifest(FIXTURES_DIR, KERNEL_LEAN)["ok"])
+        for target in (True, False, None, 0, [], {}):
+            with self.subTest(target=target):
+                raw = json.dumps({"target": target}).encode()
+                self.assertFalse(meta_audit._parse_axiom_lock_config(Path(), raw_bytes=raw)[0])
+        with mock.patch.dict(os.environ, UGUARD_AXIOM_STATE_DIR=str(REPO_ROOT / ".cae/state")):
+            with self.assertRaises(ValueError):
+                meta_audit.resolve_axiom_locks_dir(project_root=REPO_ROOT)
+
+    def test_anchor_reference_boundaries(self):
+        base = "BATCH-2026-12-A [文](../README.md)\n"
+        for code, parts in (
+            ("CODE_LINE_CITATION", dict(sec1="[依据][fn]", sec3="正文\n[fn]: ../install.py#L1-L5")),
+            ("EMPTY_SECTION", dict(sec3="[id]: ../README.md")),
+            ("VOLATILE_COUNT", dict(sec2=base + "| 通过数 |\n| --- |\n| 5 |")),
+            ("LINK_NOT_FILE", dict(sec2=base + "[文](../README.md/)")),
+            ("LINK_NOT_FILE", dict(sec2=base + "[文](../README.md%2F)")),
+            ("", dict(sec2=base + r"[站](HTTPS://example.org) [文](..\README.md) [文](<..\README.md>)")),
+        ):
+            raw = _make_valid_anchor_text(**parts).encode()
+            with self.subTest(parts=parts), mock.patch.object(core, "read_bounded_bytes", return_value=raw), \
+                    mock.patch.object(Path, "exists", return_value=True), mock.patch.object(Path, "is_file", return_value=True):
+                path = REPO_ROOT / (".CAE" if os.name == "nt" else ".cae") / "project_anchors.md"
+                rep = anchor_audit.audit_project_anchors(path)
+                if code:
+                    self.assertTrue(any(v["code"].endswith(code) for v in rep["violations"]), rep)
+                else:
+                    self.assertTrue(rep["ok"], rep)
+                    self.assertIn(r"..\README.md", rep["checked_links"])
+
+    def test_auditor_rejects_failed_process_and_invalid_evidence(self):
+        tc = dict(lean_executable="lean", lean_bin_dir="", lean_sysroot="", lean_libdir="")
+        aud = dict(ok=True, toolchain=tc, cache_dir=Path(), runner_cmd=["lean"], auditor_sha256="x")
+        scan = dict(ok=True, rejected=False)
+        proof = dict(scan, slots=dict(consistent=True, proved=True), has_delta=False, t0_ok=False,
+                     delta_conjunct_count=0, delta_t1_verified=[], used_axioms=[], exempt_nd_fields=[])
+        for phase, changes in ((0, {}), (3, {}), (-1, dict(slots=dict(consistent="false", proved="false"))),
+                               (-1, dict(delta_conjunct_count=None)), (-1, dict(has_delta="false"))):
+            steps = [(subprocess.CompletedProcess([], int(i == phase), json.dumps(obj), ""), "")
+                     for i, obj in enumerate((scan, {}, {}, proof | changes))]
+            with self.subTest(phase=phase, changes=changes), mock.patch.object(meta_audit, "_run_subprocess", side_effect=steps), \
+                    mock.patch.object(meta_audit, "_auditor_use"), \
+                    mock.patch.object(tempfile, "TemporaryDirectory") as tmp, mock.patch.object(core, "atomic_write_bytes"), \
+                    mock.patch.object(meta_audit, "verify_project_lock", return_value=dict(ok=True, lock_status="UNPINNED_DRAFT")):
+                tmp.return_value.__enter__.return_value = "."
+                rep = meta_audit.audit_claim(claim_path=KERNEL_LEAN, axioms_path=KERNEL_LEAN, _precompiled_aud=aud)
+                self.assertFalse(rep["ok"], rep)
+                self.assertTrue(rep["rejected"])
+
+
 class TestZeroDomainAxiomEngine(unittest.TestCase):
     def setUp(self) -> None:
         self._state_tmp = tempfile.TemporaryDirectory(prefix="test-uguard-axiom-state-")
@@ -402,6 +471,9 @@ class TestZeroDomainAxiomEngine(unittest.TestCase):
             self.assertIn("axiom_lock_config_sha256", t_cfg["mismatched_fields"])
             cfg_path.write_bytes(orig_cfg_bytes)
             orig_lock_json = json.loads(lock_file.read_text(encoding="utf-8"))
+            lock_file.write_text(json.dumps(dict(orig_lock_json, workspace_id="other")), encoding="utf-8")
+            wrong = meta_audit.audit_claim(claim_path=claim_path, project_root=proj, require_lock=True, kernel_lean_path=KERNEL_LEAN)
+            self.assertIn("workspace_id", wrong["mismatched_fields"])
             for fp_key in ("kernel_meta_audit_sha256", "meta_audit_py_sha256", "lean_binary_sha256"):
                 mut_lock = json.loads(json.dumps(orig_lock_json))
                 mut_lock["fingerprints"][fp_key] = "0" * 64

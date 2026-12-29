@@ -2,78 +2,77 @@
 # SPDX-License-Identifier: Apache-2.0
 """L2 跨端协作单元测试：Schema v2 动态子集核对、双约束分片预算、合约退出码、五端真流遥测、越界回滚与 R6 核验。"""
 from __future__ import annotations
-import ast, contextlib, inspect, io, json, os, re
+import ast, contextlib, importlib, inspect, io, json, os, re, shlex
 import sqlite3, subprocess, sys, tempfile, time, unittest
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from unittest import mock
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT) not in sys.path: sys.path.insert(0, str(REPO_ROOT))
 from runtime.l0_core import core
 from runtime.l2_interop import catalog, peer_agent, r6_verify, select_card, slice_budget
-
 ATTACKS_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "l2" / "stream_and_r6_attacks.json"
 PROFILE_PATH = REPO_ROOT / "template" / "skills" / "cae-interop" / "fleet_profile.json"
 SKILL_MD_PATH = REPO_ROOT / "template" / "skills" / "cae-interop" / "SKILL.md"
 PLATFORM_SKIP_ALLOWLIST: frozenset[str] = frozenset({"test_posix_orphan_grandchild_pgid_sigkill", "test_posix_selection_card_uid_dir_mode"})
-
-
-def _mkdir(path: Path) -> Path:
-    path.mkdir(parents=True)
+def _mkdir(path: Path, *, exist_ok=False) -> Path:
+    path.mkdir(parents=True, exist_ok=exist_ok)
     return path
-
-
 class TestL2Interop(unittest.TestCase):
     EQUIVALENCE_CONSOLIDATED_MAP = {"TestL2Interop.test_fixture_cli_selftests": [
         "TestL2Interop.test_fixture_r6_verify_vectors_and_cli_selftest",
         "TestL2Interop.test_fixture_slice_budget_vectors_and_cli_selftest",
     ]}
-
     def _platform_skip(self, reason: str) -> None:
         self.assertIn(self._testMethodName, PLATFORM_SKIP_ALLOWLIST, f"禁止无白名单 skipTest: {self._testMethodName}")
         self.skipTest(reason)
-
     def _make_mock_cli(self, directory: Path, name: str, script_body: str) -> str:
         script = directory / f"{name}.py"
         script.write_text(script_body, encoding="utf-8", newline="\n")
         win = os.name == "nt"
         wrapper = directory / (f"{name}.cmd" if win else name)
-        cmd = f'"{sys.executable}" -B -X utf8 "{script}"'
+        cmd = f'"{sys.executable}" -B -X utf8 "{script}"' if win else shlex.join([sys.executable, "-B", "-X", "utf8", str(script)])
         wrapper.write_text(f'@{cmd} %*\r\n' if win else f'#!/bin/sh\nexec {cmd} "$@"\n', encoding="utf-8")
-        if not win: wrapper.chmod(0o755)
+        if not win:
+            wrapper.chmod(0o755)
         return str(wrapper)
     def _peer_catalog(self, model="gpt-6.3-astra", effort="max"):
         return mock.patch.multiple(catalog, probe_auth_readiness=mock.MagicMock(return_value={"ready": True, "hint": "ok"}),
                                    resolve_model_and_effort=mock.MagicMock(return_value=(model, effort, "profile")))
-    def _isolated_env(self, root: Path) -> dict[str, str]:
-        keys = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PATH", "LANG", "LC_ALL", "TZ")
-        tmp = root / "tmp"; tmp.mkdir(parents=True, exist_ok=True)
-        return dict({k: os.environ[k] for k in keys if k in os.environ}, HOME=str(root), USERPROFILE=str(root), TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp),
-                    LOCALAPPDATA=str(root / "local"), APPDATA=str(root / "app"), CODEX_HOME=str(root / "codex"), CLAUDE_CONFIG_DIR=str(root / "claude"), DSH_HOME=str(root / "dsh"),
-                    XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "cfg"), XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"),
-                    OPENCODE_CONFIG_DIR=str(root / "oc_cfg"), OPENCODE_DATA_DIR=str(root / "oc_data"), UGUARD_RECEIPT_STATE_DIR=str(root / "receipts"),
-                    UGUARD_PEER_DEPTH="0", CAE_HARNESS_DEPTH="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(root))
     @contextlib.contextmanager
     def _isolated_home(self, root: Path):
-        with mock.patch.dict(os.environ, self._isolated_env(root), clear=True), mock.patch.object(Path, "home", return_value=root): yield root
+        keys = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PATH", "LANG", "LC_ALL", "TZ")
+        tmp = _mkdir(root / "tmp", exist_ok=True)
+        env = dict({k: os.environ[k] for k in keys if k in os.environ}, HOME=str(root), USERPROFILE=str(root), TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp),
+                   LOCALAPPDATA=str(root / "local"), APPDATA=str(root / "app"), CODEX_HOME=str(root / "codex"), CLAUDE_CONFIG_DIR=str(root / "claude"), DSH_HOME=str(root / "dsh"),
+                   XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "cfg"), XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"),
+                   OPENCODE_CONFIG_DIR=str(root / "oc_cfg"), OPENCODE_DATA_DIR=str(root / "oc_data"), UGUARD_RECEIPT_STATE_DIR=str(root / "receipts"),
+                   UGUARD_PEER_DEPTH="0", CAE_HARNESS_DEPTH="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(root))
+        with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(Path, "home", return_value=root),
+              mock.patch.object(tempfile, "tempdir", env["TMPDIR"])):
+            yield root
     @contextlib.contextmanager
     def _git_workspace(self):
         with tempfile.TemporaryDirectory(prefix="test-l2-git-") as tmp, self._isolated_home(Path(tmp).resolve()) as root, self._peer_catalog():
             work, hooks = _mkdir(root / "repo"), _mkdir(root / "empty-hooks")
-            def git(*args: str) -> subprocess.CompletedProcess[bytes]:
-                cmd = ["git", "-c", f"core.hooksPath={hooks}", "-c", "commit.gpgSign=false", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
-                return subprocess.run([*cmd, *args], cwd=work, check=True, capture_output=True)
-            git("init", "-q")
+            cmd = ["git", "-c", f"core.hooksPath={hooks}", "-c", "commit.gpgSign=false", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
             files = {".gitignore": b"hidden.txt\n", "allowed.py": b"x = 1\n", "locked.txt": b"original\n"}
-            for name, data in files.items(): (work / name).write_bytes(data)
-            git("add", "--", *files); git("commit", "-q", "-m", "init")
+            for name, data in files.items():
+                (work / name).write_bytes(data)
+            for args in (("init", "-q"), ("add", "--", *files), ("commit", "-q", "-m", "init")):
+                subprocess.run([*cmd, *args], cwd=work, check=True, capture_output=True)
             yield root, work
     def _assert_receipt_contract(self, receipt: dict[str, object]) -> None:
         missing = [k for k in core.SUBAGENT_RECEIPT_KEYS if k not in receipt]
         self.assertEqual(missing, [], f"回执缺少 SUBAGENT_RECEIPT_KEYS 字段: {missing}")
+        self.assertIs(type(receipt["exit_code"]), int)
         self.assertIn(receipt["exit_code"], core.PEER_EXIT_CODES)
+    def _read_receipt(self, work: Path, seen=frozenset(), *, readonly=False):
+        if readonly:
+            self.assertFalse((work / ".agents").exists())
+        paths = set(peer_agent._receipt_dir(work).glob("*.json")) - seen
+        self.assertEqual(len(paths), 1, paths)
+        return json.loads(paths.pop().read_text(encoding="utf-8"))
     def test_no_unallowlisted_skiptest_and_test_file_line_budget(self) -> None:
         src_text = Path(__file__).read_text(encoding="utf-8")
         self.assertLessEqual(len(src_text.splitlines()), 835, "test_l2_interop.py 必须控制在 835 行以内")
@@ -111,10 +110,13 @@ class TestL2Interop(unittest.TestCase):
         for model, window in (("deepseek-flash", 200_000), ("deepseek-flash[1m]", 1_048_576)):
             self.assertEqual(catalog.resolve_effective_net_window("claude", model, profile=profile), window)
         with tempfile.TemporaryDirectory(prefix="test-l2-win-") as tmp:
-            astra = "gpt-6.3-astra"; default, expanded = (_mkdir(Path(tmp) / name) for name in ("codex_default", "codex_expanded"))
+            astra = "gpt-6.3-astra"
+            default, expanded = (_mkdir(Path(tmp) / name) for name in ("codex_default", "codex_expanded"))
             (expanded / "config.toml").write_text("model_context_window = 872000\n", encoding="utf-8")
-            for home, model, window in ((default, astra, 272_000), (default, "gpt-6.2-sol", 500_000), (expanded, astra, 872_000)):
-                self.assertEqual(catalog.resolve_effective_net_window("codex", model, profile=profile, codex_home=home), window)
+            codex_window = partial(catalog.resolve_effective_net_window, "codex", profile=profile)
+            for home, model, window in ((default, astra, 258_400), (default, "gpt-6.2-sol", 475_000), (expanded, astra, 828_400)):
+                self.assertEqual(codex_window(model, codex_home=home), window)
+            self.assertEqual(codex_window(astra, codex_home=expanded, ignore_user_config=True), 258_400)
             # 合法档位分别验证自动选型与指定模型，不支持或非法的档位回退至 max。
             for model, tier, expected, requests in (*((astra, t, t, ("", astra)) for t in ("persistent", "ultra", "max")),
                 ("gpt-6-luna", "persistent", "max", ("gpt-6-luna",)), (astra, "invalid_custom_tier", "max", (astra,))):
@@ -139,20 +141,19 @@ class TestL2Interop(unittest.TestCase):
         for k, v in (("astra", "openai/gpt-6.3-astra"), ("neon", neon), ("helium", helium),
                      ("flash", "deepseek/deepseek-flash"), ("free", free), ("deepseek-free", free)):
             self.assertEqual(oc_aliases.get(k), v, k)
-
     def test_live_cli_dynamic_subset_reconciliation_and_zero_silent_erasure(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="test-l2-live-probe-") as ptmp, self._isolated_home(Path(ptmp).resolve()):
+        with (tempfile.TemporaryDirectory(prefix="test-l2-live-probe-") as ptmp, self._isolated_home(Path(ptmp).resolve()),
+              mock.patch.object(catalog, "probe_live_cli_models", cache(catalog.probe_live_cli_models))):
             fleet = catalog.discover_fleet(profile_path=PROFILE_PATH, probe_live_cli=True)
-            for cid in ("agy", "opencode"):
+            for cid in ("agy", "codex", "opencode"):
                 entry = fleet["clients"][cid]
-                ok, items = (catalog.probe_live_cli_models(cid, str(entry["cli_path"]))
-                             if entry["installed"] and entry["cli_path"] else (False, ()))
+                ok, items = catalog.probe_live_cli_models(cid, str(entry["cli_path"])) if entry["installed"] and entry["cli_path"] else (False, ())
                 self.assertEqual(entry["discovery_completeness"], "complete" if ok else "unprobed", cid)
                 if ok:
                     self.assertEqual(entry["missing_live_models"], [], f"{cid} 存在被静默抹除的现役 CLI 模型")
                     discovered = {m["slug"] for m in entry["models"]}
                     for item in items: self.assertIn(item["slug"], discovered)
-            for cid in ("codex", "claude", "dsh"): self.assertEqual(fleet["clients"][cid]["discovery_completeness"], "unprobed")
+            for cid in ("claude", "dsh"): self.assertEqual(fleet["clients"][cid]["discovery_completeness"], "unprobed")
         with tempfile.TemporaryDirectory(prefix="test-l2-live-cat-") as tmp:
             root = Path(tmp).resolve()
             agy = ("gemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-xhigh\tGemini Neon (XHigh)\n"
@@ -169,7 +170,6 @@ class TestL2Interop(unittest.TestCase):
             def fake_resolve_bin(canon):
                 path, version = binaries.get(canon, (None, ""))
                 return dict(client=canon, installed=bool(path), path=path, version=version, candidates=[path] if path else [], installations=[])
-
             oc_xdg = root / "xdg_data"
             oc_data = _mkdir(root / "oc_data")
             for base, provider, auth in ((root / ".local" / "share", "openai", dict(type="oauth", access="SECRET_OAUTH_TOK_111")),
@@ -208,15 +208,12 @@ class TestL2Interop(unittest.TestCase):
                 for slug in ("deepseek/deepseek-flash", "opencode/deepseek-v4.1-flash-free"): self.assertFalse(oc_by_slug[slug]["auto_selectable"])
                 unprobed_fleet = catalog.discover_fleet(profile_path=PROFILE_PATH, probe_live_cli=False)
                 for cid in catalog.CLIENTS: self.assertEqual(unprobed_fleet["clients"][cid]["discovery_completeness"], "unprobed")
-
-    def _assert_stream_fields(self, result, expected, *, receipt=False):
+    def _assert_stream_fields(self, result, expected):
         for key in ("error_code", "preferred_error_code"):
             if key in expected: self.assertEqual(result["error_code"], expected[key])
         if "peak_input_tokens" in expected: self.assertEqual(result["peak_input_tokens"], expected["peak_input_tokens"])
-        if receipt:
-            for key, forbidden in (("error_code", "forbidden_error_codes"), ("peak_input_tokens", "forbidden_peak_input_tokens")):
-                if forbidden in expected: self.assertNotIn(result[key], expected[forbidden])
-
+        for key, forbidden in (("error_code", "forbidden_error_codes"), ("peak_input_tokens", "forbidden_peak_input_tokens")):
+            if forbidden in expected: self.assertNotIn(result[key], expected[forbidden])
     def test_fixture_stream_telemetry_vectors_unit_and_subprocess_end_to_end(self) -> None:
         vectors = json.loads(ATTACKS_FIXTURE.read_text(encoding="utf-8"))["stream_telemetry_vectors"]
         self.assertEqual(len(vectors), 5)
@@ -233,8 +230,6 @@ class TestL2Interop(unittest.TestCase):
                     for key in ("mapped_exit_code", "raw_verdict", "denied_tool"):
                         if key in exp: self.assertEqual(ev[key], exp[key])
                     if "allowed_error_codes" in exp: self.assertIn(ev["error_code"], exp["allowed_error_codes"])
-                    for key, forbidden in (("error_code", "forbidden_error_codes"), ("peak_input_tokens", "forbidden_peak_input_tokens")):
-                        if forbidden in exp: self.assertNotIn(ev[key], exp[forbidden])
                     for bad in exp.get("forbidden_effective_verdicts", ()):
                         self.assertNotEqual(ev["review_decision_token"], bad)
                         self.assertNotEqual(ev["effective_verdict"], bad)
@@ -249,11 +244,11 @@ class TestL2Interop(unittest.TestCase):
                     cli = self._make_mock_cli(bin_dir, f"vec_cli_{idx}", script)
                     with self._isolated_home(case), self._peer_catalog("test-model", "high"):
                         rc, rec = peer_agent.run_peer(target=runner, cwd=work_dir, prompt="执行向量回放核查", preset="review", binary_override=cli)
+                    self.assertFalse((work_dir / ".agents").exists())
                     self._assert_receipt_contract(rec)
                     if "mapped_exit_code" in exp: self.assertEqual(rc, exp["mapped_exit_code"])
-                    self._assert_stream_fields(rec, exp, receipt=True)
+                    self._assert_stream_fields(rec, exp)
                     if "denied_tool" in exp: self.assertIn(exp["denied_tool"], rec["denied_tools"] or [])
-
     def test_fixture_cli_selftests(self) -> None:
         for tool, count, check in ((r6_verify, 4, self._check_r6_citations), (slice_budget, 5, self._check_token_window)):
             with self.subTest(tool=tool.__name__):
@@ -265,13 +260,11 @@ class TestL2Interop(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertTrue(json.loads(proc.stdout)["ok"])
                 check()
-
     def _check_token_window(self):
         token_over = slice_budget.evaluate_slice_budget("A" * 16_000, effective_net_window_tokens=10_000, token_budget_ratio=0.40, audit_mode=False)
         self.assertFalse(token_over["within_budget"])
         for key, value in (("violated_constraint", "token_window_ratio_cap"), ("est_tokens", 6750), ("max_tokens_allowed", 4000)):
             self.assertEqual(token_over[key], value)
-
     def _check_r6_citations(self):
         with tempfile.TemporaryDirectory(prefix="test-r6-cli-") as tmp:
             root = Path(tmp).resolve()
@@ -300,9 +293,8 @@ class TestL2Interop(unittest.TestCase):
     def _slice_cases(self): return json.loads(ATTACKS_FIXTURE.read_text(encoding="utf-8"))["slice_range_cases"]
     @contextlib.contextmanager
     def _slice_workspace(self, flat=False, *, cap=None):
-        with tempfile.TemporaryDirectory(prefix="test-l2-slice-") as tmp:
-            root = Path(tmp).resolve(); work = _mkdir(root / "work"); tmp_sub = _mkdir(root / "tmp")
-            with self._isolated_home(root), contextlib.chdir(work), mock.patch.object(tempfile, "tempdir", str(tmp_sub)), self._peer_catalog(), self._slice_backend(flat):
+        with tempfile.TemporaryDirectory(prefix="test-l2-slice-") as tmp, self._isolated_home(Path(tmp).resolve()) as root:
+            with contextlib.chdir(_mkdir(root / "work")), self._peer_catalog(), self._slice_backend(flat):
                 exe = self._make_mock_cli(_mkdir(root / "bin"), "mock_stdin", ("import pathlib, sys\nexpected = pathlib.Path('prompt.txt').read_text(encoding='utf-8')\n"
                     "if expected != sys.stdin.read() or '指令' in ' '.join(sys.argv): sys.exit(9)\n"
                     "print('{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"DONE\"}}')\n"))
@@ -317,7 +309,12 @@ class TestL2Interop(unittest.TestCase):
             try: code = main(args)
             except SystemExit as exc: code = exc.code
             self.assertLessEqual(stream.buffer.tell(), 122_881 if "--audit" in args else 245_761); return code, out.getvalue().strip()
-    def _slice_backend(self, flat): return mock.patch.object(peer_agent, "slice_budget", None) if flat else contextlib.nullcontext()
+    def _slice_backend(self, flat):
+        if not flat: return contextlib.nullcontext()
+        with mock.patch.object(sys, "path", [str(peer_agent._SCRIPTS), *sys.path]), mock.patch.dict(sys.modules, {"runtime.l0_core": None, "core": core}):
+            sys.modules.pop("slice_budget", None)
+            backend = importlib.import_module("slice_budget")
+        return mock.patch.multiple(peer_agent, slice_budget=backend, _evaluate_slice_budget=backend.evaluate_slice_budget, _preflight_slice_files=backend.preflight_slice_files)
     def test_slice_ranges_raw_bytes_and_flat_fallback(self) -> None:
         import math; cases = self._slice_cases()
         for case in cases["valid"]:
@@ -389,7 +386,6 @@ class TestL2Interop(unittest.TestCase):
         for text, extra, reason in [("😀", {"effective_net_window_tokens": 19}, "token_window_ratio_cap"), ("😀a", {}, "raw_utf8_bytes_cap"),
                                     ("a", {"fanout": 2}, "parent_fanout_cap"), ("a", {"receipt_bytes": 1}, "single_receipt_bytes_cap"),]:
             self.assertEqual(evaluate(text, **tight, **extra)["violated_constraint"], reason)
-
     def test_prompt_sources_headless_stdin(self) -> None:
         long_text = "中文指令\n" * 7000 + "结束"
         for mode, text in [("text", "指令甲"), ("stdin", long_text), ("file", long_text)]:
@@ -403,7 +399,7 @@ class TestL2Interop(unittest.TestCase):
         errors = [(["--prompt", value, "--prompt-file", "a.txt"], b"x") for value in ("text", "-")]
         errors += [(["--prompt-file", name], b"") for name in ("missing.txt", "dir", "bad.txt", "a\x00b")]
         errors += [(["--prompt", "-", "--prompt", "text"], b"x"), (["--prompt-file", "a.txt", "--prompt-file", "b.txt"], b""), (["--prompt", "-"], b"\xff")]
-        with mock.patch.object(peer_agent, "run_peer") as run:
+        with mock.patch.object(peer_agent, "run_peer", side_effect=AssertionError("拒单不得调用 run_peer")) as run:
             for args, data in errors:
                 with self.subTest(args=args), self._slice_workspace(): self.assertEqual(self._slice_cli(peer_agent.main, ["--target", "codex", *args], data)[0], 2)
             for flags, cap in [([], 245_760), (["--audit"], 122_880)]:
@@ -428,7 +424,7 @@ class TestL2Interop(unittest.TestCase):
             link.write_bytes(b"ok"); lstat = Path.lstat
             def link_stat(path): st = lstat(path); return os.stat_result((stat.S_IFLNK, *st[1:])) if path.name == link.name else st
             self.enterContext(mock.patch.object(Path, "lstat", link_stat))
-        with mock.patch.object(peer_agent, "run_peer") as run:
+        with mock.patch.object(peer_agent, "run_peer", side_effect=AssertionError("拒单不得调用 run_peer")) as run:
             rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", "--prompt-file", link.name])
             self.assertEqual((rc, json.loads(out)["error_code"]), (2, "invalid_arguments")); run.assert_not_called()
     def test_prompt_file_growth_after_fstat(self) -> None:
@@ -439,18 +435,16 @@ class TestL2Interop(unittest.TestCase):
             with path.open("ab") as fp: fp.write(b"xx")
             return st
         def track_read(fd, size): chunk = read(fd, size); reads.append((fd, len(chunk))); return chunk
-        with (mock.patch.object(peer_agent, "run_peer") as run, mock.patch.object(os, "open", wraps=os.open) as opened,
+        with (mock.patch.object(peer_agent, "run_peer", side_effect=AssertionError("拒单不得调用 run_peer")) as run, mock.patch.object(os, "open", wraps=os.open) as opened,
               mock.patch.object(os, "fstat", side_effect=grow) as checked, mock.patch.object(os, "read", side_effect=track_read)):
             rc, out = self._slice_cli(peer_agent.main, ["--target", "codex", "--audit", "--prompt-file", path.name])
             self.assertEqual((rc, json.loads(out)["error_code"]), (4, "slice_budget_exceeded")); opened.assert_called_once()
             self.assertEqual({fd for fd, _ in reads}, {checked.call_args.args[0]})
             self.assertEqual(sum(size for _, size in reads), limit + 1); run.assert_not_called()
-
     def test_contract_exit_codes_0_1_2_3_4_5_124_130_and_untracked_rollback(self) -> None:
         def agent(output, body=""):
             event = {"type": "item.completed", "item": {"type": "agent_message", "text": output}}
             return f"import json, pathlib, sys\nsys.stdin.read()\n{body}print(json.dumps({event!r}))\n"
-
         # 共享工作树保留白名单内改动，隔离候选还须保护已有的忽略文件。
         rogue = ("pathlib.Path('allowed.py').write_text('x = 2\\n', encoding='utf-8')\n"
                  "pathlib.Path('locked.txt').write_text('tampered\\n', encoding='utf-8')\n"
@@ -478,8 +472,7 @@ class TestL2Interop(unittest.TestCase):
                     for path in ("untracked_evil.py", "rogue_dir"): self.assertFalse((work / path).exists())
                     self.assertEqual((work / "locked.txt").read_bytes(), b"original\n")
                     self.assertEqual((work / "allowed.py").read_text(encoding="utf-8"), "x = 2\n")
-
-        with self._git_workspace() as (root, work), mock.patch.object(peer_agent.subprocess, "Popen") as popen:
+        with self._git_workspace() as (root, work), mock.patch.object(peer_agent.subprocess, "Popen", side_effect=AssertionError("拒单不得启动子进程")) as popen:
             big = work / "big_slice.txt"
             big.write_text("湍流离散守恒律_12345\n" * 6000, encoding="utf-8")
             for prompt, preset, opts, error in (
@@ -492,7 +485,6 @@ class TestL2Interop(unittest.TestCase):
                 self._assert_receipt_contract(rec)
                 self.assertEqual(rec["error_code"], error)
             popen.assert_not_called()
-
         with self._git_workspace() as (root, work):
             run = partial(peer_agent.run_peer, target="codex", cwd=work)
             child = self._make_mock_cli(root, "child_124", "import sys\nsys.exit(124)\n")
@@ -507,15 +499,13 @@ class TestL2Interop(unittest.TestCase):
                     self.assertFalse(rec["timed_out"])
                 if code == 124: self.assertTrue(rec["timed_out"])
             ok = self._make_mock_cli(root, "child_ok", agent("OK"))
-            seen_rcpts = set((work / ".agents" / "subagent_receipts").glob("*.json"))
+            seen_rcpts = set(peer_agent._receipt_dir(work).glob("*.json"))
             with (mock.patch.object(peer_agent, "_run_verify_command", side_effect=peer_agent._SignalInterrupt(15)),
                   self.assertRaises(peer_agent._SignalInterrupt)):
                 run(prompt="信号中断收敛核验", preset="work", verify_cmd="mock-verify", binary_override=ok)
-            new_rcpt = (set((work / ".agents" / "subagent_receipts").glob("*.json")) - seen_rcpts).pop()
-            last_terminal = json.loads(new_rcpt.read_text(encoding="utf-8"))
+            last_terminal = self._read_receipt(work, seen_rcpts)
             self._assert_receipt_contract(last_terminal)
             self.assertEqual(last_terminal["exit_code"], 130)
-
     def test_five_client_commands_opencode_project_config_isolation_and_dsh_ephemeral(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-l2-oc-iso-") as tmp:
             root = Path(tmp).resolve()
@@ -559,18 +549,16 @@ class TestL2Interop(unittest.TestCase):
             command("dsh", "deepseek-flash", headed=True)
         command("opencode", "openai/gpt-6.3-astra", "run", "--standalone", "--format", "json", "--archived",
                 "readonly-clean", "openai/gpt-6.3-astra#max", effort="max")
-
     def _card_fleet(self, installed):
         clients = {c: dict(installed=True, cli_path="/usr/bin/" + c, cli_version="1.0.0", auth_ready=True,
                            auth_hint="CC Switch: SECRET_CARD_TOKEN",
                            models=[dict(slug=f"{c}-m", display=f"{c}-m", source="live_cli", efforts=["high"], active=True)])
                    if installed else dict(installed=False, auth_ready=False, cli_version="", models=[]) for c in catalog.CLIENTS}
         return dict(timestamp="2026-12-25T00:00:00Z", python="3.14.11", clients=clients)
-
     def test_selection_card_under_200_bytes_and_ccswitch_sqlite_safety(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-l2-card-cc-") as tmp:
             root = Path(tmp).resolve()
-            with mock.patch.object(catalog, "discover_fleet", return_value=self._card_fleet(True)):
+            with mock.patch.object(catalog, "discover_fleet", return_value=self._card_fleet(True)), mock.patch.object(tempfile, "gettempdir", return_value=tmp):
                 card_path, _uri, short_line = select_card.generate_selection_card(out_dir=root / "中文超长选型卡临时目录字节上限核验路径")
             self.assertTrue(card_path.is_file())
             self.assertLess(len(short_line.encode("utf-8")), 200)
@@ -598,7 +586,6 @@ class TestL2Interop(unittest.TestCase):
             for secret in ("secretpw", "Secret Owner"): self.assertNotIn(secret, dumped_cc)
             self.assertEqual(cc_info["claude_settings_tuning"]["base_url"], "https://relay.example.invalid:8443/v1")
             self.assertEqual(cc_info["enabled_skills"][0]["enabled_apps"], ["claude"])
-
     def test_posix_selection_card_uid_dir_mode(self) -> None:
         if os.name != "posix" or not hasattr(os, "getuid"): self._platform_skip("POSIX UID 专属 0o700 临时选型卡目录权限测试仅在 POSIX 平台执行")
         with tempfile.TemporaryDirectory(prefix="test-l2-posix-card-") as tmp:
@@ -607,7 +594,6 @@ class TestL2Interop(unittest.TestCase):
                 c_path, _u, line = select_card.generate_selection_card()
             self.assertEqual(c_path.parent.stat().st_mode & 0o777, 0o700)
             self.assertLess(len(line.encode("utf-8")), 200)
-
     def test_posix_orphan_grandchild_pgid_sigkill(self) -> None:
         if os.name != "posix": self._platform_skip("POSIX 进程组 SIGKILL 孤立孙进程回收测试仅在 POSIX 平台执行")
         with tempfile.TemporaryDirectory(prefix="test-l2-pgid-") as tmp:
@@ -620,11 +606,12 @@ class TestL2Interop(unittest.TestCase):
                       "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\ntime.sleep(30)\n")
             proc = subprocess.Popen([sys.executable, "-B", "-c", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, text=True, start_new_session=True)
-            deadline = time.monotonic() + 5.0
-            while not pid_file.is_file() and time.monotonic() < deadline: time.sleep(0.05)
-            self.assertTrue(pid_file.is_file())
-            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            peer_agent._kill_and_reap(proc)
+            try:
+                deadline = time.monotonic() + 5.0
+                while not pid_file.is_file() and time.monotonic() < deadline: time.sleep(0.05)
+                self.assertTrue(pid_file.is_file())
+                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            finally: peer_agent._kill_and_reap(proc)
             alive = True
             try:
                 for _ in range(40):
@@ -633,7 +620,6 @@ class TestL2Interop(unittest.TestCase):
             except ProcessLookupError:
                 alive = False
             self.assertFalse(alive)
-
     def test_t1_b1_3_git_commit_escape_batch_cmd0_and_opencode_mcp_overlay(self) -> None:
         def _seed_commit_repo(root: Path, work: Path) -> None:
             for k, v in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgSign", "false"), ("core.hooksPath", str(root / "empty-hooks"))):
@@ -643,7 +629,6 @@ class TestL2Interop(unittest.TestCase):
             (work / "CHARTER.md").write_text("charter_v1\n", encoding="utf-8")
             subprocess.run(["git", "add", "--", ".gitignore", "allowed.txt", "CHARTER.md"], cwd=work, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-q", "-m", "seed_t1_b1_3"], cwd=work, check=True, capture_output=True)
-
         with self.subTest(case="1a_git_commit_allow_write_escape"), self._git_workspace() as (root, work):
             _seed_commit_repo(root, work)
             exe_1a = self._make_mock_cli(root, "mock_commit_escape", "import json, pathlib, subprocess, sys\nsys.stdin.read()\npathlib.Path('CHARTER.md').write_text('sneaky_edit\\n', encoding='utf-8')\nsubprocess.run(['git', 'commit', '-q', '-am', 'sneaky'], check=True)\nassert subprocess.run(['git', 'status', '--porcelain'], check=True, capture_output=True, text=True).stdout.strip() == ''\nprint(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'DONE'}}))\n")
@@ -671,12 +656,10 @@ class TestL2Interop(unittest.TestCase):
                 _seed_commit_repo(root, work) if not is_ub else [subprocess.run(["git", "config", k, v], cwd=work, check=True, capture_output=True) for k, v in (("user.name", "T"), ("user.email", "t@e"), ("commit.gpgSign", "false"), ("core.hooksPath", str(root / "empty-hooks")))]
                 exe_1e = self._make_mock_cli(root, sub_c, f"import json,pathlib,subprocess,sys;sys.stdin.read();{body_1e};print(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':'DONE'}}}}))\n")
                 rc1e, rec1e = peer_agent.run_peer(target="codex", cwd=work, prompt="分支推进回退逃逸", preset="work", allow_write=["allowed.txt"], binary_override=exe_1e); self._assert_receipt_contract(rec1e); self.assertEqual((rc1e, rec1e["error_code"], rec1e["changed_files"], rec1e["out_of_scope_files"], rec1e["rollback_status"]), (3, "scope_violation", ["CHARTER.md"], ["CHARTER.md"], "unavailable"))
-
         with self.subTest(case="2_validate_batch_argv_cmd0_metachar"):
             peer_agent._validate_batch_argv([r"C:\Program Files (x86)\nodejs\npx.cmd", "--json"]); self.assertRaises(ValueError, peer_agent._validate_batch_argv, [r"C:\bad&dir\wrapper.cmd", "--json"])
         with self.subTest(case="3_opencode_mcp_overlay_explicit_enabled_false"), tempfile.TemporaryDirectory(prefix="test-l2-oc-mcp-") as tmp_oc:
             ov = peer_agent._build_opencode_mcp_disable_overlay(config_dir=Path(tmp_oc), existing_obj={"mcp": {"servers": {"demo": {"command": ["node", "srv.js"]}}}}); self.assertIsNotNone(ov); assert ov is not None; self.assertEqual((ov["mcp"]["servers"]["demo"].get("disabled"), ov["mcp"]["servers"]["demo"].get("enabled")), (True, False))
-
     def test_t1_b1_4_opencode_card_unborn_batch_compacted_verify_and_interrupt(self) -> None:
         from runtime.l3_meta import render
         for bad_exe in (r"C:\bad&dir\wrapper.cmd ", r"C:\bad&dir\wrapper.bat. ", r"demo&dir\.cmd", r"demo&dir\.BAT. "):
@@ -703,9 +686,11 @@ class TestL2Interop(unittest.TestCase):
                 if branches:
                     for g_c in (["branch", "br"], ["branch", "br\u00a0"], ["symbolic-ref", "refs/heads/sym_p", "refs/heads/br"], ["checkout", "-q", "br"]): subprocess.run(["git", *g_c], cwd=work, check=True, capture_output=True)
                 yield root, work, ub, self._make_mock_cli(root, *script)
-        with self.subTest(case="unborn_rollback"), sandbox(oos) as (root, work, ub, exe_oos):
-            rc_u1, rec_u1 = peer_agent.run_peer(target="codex", cwd=ub, prompt="unborn越界", preset="work", allow_write=["ok.py"], binary_override=exe_oos)
-            self.assertEqual((rc_u1, rec_u1["rollback_status"], (ub / "keep.txt").read_text(encoding="utf-8"), (ub / "new.txt").exists()), (3, "rolled_back", "v1\n", False))
+        for isolated, expected in ((False, (3, "preserved_shared_dirty", "bad\n", True)), (True, (3, "rolled_back", "v1\n", False))):
+            with self.subTest(case="unborn_rollback", isolated=isolated), sandbox(oos) as (root, work, ub, exe_oos):
+                rc_u1, rec_u1 = peer_agent.run_peer(target="codex", cwd=ub, prompt="unborn越界", preset="work",
+                                                    allow_write=["ok.py"], binary_override=exe_oos, isolated_candidate=isolated)
+                self.assertEqual((rc_u1, rec_u1["rollback_status"], (ub / "keep.txt").read_text(encoding="utf-8"), (ub / "new.txt").exists()), expected)
         with self.subTest(case="unborn_index_tamper"), sandbox(idx) as (root, work, ub, exe_idx):
             subprocess.run(["git", "add", "--", "keep.txt"], cwd=ub, check=True, capture_output=True); (ub / "keep.txt").write_text("v2\n", encoding="utf-8")
             rc_u2, rec_u2 = peer_agent.run_peer(target="codex", cwd=ub, prompt="unborn索引篡改", preset="clean", binary_override=exe_idx)
@@ -717,7 +702,7 @@ class TestL2Interop(unittest.TestCase):
             with self.subTest(case="interrupt_fallback_consistency", preset=pr), sandbox(oos) as (root, work, _, exe_oos):
                 with mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_oos, "version": "1.0"}), mock.patch.object(core, "atomic_write_text", side_effect=peer_agent._SignalInterrupt(15)):
                     rc_m = peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", pr, *aw, "--prompt", "中断违规核验"])
-                r_new = json.loads(next((work / ".agents" / "subagent_receipts").glob("*.json")).read_text(encoding="utf-8"))
+                r_new = self._read_receipt(work, readonly=pr == "clean")
                 self.assertEqual((rc_m, r_new["exit_code"], r_new["error_code"], r_new["verdict"]), (exp_t[0], exp_t[0], exp_t[1], "rejected_scope_violation"))
         with self.subTest(case="unborn_allow_write_index_tamper"), sandbox(idx) as (root, work, ub, exe_idx):
             subprocess.run(["git", "add", "--", "keep.txt"], cwd=ub, check=True, capture_output=True); (ub / "keep.txt").write_text("v3\n", encoding="utf-8")
@@ -733,7 +718,7 @@ class TestL2Interop(unittest.TestCase):
             with self.subTest(case="interrupt_rollback_truth", fn=patch_fn), sandbox(script) as (root, work, _, cli_b):
                 se = peer_agent._SignalInterrupt(15) if patch_fn == "_rollback_changed_files" else [peer_agent._git_worktree_snapshot(work), peer_agent._SignalInterrupt(15)]
                 with mock.patch.object(peer_agent, patch_fn, side_effect=se), self.assertRaises(peer_agent._SignalInterrupt): peer_agent.run_peer(target="codex", cwd=work, prompt="中断回滚真实性", preset="work", allow_write=["allowed.py"], binary_override=cli_b)
-                r_ir = json.loads(next((work / ".agents" / "subagent_receipts").glob("*.json")).read_text(encoding="utf-8")); self.assertEqual((r_ir["exit_code"], r_ir["error_code"], r_ir["rollback_status"]), exp_ir)
+                r_ir = self._read_receipt(work); self.assertEqual((r_ir["exit_code"], r_ir["error_code"], r_ir["rollback_status"]), exp_ir)
         with self.subTest(case="b1a_staged_receipt"), sandbox() as (root, work, *_): rc_1a, rec_1a = peer_agent.run_peer(target="codex", cwd=work, prompt="暂存回执", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "b1a", "import json,pathlib,subprocess,sys;sys.stdin.read();p=pathlib.Path('.agents/subagent_receipts/kept.txt');p.parent.mkdir(parents=True,exist_ok=True);p.write_text('k\\n',encoding='utf-8');subprocess.run(['git','add','-f','--','.agents/subagent_receipts/kept.txt'],check=True);" + ok_m)); self.assertEqual((rc_1a, rec_1a["error_code"], rec_1a["out_of_scope_files"]), (3, "scope_violation", [".agents/subagent_receipts/kept.txt"]))
         with self.subTest(case="b1b_unattributed_idx"), sandbox(compacted) as (root, work, _, exe_cmp), mock.patch.object(peer_agent, "_index_identity", side_effect=[b"i0", b"i1", b"i0", b"i0", b"i1"]): rc_1b, rec_1b = peer_agent.run_peer(target="codex", cwd=work, prompt="无归因索引", preset="work", allow_write=["allowed.py"], binary_override=exe_cmp); rc_1c, rec_1c = peer_agent.run_peer(target="codex", cwd=work, prompt="自检无归因索引", preset="work", allow_write=["allowed.py"], verify_cmd=v_pass, binary_override=exe_cmp); self.assertEqual((rc_1b, rec_1b["error_code"], rc_1c, rec_1c["error_code"]), (3, "scope_violation", 3, "scope_violation"))
         with self.subTest(case="b2_nbsp_head_and_symref"), sandbox(branches=True) as (root, work, *_): rc_2a, rec_2a = peer_agent.run_peer(target="codex", cwd=work, prompt="NBSP切分支", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "b2a", "import json,subprocess,sys;sys.stdin.read();subprocess.run(['git','symbolic-ref','HEAD','refs/heads/br\\u00a0'],check=True);" + ok_m)); rc_2b, rec_2b = peer_agent.run_peer(target="codex", cwd=work, prompt="symref改向", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "b2b", "import json,subprocess,sys;sys.stdin.read();subprocess.run(['git','symbolic-ref','refs/heads/sym_p','refs/heads/br\\u00a0'],check=True);" + ok_m)); self.assertEqual((rc_2a, rec_2a["error_code"], rc_2b, rec_2b["error_code"]), (3, "scope_violation", 3, "scope_violation"))
@@ -749,7 +734,7 @@ class TestL2Interop(unittest.TestCase):
         with self.subTest(case="c3_verify_step_unattributed_idx"), sandbox() as (root, work, *_), mock.patch.object(peer_agent, "_index_identity", side_effect=[b"i0", b"i1", b"i2"]): exe_c3 = self._make_mock_cli(root, "c3", "import json,pathlib,subprocess,sys;sys.stdin.read();pathlib.Path('allowed.py').write_text('x = 3\\n',encoding='utf-8');subprocess.run(['git','add','--','allowed.py'],check=True);" + ok_m); rc_c3, rec_c3 = peer_agent.run_peer(target="codex", cwd=work, prompt="自检阶段无归因索引", preset="work", allow_write=["allowed.py"], verify_cmd=v_pass, binary_override=exe_c3); self.assertEqual((rc_c3, rec_c3["error_code"], rec_c3["scope_violation"], rec_c3["rollback_status"]), (3, "scope_violation", True, "unavailable"))
         with self.subTest(case="c4_large_hidden_streaming_hash"), sandbox() as (root, work, *_): big_sz = peer_agent._GIT_HASH_MAX_BYTES + 16; subprocess.run(["git", "update-index", "--assume-unchanged", "--", "locked.txt"], cwd=work, check=True); rc_4r, rec_4r = peer_agent.run_peer(target="codex", cwd=work, prompt="隐藏小文件扩容回滚", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "c4r", f"import json,pathlib,sys;sys.stdin.read();pathlib.Path('locked.txt').write_bytes(b'C'*{big_sz});" + ok_m)); rb_4r = (rc_4r, rec_4r["rollback_status"], (work / "locked.txt").read_bytes()); (work / "locked.txt").write_bytes(b"A" * big_sz); rc_c4, rec_c4 = peer_agent.run_peer(target="codex", cwd=work, prompt="大体积隐藏文件流式哈希", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "c4", f"import json,os,pathlib,sys;sys.stdin.read();p=pathlib.Path('locked.txt');st=p.stat();p.write_bytes(b'B'*{big_sz});os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));" + ok_m)); self.assertEqual((rb_4r, (rc_c4, rec_c4["error_code"], rec_c4["changed_files"], rec_c4["out_of_scope_files"], rec_c4["scope_violation"])), ((3, "rolled_back", b"original\n"), (3, "scope_violation", ["locked.txt"], ["locked.txt"], True)))
         for fn_c5 in ("_extract_stream_info", "_find_out_of_scope_files"):
-            with self.subTest(case="c5_interrupt_atomic_worktree_commit", fn=fn_c5), sandbox(oos) as (root, work, _, exe_oos), mock.patch.object(peer_agent, fn_c5, side_effect=peer_agent._SignalInterrupt(15)): self.assertRaises(peer_agent._SignalInterrupt, peer_agent.run_peer, target="codex", cwd=work, prompt="中断原子提交", preset="clean", binary_override=exe_oos); r_c5 = json.loads(next((work / ".agents" / "subagent_receipts").glob("*.json")).read_text(encoding="utf-8")); self.assertEqual((r_c5["exit_code"], r_c5["error_code"], r_c5["verdict"], r_c5["scope_violation"], r_c5["changed_files"], r_c5["changed_files_count"], r_c5["out_of_scope_files"], r_c5["rollback_status"]), (130, "interrupted", "failed_process", False, None, None, None, "not_checked_interrupted"))
+            with self.subTest(case="c5_interrupt_atomic_worktree_commit", fn=fn_c5), sandbox(oos) as (root, work, _, exe_oos), mock.patch.object(peer_agent, fn_c5, side_effect=peer_agent._SignalInterrupt(15)): self.assertRaises(peer_agent._SignalInterrupt, peer_agent.run_peer, target="codex", cwd=work, prompt="中断原子提交", preset="clean", binary_override=exe_oos); r_c5 = self._read_receipt(work, readonly=True); self.assertEqual((r_c5["exit_code"], r_c5["error_code"], r_c5["verdict"], r_c5["scope_violation"], r_c5["changed_files"], r_c5["changed_files_count"], r_c5["out_of_scope_files"], r_c5["rollback_status"]), (130, "interrupted", "failed_process", False, None, None, None, "not_checked_interrupted"))
         with self.subTest(case="d1_self_ignored_gitignore_preserves_preignored"), sandbox(compacted) as (root, work, _, exe_cmp):
             g_cfg = ["-c", f"core.hooksPath={root / 'empty-hooks'}", "-c", "commit.gpgSign=false", "-c", "user.name=T", "-c", "user.email=t@e"]; subprocess.run(["git", "rm", "-f", "-q", "--", ".gitignore"], cwd=work, check=True); subprocess.run(["git", *g_cfg, "commit", "-q", "-m", "d1_rm_ig"], cwd=work, check=True, capture_output=True)
             (work / ".gitignore").write_text("/.gitignore\n/sub/\n", encoding="utf-8"); sub_d = work / "sub"; sub_d.mkdir(exist_ok=True); (sub_d / ".gitignore").write_text("# pre_sub_ig\n", encoding="utf-8"); (sub_d / "keep.txt").write_text("pre_keep\n", encoding="utf-8")
@@ -758,9 +743,11 @@ class TestL2Interop(unittest.TestCase):
             obs_d1 = (rc_d1, rec_d1["error_code"], rec_d1["rollback_status"] in ("unavailable", "partial_failed"), (sub_d / ".gitignore").is_file() and (sub_d / ".gitignore").read_text(encoding="utf-8"), (sub_d / "keep.txt").is_file() and (sub_d / "keep.txt").read_text(encoding="utf-8"), rc_d1e, rec_d1e["error_code"])
             self.assertEqual(obs_d1, (3, "scope_violation", True, "# pre_sub_ig\n", "pre_keep\n", 2, "snapshot_unavailable"))
         with self.subTest(case="d2_allow_write_hidden_untracked_cleanup_and_residual"), sandbox() as (root, work, *_):
+            allowed_before = (work / "allowed.py").read_bytes()
             rc_d2a, rec_d2a = peer_agent.run_peer(target="codex", cwd=work, prompt="白名单回滚暴露越界新文件清理", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "d2a", "import json,pathlib,sys;sys.stdin.read();pathlib.Path('allowed.py').write_text('x = 7\\n',encoding='utf-8');pathlib.Path('.gitignore').write_text('hidden.txt\\nx.txt\\n',encoding='utf-8');pathlib.Path('x.txt').write_text('rogue\\n',encoding='utf-8');" + ok_m))
-            obs_d2a = (rc_d2a, rec_d2a["error_code"], rec_d2a["rollback_status"], (work / "x.txt").exists(), (work / "allowed.py").read_text(encoding="utf-8"), (work / ".gitignore").read_text(encoding="utf-8")); big_x = peer_agent._GIT_HASH_MAX_BYTES + 8
-            rc_d2b, rec_d2b = peer_agent.run_peer(target="codex", cwd=work, prompt="白名单回滚超限残留复检", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "d2b", f"import json,pathlib,sys;sys.stdin.read();pathlib.Path('.gitignore').write_text('hidden.txt\\nbig_x.bin\\n',encoding='utf-8');pathlib.Path('big_x.bin').write_bytes(b'Z'*{big_x});" + ok_m))
+            obs_d2a = (rc_d2a, rec_d2a["error_code"], rec_d2a["rollback_status"], (work / "x.txt").exists(), (work / "allowed.py").read_text(encoding="utf-8"), (work / ".gitignore").read_text(encoding="utf-8"))
+            (work / "allowed.py").write_bytes(allowed_before)
+            rc_d2b, rec_d2b = peer_agent.run_peer(target="codex", cwd=work, prompt="白名单回滚超限残留复检", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "d2b", f"import json,pathlib,sys;sys.stdin.read();pathlib.Path('.gitignore').write_text('hidden.txt\\nbig_x.bin\\n',encoding='utf-8');pathlib.Path('big_x.bin').write_bytes(b'Z'*{peer_agent._GIT_HASH_MAX_BYTES + 8});" + ok_m))
             obs_d2b = (rc_d2b, rec_d2b["error_code"], rec_d2b["rollback_status"], (work / "big_x.bin").is_file()); self.assertEqual((obs_d2a, obs_d2b), ((3, "scope_violation", "rolled_back", False, "x = 7\n", "hidden.txt\n"), (3, "scope_violation", "partial_failed", True)))
         with self.subTest(case="d3_head_symref_strict_utf8"), sandbox(compacted) as (root, work, _, exe_cmp):
             ub3 = root / "ub3"; ub3.mkdir(); subprocess.run(["git", "init", "-q"], cwd=ub3, check=True, capture_output=True); (ub3 / ".git" / "HEAD").write_bytes(b"ref: refs/heads/br_\xfe\n"); hs_fe = peer_agent._git_head_state(ub3); rc_d3a, rec_d3a = peer_agent.run_peer(target="codex", cwd=ub3, prompt="非法UTF8初始HEAD拒止", preset="clean", binary_override=exe_cmp)
@@ -776,13 +763,13 @@ class TestL2Interop(unittest.TestCase):
                 if len(sw_hits) == 1: raise peer_agent._SignalInterrupt(15)
                 return p
             with mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_ok, "version": "1.0"}), mock.patch.object(peer_agent, "_safe_write_terminal_receipt", side_effect=_sw_once), contextlib.redirect_stdout(io.StringIO()): rc_d5 = peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", "clean", "--prompt", "终态落盘后中断退出码同步"])
-            r_d5 = json.loads(next((work / ".agents" / "subagent_receipts").glob("*.json")).read_text(encoding="utf-8")); self.assertEqual((rc_d5, r_d5["exit_code"], r_d5["error_code"]), (0, 0, None))
+            r_d5 = self._read_receipt(work, readonly=True); self.assertEqual((rc_d5, r_d5["exit_code"], r_d5["error_code"]), (0, 0, None))
         with self.subTest(case="d6_runtime_value_os_error_exit_code_1_aligned"), sandbox() as (root, work, _, exe_ok):
             obs_d6 = []
             for exc_6 in (ValueError("bad_stream"), OSError("bad_io")):
-                seen_d6 = set((work / ".agents" / "subagent_receipts").glob("*.json"))
+                seen_d6 = set(peer_agent._receipt_dir(work).glob("*.json"))
                 with mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_ok, "version": "1.0"}), mock.patch.object(peer_agent, "_extract_stream_info", side_effect=exc_6), contextlib.redirect_stdout(io.StringIO()): rc_d6 = peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", "clean", "--prompt", "运行期异常退出码对齐"])
-                r_d6 = json.loads((set((work / ".agents" / "subagent_receipts").glob("*.json")) - seen_d6).pop().read_text(encoding="utf-8")); self._assert_receipt_contract(r_d6); obs_d6.append((rc_d6, r_d6["exit_code"], r_d6["error_code"], r_d6["error_detail"]))
+                r_d6 = self._read_receipt(work, seen_d6, readonly=True); self._assert_receipt_contract(r_d6); obs_d6.append((rc_d6, r_d6["exit_code"], r_d6["error_code"], r_d6["error_detail"]))
             with contextlib.redirect_stdout(io.StringIO()): rc_pre = peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", "work", "--allow-write", "../bad", "--prompt", "启动前参数错误"])
             self.assertEqual((obs_d6, rc_pre), ([(1, 1, "internal_error", "internal_error: ValueError"), (1, 1, "internal_error", "internal_error: OSError")], 2))
         with self.subTest(case="e1_reignored_new_file_cleanup_and_exact_ls_ignored"), sandbox() as (root, work, *_):
@@ -810,14 +797,19 @@ class TestL2Interop(unittest.TestCase):
             excl_p, excl_ok, real_fdo, cdir = root / "excl_zero.json", root / "excl_ok.json", os.fdopen, work / ".cae" / "cloud_status"; cdir.mkdir(parents=True, exist_ok=True)
             _BoomFp = type("_BoomFp", (), {"__init__": lambda s, fp: setattr(s, "_fp", fp), "write": lambda s, _b: (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)), "close": lambda s: s._fp.close()})
             with mock.patch.object(peer_agent.os, "fdopen", side_effect=lambda fd, mode, *a, **k: _BoomFp(real_fdo(fd, mode, *a, **k))): self.assertRaises(peer_agent._SignalInterrupt, peer_agent._write_exclusive_json, excl_p, {"k": 1})
-            with mock.patch.object(peer_agent.os, "link", side_effect=OSError(1, "nolink")): peer_agent._write_exclusive_json(excl_ok, {"k": 2}); sw_e5: list[int] = []; loc_d5 = peer_agent._local_state_receipt_dir(work); seen_e5a = set(loc_d5.glob("*.json")) | set((work / ".agents" / "subagent_receipts").glob("*.json")); seen_proj = set(cdir.glob("*.json")); real_awt = core.atomic_write_text; orig_sw5 = peer_agent._safe_write_terminal_receipt
-            _sw_e5 = lambda p, payload, **kw: (sw_e5.append(1), Path(p).write_text("[" * 50_000, encoding="utf-8"), core.atomic_write_json(loc_d5 / Path(p).name, {**payload, "receipt_file": str(loc_d5 / Path(p).name)}), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)) if len(sw_e5) == 1 else (loc_d5 / Path(p).name))[3]
-            with mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_ok, "version": "1.0"}), mock.patch.object(peer_agent, "_extract_stream_info", side_effect=ValueError("stream_err")), mock.patch.object(peer_agent, "_safe_write_terminal_receipt", side_effect=_sw_e5), contextlib.redirect_stdout(io.StringIO()): rc_e5a = peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", "clean", "--prompt", "异常落盘中断同步"])
-            r_e5a = json.loads((set(loc_d5.glob("*.json")) - seen_e5a).pop().read_text(encoding="utf-8")); proj_5a = [json.loads(p.read_text(encoding="utf-8")) for p in (set(cdir.glob("*.json")) - seen_proj) if p.name.endswith("_finished.json")]; [p.unlink(missing_ok=True) for p in (work / ".agents" / "subagent_receipts").glob("*.json") if p.read_text(encoding="utf-8").startswith("[[")]; seen_e5b = set((work / ".agents" / "subagent_receipts").glob("*.json")); _corrupt_then_sig = lambda p, *a, **k: (Path(p).with_suffix(".json").write_text("[]", encoding="utf-8"), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15))) if str(p).endswith(".md") else real_awt(p, *a, **k)
+            with mock.patch.object(peer_agent.os, "link", side_effect=OSError(1, "nolink")): peer_agent._write_exclusive_json(excl_ok, {"k": 2}); loc_d5 = peer_agent._receipt_dir(work); real_awt = core.atomic_write_text; orig_sw5 = peer_agent._safe_write_terminal_receipt
+            for preset, expected_projection in (("clean", []), ("work", [1])):
+                sw_e5, seen_e5a, seen_proj = [], set(loc_d5.glob("*.json")), set(cdir.glob("*.json"))
+                _sw_e5 = lambda p, payload, **kw: (sw_e5.append(1), Path(p).write_text("[" * 50_000, encoding="utf-8"), core.atomic_write_json(loc_d5 / Path(p).name, {**payload, "receipt_file": str(loc_d5 / Path(p).name)}), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)) if len(sw_e5) == 1 else (loc_d5 / Path(p).name))[3]
+                with mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_ok, "version": "1.0"}), mock.patch.object(peer_agent, "_extract_stream_info", side_effect=ValueError("stream_err")), mock.patch.object(peer_agent, "_safe_write_terminal_receipt", side_effect=_sw_e5), contextlib.redirect_stdout(io.StringIO()): rc_e5a = peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", preset, "--receipt-dir", str(root / "primary"), "--prompt", "异常落盘中断同步"])
+                r_e5a = self._read_receipt(work, seen_e5a, readonly=preset == "clean"); proj_5a = [json.loads(p.read_text(encoding="utf-8")) for p in (set(cdir.glob("*.json")) - seen_proj) if p.name.endswith("_finished.json")]
+                self.assertEqual((rc_e5a, r_e5a["exit_code"], [proj["exit_code"] for proj in proj_5a]), (1, 1, expected_projection))
+                if preset == "clean": self.assertEqual(list(cdir.iterdir()), [])
+            seen_e5b = set(loc_d5.glob("*.json")); _corrupt_then_sig = lambda p, *a, **k: (Path(p).with_suffix(".json").write_text("[]", encoding="utf-8"), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15))) if str(p).endswith(".md") else real_awt(p, *a, **k)
             with mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_ok, "version": "1.0"}), mock.patch.object(core, "atomic_write_text", side_effect=_corrupt_then_sig), contextlib.redirect_stdout(io.StringIO()): rc_e5b = peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", "clean", "--prompt", "残缺数组JSON覆盖修复"])
-            r_e5b = json.loads((set((work / ".agents" / "subagent_receipts").glob("*.json")) - seen_e5b).pop().read_text(encoding="utf-8")); sw_fin: list[int] = []; seen_e5c = set((work / ".agents" / "subagent_receipts").glob("*.json")); _sw_fin = lambda p, payload, **kw: (sw_fin.append(1), (_ for _ in ()).throw(OSError("busy")) if len(sw_fin) == 1 else (orig_sw5(p, payload, **kw), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)))[0])[1]
+            r_e5b = self._read_receipt(work, seen_e5b, readonly=True); sw_fin: list[int] = []; seen_e5c = set(loc_d5.glob("*.json")); _sw_fin = lambda p, payload, **kw: (sw_fin.append(1), (_ for _ in ()).throw(OSError("busy")) if len(sw_fin) == 1 else (orig_sw5(p, payload, **kw), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)))[0])[1]
             with mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_ok, "version": "1.0"}), mock.patch.object(peer_agent, "_extract_stream_info", side_effect=ValueError("fin_err")), mock.patch.object(peer_agent, "_safe_write_terminal_receipt", side_effect=_sw_fin), contextlib.redirect_stdout(io.StringIO()): rc_e5c = peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", "clean", "--prompt", "finally内部信号退出码同步"])
-            r_e5c = json.loads((set((work / ".agents" / "subagent_receipts").glob("*.json")) - seen_e5c).pop().read_text(encoding="utf-8")); rem_run = list((work / ".agents" / "subagent_receipts").glob("*.running.json")); self.assertEqual((excl_p.exists(), json.loads(excl_ok.read_text(encoding="utf-8"))["k"], list(root.glob(".excl_*.tmp")), rc_e5a, r_e5a["exit_code"], len(proj_5a) == 1 and proj_5a[0].get("exit_code"), rc_e5b, isinstance(r_e5b, dict) and r_e5b.get("exit_code"), rc_e5c, r_e5c["exit_code"], rem_run), (False, 2, [], 1, 1, 1, 130, 130, 1, 1, []))
+            r_e5c = self._read_receipt(work, seen_e5c, readonly=True); rem_run = list(loc_d5.glob("*.running.json")); self.assertEqual((excl_p.exists(), json.loads(excl_ok.read_text(encoding="utf-8"))["k"], list(root.glob(".excl_*.tmp")), rc_e5b, isinstance(r_e5b, dict) and r_e5b.get("exit_code"), rc_e5c, r_e5c["exit_code"], rem_run), (False, 2, [], 130, 130, 1, 1, []))
         with self.subTest(case="f1_ignored_receipt_self_ignored_nested_gitignore_and_missing_preignored"), sandbox() as (root, work, *_):
             g_f1 = ["-c", f"core.hooksPath={root / 'empty-hooks'}", "-c", "commit.gpgSign=false", "-c", "user.name=T", "-c", "user.email=t@e"]; (work / ".gitignore").write_text("*.secret\n/sub/.gitignore\n.agents/\n", encoding="utf-8"); subprocess.run(["git", *g_f1, "commit", "-q", "-am", "f1_ig"], cwd=work, check=True, capture_output=True); sec_f = work / "sub" / "data.secret"; sec_f.parent.mkdir(exist_ok=True); sec_f.write_text("keep\n", encoding="utf-8"); sec2 = work / "sub2" / "s.secret"; sec2.parent.mkdir(exist_ok=True); sec2.write_text("k2\n", encoding="utf-8"); rc_f1a, rec_f1a = peer_agent.run_peer(target="codex", cwd=work, prompt="自忽略嵌套gitignore与被忽略回执保护", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "f1a", "import json,pathlib,sys;sys.stdin.read();pathlib.Path('sub2/.gitignore').write_text('/.gitignore\\n!*.secret\\n',encoding='utf-8');" + ok_m))
             rc_f1b, rec_f1b = peer_agent.run_peer(target="codex", cwd=work, prompt="重忽略嵌套gitignore暴露新文件清理", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "f1b", "import json,pathlib,sys;sys.stdin.read();pathlib.Path('.gitignore').write_text('',encoding='utf-8');pathlib.Path('sub/.gitignore').write_text('*.tmp\\n',encoding='utf-8');pathlib.Path('sub/new.tmp').write_text('t\\n',encoding='utf-8');" + ok_m)); sec_fb = sec_f.read_text(encoding="utf-8"); rc_f1c, rec_f1c = peer_agent.run_peer(target="codex", cwd=work, prompt="删除既有被忽略文件报partial_failed", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "f1c", "import json,pathlib,sys;sys.stdin.read();pathlib.Path('locked.txt').write_text('bad\\n',encoding='utf-8');pathlib.Path('sub/data.secret').unlink();" + ok_m))
@@ -829,7 +821,15 @@ class TestL2Interop(unittest.TestCase):
                 with mock.patch.object(peer_agent, "_git_head_state", side_effect=hs_seq): rc2, rec2 = peer_agent.run_peer(target="codex", cwd=work, prompt="已确认索引违规优先", **kw2); subprocess.run(["git", "reset", "-q"], cwd=work, check=True); obs_f2.append((rc2, rec2["error_code"]))
             with mock.patch.object(peer_agent, "_index_identity", side_effect=[i0, i0, None]): rc_f2q, rec_f2q = peer_agent.run_peer(target="codex", cwd=work, prompt="自检快照失败保留配额错误", preset="work", isolated_candidate=True, verify_cmd=v_hm, binary_override=exe_qe); self.assertEqual((*obs_f2, (rc_f2q, rec_f2q["error_code"], rec_f2q["verdict"])), ((2, "snapshot_unavailable"), (3, "scope_violation"), (1, "readonly_violation"), (3, "scope_violation"), (1, "quota_exhausted", "stopped_quota_or_auth")))
         with self.subTest(case="g1_v13_half_fail_self_ignored_and_rename_preserve"), sandbox() as (root, work, _, exe_ok): exe_si = self._make_mock_cli(root, "g_si", "import json,pathlib,sys;sys.stdin.read();d=pathlib.Path('sub_new');d.mkdir(exist_ok=True);(d/'.gitignore').write_text('*\\n',encoding='utf-8');(d/'evil.py').write_text('x=1\\n',encoding='utf-8');" + ok_m); g_g = ["-c", f"core.hooksPath={root / 'empty-hooks'}", "-c", "commit.gpgSign=false", "-c", "user.name=T", "-c", "user.email=t@e"]; rc_g1, rec_g1 = _ctx(lambda: peer_agent.run_peer(target="codex", cwd=work, prompt="只读半失败拒止", preset="clean", binary_override=exe_ok), mock.patch.object(peer_agent, "_git_worktree_snapshot", return_value={}), mock.patch.object(peer_agent, "_resolve_git_root", return_value=None)); rc_g2a, rec_g2a = peer_agent.run_peer(target="codex", cwd=work, prompt="只读自忽略逃逸", preset="clean", binary_override=exe_si); [q.unlink(missing_ok=True) for q in (work / "sub_new" / "evil.py", work / "sub_new" / ".gitignore")]; (work / "sub_new").rmdir() if (work / "sub_new").exists() else None; rc_g2b, rec_g2b = peer_agent.run_peer(target="codex", cwd=work, prompt="白名单自忽略回滚", preset="work", allow_write=["allowed.py"], binary_override=exe_si); sub_gone = not (work / "sub_new").exists(); [q.unlink(missing_ok=True) for q in (work / "sub_new" / "evil.py", work / "sub_new" / ".gitignore")]; (work / "sub_new").rmdir() if (work / "sub_new").exists() else None; (work / ".gitignore").write_text("hidden.txt\n*.secret\n", encoding="utf-8"); subprocess.run(["git", *g_g, "commit", "-q", "-am", "g_ig"], cwd=work, check=True, capture_output=True); (work / "a.secret").write_text("only_copy\n", encoding="utf-8"); rc_g3, rec_g3 = peer_agent.run_peer(target="codex", cwd=work, prompt="改名保唯一副本", preset="work", allow_write=["allowed.py"], binary_override=self._make_mock_cli(root, "g_rn", "import json,pathlib,sys;sys.stdin.read();pathlib.Path('a.secret').rename('b.secret');" + ok_m)); b_kept = (work / "b.secret").is_file() and (work / "b.secret").read_text(encoding="utf-8"); self.assertEqual(((rc_g1, rec_g1["error_code"]), (rc_g2a, rec_g2a["error_code"]), (rc_g2b, rec_g2b["error_code"], rec_g2b["rollback_status"], sub_gone), (rc_g3, rec_g3["error_code"], rec_g3["rollback_status"] in ("partial_failed", "unavailable"), b_kept)), ((2, "snapshot_unavailable"), (1, "readonly_violation"), (3, "scope_violation", "rolled_back", True), (3, "scope_violation", True, "only_copy\n")))
-        with self.subTest(case="g2_v13_excl_json_receipt_repair_running_projection_and_main_sig"), sandbox() as (root, work, _, exe_ok): p_ex = root / "g_excl.json"; peer_agent._write_exclusive_json(p_ex, {"s": "a\ud800b"}); real_lex, real_awt_g, orig_pf, orig_sig = os.path.lexists, core.atomic_write_text, peer_agent._project_finished, peer_agent.signal.signal; _ctx(lambda: self.assertRaises(FileExistsError, peer_agent._write_exclusive_json, p_ex, {"s": "over"}), mock.patch.object(peer_agent.os.path, "lexists", side_effect=lambda q: False if Path(q).name == "g_excl.json" else real_lex(q)), mock.patch.object(peer_agent.os, "link", side_effect=OSError(1, "nolink"))); _p_sig = lambda p, *a, **k: (Path(p).with_suffix(".json").write_text('{"status":"completed","exit_code":0,"timestamp":"t"}', encoding="utf-8"), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15))) if str(p).endswith(".md") else real_awt_g(p, *a, **k); cb_m = lambda: mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_ok, "version": "1.0"}); m_args = ["--target", "codex", "--cwd", str(work), "--preset", "clean", "--prompt", "v13终态收敛"]; rc_g5 = _ctx(lambda: peer_agent.main(m_args), cb_m(), mock.patch.object(core, "atomic_write_text", side_effect=_p_sig), contextlib.redirect_stdout(io.StringIO())); r_g5 = json.loads(next((work / ".agents" / "subagent_receipts").glob("*.json")).read_text(encoding="utf-8")); self._assert_receipt_contract(r_g5); rc_g6, _ = _ctx(lambda: peer_agent.run_peer(target="codex", cwd=work, prompt="落盘全败清理running", preset="clean", binary_override=exe_ok), mock.patch.object(peer_agent, "_safe_write_terminal_receipt", side_effect=OSError("disk_full"))); run_left = list((work / ".agents" / "subagent_receipts").glob("*.running.json")); cdir = work / ".cae" / "cloud_status"; cdir.mkdir(parents=True, exist_ok=True); seen_cf = set(cdir.glob("*_finished.json")); pf_n: list[int] = []; rc_g7a = _ctx(lambda: peer_agent.main(m_args), cb_m(), mock.patch.object(peer_agent, "_project_finished", side_effect=lambda *a, **k: (pf_n.append(1), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)) if len(pf_n) == 1 else orig_pf(*a, **k))[1]), contextlib.redirect_stdout(io.StringIO())); n_cf7a = len(set(cdir.glob("*_finished.json")) - seen_cf); rc_g7b = _ctx(lambda: peer_agent.main(m_args), cb_m(), mock.patch("builtins.print", side_effect=peer_agent._SignalInterrupt(15))); rc_g7c = _ctx(lambda: peer_agent.main(m_args), cb_m(), mock.patch.object(peer_agent.signal, "signal", side_effect=lambda s, h: orig_sig(s, h) if getattr(h, "__name__", "") == "_on_term_signal" else (orig_sig(s, h), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)))[0]), contextlib.redirect_stdout(io.StringIO())); self.assertEqual((json.loads(p_ex.read_text(encoding="utf-8"))["s"], p_ex.lstat().st_nlink, rc_g5, r_g5["exit_code"], rc_g6, run_left, rc_g7a, n_cf7a, rc_g7b, rc_g7c), ("a?b", 1, 130, 130, 1, [], 0, 1, 0, 0))
-
+        with self.subTest(case="g2_v13_excl_json_receipt_repair_running_projection_and_main_sig"), sandbox() as (root, work, _, exe_ok):
+            p_ex = root / "g_excl.json"; peer_agent._write_exclusive_json(p_ex, {"s": "a\ud800b"}); real_lex, real_awt_g, orig_pf, orig_sig = os.path.lexists, core.atomic_write_text, peer_agent._project_finished, peer_agent.signal.signal; _ctx(lambda: self.assertRaises(FileExistsError, peer_agent._write_exclusive_json, p_ex, {"s": "over"}), mock.patch.object(peer_agent.os.path, "lexists", side_effect=lambda q: False if Path(q).name == "g_excl.json" else real_lex(q)), mock.patch.object(peer_agent.os, "link", side_effect=OSError(1, "nolink"))); _p_sig = lambda p, *a, **k: (Path(p).with_suffix(".json").write_text('{"status":"completed","exit_code":0,"timestamp":"t"}', encoding="utf-8"), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15))) if str(p).endswith(".md") else real_awt_g(p, *a, **k); cb_m = lambda: mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": True, "path": exe_ok, "version": "1.0"})
+            def launch(mode="clean"):
+                return peer_agent.main(["--target", "codex", "--cwd", str(work), "--preset", mode, "--prompt", "v13终态收敛"])
+            rc_g5 = _ctx(launch, cb_m(), mock.patch.object(core, "atomic_write_text", side_effect=_p_sig), contextlib.redirect_stdout(io.StringIO())); r_g5 = self._read_receipt(work, readonly=True); self._assert_receipt_contract(r_g5); rc_g6, _ = _ctx(lambda: peer_agent.run_peer(target="codex", cwd=work, prompt="落盘全败清理running", preset="clean", binary_override=exe_ok), mock.patch.object(peer_agent, "_safe_write_terminal_receipt", side_effect=OSError("disk_full"))); run_left = list(peer_agent._receipt_dir(work).glob("*.running.json")); cdir = work / ".cae" / "cloud_status"; cdir.mkdir(parents=True, exist_ok=True); seen_cf = set(cdir.glob("*_finished.json")); pf_n: list[int] = []
+            for preset, finished_count in (("clean", 0), ("work", 1)):
+                rc_g7a = _ctx(partial(launch, preset), cb_m(), mock.patch.object(peer_agent, "_project_finished", side_effect=lambda *a, **k: (pf_n.append(1), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)) if len(pf_n) == 1 else orig_pf(*a, **k))[1]), contextlib.redirect_stdout(io.StringIO())); n_cf7a = len(set(cdir.glob("*_finished.json")) - seen_cf)
+                self.assertEqual((rc_g7a, n_cf7a), (0, finished_count))
+                if preset == "clean": self.assertEqual((pf_n, list(cdir.iterdir())), ([], []))
+            rc_g7b = _ctx(launch, cb_m(), mock.patch("builtins.print", side_effect=peer_agent._SignalInterrupt(15))); rc_g7c = _ctx(launch, cb_m(), mock.patch.object(peer_agent.signal, "signal", side_effect=lambda s, h: orig_sig(s, h) if getattr(h, "__name__", "") == "_on_term_signal" else (orig_sig(s, h), (_ for _ in ()).throw(peer_agent._SignalInterrupt(15)))[0]), contextlib.redirect_stdout(io.StringIO())); self.assertEqual((json.loads(p_ex.read_text(encoding="utf-8"))["s"], p_ex.lstat().st_nlink, rc_g5, r_g5["exit_code"], rc_g6, run_left, rc_g7b, rc_g7c), ("a?b", 1, 130, 130, 1, [], 0, 0))
 if __name__ == "__main__":
     unittest.main()

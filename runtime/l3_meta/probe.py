@@ -13,6 +13,8 @@ import sys
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
+sys.dont_write_bytecode = True
+
 from runtime.l0_core import core
 from runtime.l2_interop import catalog
 
@@ -305,9 +307,9 @@ def _windows_cwd_safe_env(*, cwd: Path | None = None) -> Iterator[None]:
     old_path = os.environ.get("PATH")
     old_nodef = os.environ.get("NoDefaultCurrentDirectoryInExePath")
     clean_dirs = sanitize_windows_search_dirs(old_path, cwd=cwd, is_windows=True)
-    os.environ["PATH"] = os.pathsep.join(clean_dirs)
-    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     try:
+        os.environ["PATH"] = os.pathsep.join(clean_dirs)
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
         yield
     finally:
         if old_path is None:
@@ -345,6 +347,8 @@ def _scrub_client_probe_cwd_hits(
 
     def _sync_installed(flag: bool) -> None:
         out["installed"] = flag
+        if not flag:
+            out["cli_version"] = ""
         if "cli_installed" in client_rec:
             out["cli_installed"] = flag
 
@@ -356,7 +360,6 @@ def _scrub_client_probe_cwd_hits(
             _sync_installed(True)
         else:
             out["cli_path"] = None
-            out["cli_version"] = ""
             _sync_installed(False)
     elif not cli_path and isinstance(installs, list) and installs and not safe_installs:
         _sync_installed(False)

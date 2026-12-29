@@ -245,9 +245,9 @@ class TestL0Core(unittest.TestCase):
 
     def test_frozen_contracts_version_on_stop_and_receipt_constants(self) -> None:
         version_path = REPO_ROOT / "VERSION"
-        self.assertEqual(version_path.read_bytes(), b"8.0.1\n")
-        self.assertEqual(core.read_repo_version(), "8.0.1")
-        self.assertEqual(core.read_repo_version(REPO_ROOT), "8.0.1")
+        self.assertEqual(version_path.read_bytes(), b"8.1.0\n")
+        self.assertEqual(core.read_repo_version(), "8.1.0")
+        self.assertEqual(core.read_repo_version(REPO_ROOT), "8.1.0")
         with tempfile.TemporaryDirectory(prefix="test-l0-ver-") as tmp:
             troot = Path(tmp)
             for bad_bytes in (b"", b"   \n", b"\xef\xbb\xbf8.0.0\n", b"8.0.0\n8.0.1\n", b"invalid_ver\n"):
@@ -383,23 +383,25 @@ class TestL0Core(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="test-l0-posix-flock-") as tmp:
             lock_p = Path(tmp) / "posix_race.lock"
             old_fd = os.open(lock_p, os.O_RDWR | os.O_CREAT, 0o600)
-            fcntl.flock(old_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            entered = threading.Event()
-            done = threading.Event()
-            errors: list[BaseException] = []
-            def _waiter() -> None:
-                try:
-                    with core.advisory_file_lock(lock_p, timeout_sec=2.0):
-                        entered.set()
-                        done.wait(timeout=2.0)
-                except BaseException as exc:
-                    errors.append(exc)
-            t = threading.Thread(target=_waiter)
-            t.start()
-            time.sleep(0.06)
-            os.unlink(lock_p)
-            fcntl.flock(old_fd, fcntl.LOCK_UN)
-            os.close(old_fd)
+            try:
+                fcntl.flock(old_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                entered = threading.Event()
+                done = threading.Event()
+                errors: list[BaseException] = []
+                def _waiter() -> None:
+                    try:
+                        with core.advisory_file_lock(lock_p, timeout_sec=2.0):
+                            entered.set()
+                            done.wait(timeout=2.0)
+                    except BaseException as exc:
+                        errors.append(exc)
+                t = threading.Thread(target=_waiter)
+                t.start()
+                time.sleep(0.06)
+                os.unlink(lock_p)
+                fcntl.flock(old_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(old_fd)
             self.assertTrue(entered.wait(timeout=1.5), f"waiter 未重绑新 inode: {errors}")
             # waiter 持锁期间，主线程在新路径上再次尝试加锁必须被互斥阻塞
             with self.assertRaises(TimeoutError):

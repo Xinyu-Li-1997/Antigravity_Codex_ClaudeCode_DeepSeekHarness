@@ -14,11 +14,20 @@ from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 
+_SCRIPTS = Path(__file__).resolve().parent
+if not __package__ and (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file():
+    if str(_SCRIPTS.parent.parent) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS.parent.parent))
+
 try:
     from runtime.l0_core import core
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
+    if _exc.__traceback__.tb_next is not None:
+        raise
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
     import core  # type: ignore[no-redef]
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
@@ -69,7 +78,6 @@ def _normalize_scan_text(text: str) -> str:
 ANCHOR_RECOVERY_MAX_CHARS = 2048
 REQUIRED_ANCHOR_HEADINGS: tuple[str, ...] = core.REQUIRED_ANCHOR_HEADINGS
 LEGACY_ANCHOR_HEADINGS: tuple[str, ...] = core.LEGACY_ANCHOR_HEADINGS
-_ATX_HEADING_RE = core._ATX_HEADING_RE
 _STACKED_PATCH_HEADING_RE = re.compile(
     r"(?:补充更新|临时补丁|追加说明|增量补充|后续补丁|热修说明|补丁记录|增量追加|临时追加)"
 )
@@ -163,22 +171,6 @@ def _parse_tz_iso_timestamp(raw: str) -> tuple[bool, str]:
     return True, "tz_datetime"
 
 
-def _find_matching_backticks_in_line(line: str, start: int, k: int) -> int:
-    n = len(line)
-    p = start
-    while p < n:
-        if line[p] == "`":
-            q = p
-            while q < n and line[q] == "`":
-                q += 1
-            if q - p == k:
-                return q
-            p = q
-        else:
-            p += 1
-    return -1
-
-
 def _mask_inline_code_spans(text: str) -> str:
     out: list[str] = []
     i = 0
@@ -223,292 +215,22 @@ def _strip_md_emphasis(cell: str) -> str:
     return re.sub(r"[*_`~]+", "", cell).strip()
 
 
-def _split_gfm_table_cells(line: str) -> list[str]:
-    s = line.strip()
-    if not s:
-        return []
-    n = len(s)
-    raw_cells: list[str] = []
-    cur: list[str] = []
-    saw_leading_pipe = False
-    saw_trailing_pipe = False
-    i = 0
-    while i < n:
-        ch = s[i]
-        if ch == "\\" and i + 1 < n:
-            cur.append(s[i : i + 2])
-            i += 2
-            continue
-        if ch == "`":
-            j = i
-            while j < n and s[j] == "`":
-                j += 1
-            k = j - i
-            close_pos = _find_matching_backticks_in_line(s, j, k)
-            if close_pos >= 0:
-                cur.append(s[i:close_pos])
-                i = close_pos
-            else:
-                cur.append(s[i:j])
-                i = j
-            continue
-        if ch == "$":
-            delim_len = 2 if (i + 1 < n and s[i + 1] == "$") else 1
-            p = i + delim_len
-            close_pos = -1
-            while p < n:
-                if s[p] == "\\" and p + 1 < n:
-                    p += 2
-                    continue
-                if delim_len == 2 and s[p] == "$" and p + 1 < n and s[p + 1] == "$":
-                    close_pos = p + 2
-                    break
-                if delim_len == 1 and s[p] == "$" and not (p + 1 < n and s[p + 1] == "$"):
-                    close_pos = p + 1
-                    break
-                p += 1
-            if close_pos >= 0:
-                cur.append(s[i:close_pos])
-                i = close_pos
-            else:
-                cur.append(s[i : i + delim_len])
-                i += delim_len
-            continue
-        if ch == "|":
-            if i == 0 and not raw_cells and not cur:
-                saw_leading_pipe = True
-            raw_cells.append("".join(cur))
-            cur = []
-            if i == n - 1:
-                saw_trailing_pipe = True
-            i += 1
-            continue
-        cur.append(ch)
-        i += 1
-    raw_cells.append("".join(cur))
-    if saw_leading_pipe and raw_cells and raw_cells[0] == "":
-        raw_cells = raw_cells[1:]
-    if saw_trailing_pipe and raw_cells and raw_cells[-1] == "":
-        raw_cells = raw_cells[:-1]
-    return [c.strip() for c in raw_cells]
-
-
-def _is_gfm_sep_row(cells: list[str]) -> bool:
-    return len(cells) >= 2 and all(bool(re.match(r"^:?-{2,}:?$", c)) for c in cells)
-
-
 def _norm_ref_label(label: str) -> str:
     return re.sub(r"\s+", " ", label.strip()).lower()
 
 
-def _parse_yaml_scalar(raw: str) -> tuple[bool, str]:
-    s = raw.strip()
-    if not s:
-        return False, ""
-    if s[0] in ("[", "{") or s in ("[]", "{}"):
-        return False, ""
-    if s[0] in ('"', "'"):
-        quote = s[0]
-        if len(s) < 2 or not s.endswith(quote) or quote in s[1:-1]:
-            return False, ""
-        s = s[1:-1].strip()
-    elif '"' in s or "'" in s:
-        return False, ""
-    if not s:
-        return False, ""
-    if s.lower() in ("null", "none", "~", "tbd", "n/a", "todo", "fixme"):
-        return False, ""
-    if "<" in s and ">" in s:
-        return False, ""
-    return True, s
+_parse_yaml_scalar = core._parse_frontmatter_scalar
+_split_gfm_table_cells = core._split_gfm_cells
 
 
-def _leading_indent_columns(line: str) -> int:
-    cols = 0
-    for ch in line:
-        if ch == " ":
-            cols += 1
-        elif ch == "\t":
-            cols += 4 - (cols % 4)
-        else:
-            break
-    return cols
+def _is_gfm_sep_row(cells: list[str]) -> bool:
+    if len(cells) == 1:
+        return bool(re.fullmatch(r":?-{2,}:?", cells[0]))
+    return core._is_gfm_delimiter_row(cells)
 
 
 def _scan_markdown_lines(lines: list[str], start_lineno: int) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    in_comment = False
-    in_inline_code = 0
-    in_indented_code = False
-    prev_block_break = True
-    list_content_col: int | None = None
-    total_lines = len(lines)
-    list_item_re = re.compile(r"^([ \t]*)(?:[-*+]|\d{1,9}[.)])([ \t]+)")
-
-    for idx, raw_line in enumerate(lines):
-        lineno = start_lineno + idx
-        if not in_fence:
-            m_open = re.match(r"^ {0,3}(`{3,}|~{3,})", raw_line)
-            if m_open and not in_comment and in_inline_code == 0 and not in_indented_code:
-                in_fence = True
-                fence_char = m_open.group(1)[0]
-                fence_len = len(m_open.group(1))
-                list_content_col = None
-                prev_block_break = False
-                records.append({
-                    "lineno": lineno,
-                    "raw": raw_line,
-                    "visible": "",
-                    "in_fence": True,
-                    "is_fence_delim": True,
-                    "in_indented_code": False,
-                    "in_quote": False,
-                })
-                continue
-        else:
-            m_close = re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", raw_line)
-            if m_close:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-                prev_block_break = True
-                records.append({
-                    "lineno": lineno,
-                    "raw": raw_line,
-                    "visible": "",
-                    "in_fence": True,
-                    "is_fence_delim": True,
-                    "in_indented_code": False,
-                    "in_quote": False,
-                })
-                continue
-            records.append({
-                "lineno": lineno,
-                "raw": raw_line,
-                "visible": "",
-                "in_fence": True,
-                "is_fence_delim": False,
-                "in_indented_code": False,
-                "in_quote": False,
-            })
-            continue
-
-        if not in_comment and in_inline_code == 0:
-            if not raw_line.strip():
-                prev_block_break = True
-                records.append({
-                    "lineno": lineno,
-                    "raw": raw_line,
-                    "visible": "",
-                    "in_fence": False,
-                    "is_fence_delim": False,
-                    "in_indented_code": False,
-                    "in_quote": False,
-                })
-                continue
-            indent_cols = _leading_indent_columns(raw_line)
-            code_threshold = (list_content_col + 4) if list_content_col is not None else 4
-            if indent_cols >= code_threshold and (prev_block_break or in_indented_code):
-                in_indented_code = True
-                prev_block_break = False
-                records.append({
-                    "lineno": lineno,
-                    "raw": raw_line,
-                    "visible": raw_line,
-                    "in_fence": False,
-                    "is_fence_delim": False,
-                    "in_indented_code": True,
-                    "in_quote": False,
-                })
-                continue
-            in_indented_code = False
-
-        visible_chars: list[str] = []
-        pos = 0
-        n = len(raw_line)
-        while pos < n:
-            if in_inline_code > 0:
-                close_bt = _find_matching_backticks_in_line(raw_line, pos, in_inline_code)
-                if close_bt < 0:
-                    visible_chars.append(raw_line[pos:])
-                    pos = n
-                else:
-                    visible_chars.append(raw_line[pos:close_bt])
-                    pos = close_bt
-                    in_inline_code = 0
-            elif in_comment:
-                end_c = raw_line.find("-->", pos)
-                if end_c < 0:
-                    pos = n
-                else:
-                    in_comment = False
-                    pos = end_c + 3
-            else:
-                start_c = raw_line.find("<!--", pos)
-                bt_pos = raw_line.find("`", pos)
-                if bt_pos >= 0 and (start_c < 0 or bt_pos < start_c):
-                    visible_chars.append(raw_line[pos:bt_pos])
-                    bt_end = bt_pos
-                    while bt_end < n and raw_line[bt_end] == "`":
-                        bt_end += 1
-                    k = bt_end - bt_pos
-                    close_same = _find_matching_backticks_in_line(raw_line, bt_end, k)
-                    if close_same >= 0:
-                        visible_chars.append(raw_line[bt_pos:close_same])
-                        pos = close_same
-                    else:
-                        found_later = False
-                        for la_idx in range(idx + 1, total_lines):
-                            la_line = lines[la_idx]
-                            if not la_line.strip() or re.match(r"^ {0,3}(`{3,}|~{3,})", la_line):
-                                break
-                            if _find_matching_backticks_in_line(la_line, 0, k) >= 0:
-                                found_later = True
-                                break
-                        if found_later:
-                            in_inline_code = k
-                            visible_chars.append(raw_line[bt_pos:])
-                            pos = n
-                        else:
-                            visible_chars.append(raw_line[bt_pos:bt_end])
-                            pos = bt_end
-                elif start_c < 0:
-                    visible_chars.append(raw_line[pos:])
-                    pos = n
-                else:
-                    visible_chars.append(raw_line[pos:start_c])
-                    in_comment = True
-                    pos = start_c + 4
-        visible = "".join(visible_chars)
-        in_quote = bool(re.match(r"^ {0,3}>", visible))
-        if not visible.strip():
-            prev_block_break = True
-        elif _ATX_HEADING_RE.match(visible):
-            list_content_col = None
-            prev_block_break = True
-        else:
-            m_li = list_item_re.match(visible)
-            if m_li:
-                marker_col = _leading_indent_columns(m_li.group(1))
-                list_content_col = marker_col + len(m_li.group(0)) - len(m_li.group(1))
-                prev_block_break = False
-            else:
-                cur_indent = _leading_indent_columns(visible)
-                if list_content_col is not None and cur_indent < list_content_col:
-                    list_content_col = None
-                prev_block_break = False
-        records.append({
-            "lineno": lineno,
-            "raw": raw_line,
-            "visible": visible,
-            "in_fence": False,
-            "is_fence_delim": False,
-            "in_indented_code": False,
-            "in_quote": in_quote,
-        })
+    records, _ = core._scan_commonmark_body_lines(lines, start_lineno)
     return records
 
 
@@ -530,7 +252,7 @@ def _parse_inline_dest_and_title(text: str, paren_open_idx: int) -> tuple[str, i
         chars: list[str] = []
         while q < n:
             ch = text[q]
-            if ch == "\\" and q + 1 < n:
+            if ch == "\\" and q + 1 < n and text[q + 1] in "<>\\":
                 chars.append(text[q + 1])
                 q += 2
                 continue
@@ -550,7 +272,7 @@ def _parse_inline_dest_and_title(text: str, paren_open_idx: int) -> tuple[str, i
         chars = []
         while q < n:
             ch = text[q]
-            if ch == "\\" and q + 1 < n:
+            if ch == "\\" and q + 1 < n and text[q + 1] in "()\\":
                 chars.append(text[q + 1])
                 q += 2
                 continue
@@ -817,7 +539,7 @@ def audit_project_anchors(
     logical_abs = anchors_path.absolute()
     if repo_root is not None:
         root_bound = repo_root.resolve()
-    elif logical_abs.parent.name == ".cae":
+    elif logical_abs.parent == logical_abs.parent.parent / ".cae":
         root_bound = logical_abs.parent.parent.resolve()
     else:
         root_bound = logical_abs.parent.resolve()
@@ -1056,12 +778,23 @@ def audit_project_anchors(
             has_visible_content = any(
                 (not r["in_fence"] and r["visible"].strip()) or (r["in_fence"] and not r["is_fence_delim"] and r["raw"].strip())
                 for r in section_recs[slot_h]
+                if r["lineno"] not in ref_def_linenos
             )
             if not has_visible_content:
                 violations.append({"code": "ANCHOR_EMPTY_SECTION", "section": slot_h})
 
     sec1_name = _resolve_slot_heading(0)
     if sec1_name in section_recs:
+        refs, _ = _extract_markdown_links_from_chunk(
+            [r for r in section_recs[sec1_name] if not r["in_fence"] and not r["in_indented_code"]],
+            ref_defs, ref_def_linenos,
+        )
+        for lineno, dest, kind in refs:
+            if kind != "inline":
+                local = _HTTP_URI_RE.sub("", _normalize_scan_text(unquote(dest)))
+                cite = _ANCHOR_SEC1_LINE_CITE_RE.search(local) or _ANCHOR_SEC1_IMPL_PATH_RE.search(local)
+                if cite:
+                    violations.append({"code": "ANCHOR_SEC1_CODE_LINE_CITATION", "line": lineno, "match": cite.group(0)})
         was_in_fence = False
         for rec in section_recs[sec1_name]:
             lineno = rec["lineno"]
@@ -1111,7 +844,7 @@ def audit_project_anchors(
     valid_file_links: list[str] = []
 
     def _validate_sec2_link(lineno: int, raw_target: str, *, count_as_pointer: bool = True) -> None:
-        if raw_target.startswith(("http://", "https://", "mailto:")):
+        if raw_target.lower().startswith(("http://", "https://", "mailto:")):
             return
         path_no_frag = raw_target.split("#", 1)[0].split("?", 1)[0]
         decoded_rel = unquote(path_no_frag)
@@ -1164,7 +897,7 @@ def audit_project_anchors(
             checked_links.append(raw_target)
         if not resolved_target.exists():
             violations.append({"code": "ANCHOR_SEC2_BROKEN_LINK", "line": lineno, "target": raw_target})
-        elif not resolved_target.is_file():
+        elif decoded_rel.endswith(("/", "\\")) or not resolved_target.is_file():
             violations.append({"code": "ANCHOR_SEC2_LINK_NOT_FILE", "line": lineno, "target": raw_target})
         elif count_as_pointer:
             valid_file_links.append(raw_target)
@@ -1226,7 +959,7 @@ def audit_project_anchors(
             if "|" in st and not st.startswith(">"):
                 cells = _split_gfm_table_cells(st)
                 if not in_table:
-                    if len(cells) >= 2 and rec_idx + 1 < len(sec2_recs):
+                    if cells and rec_idx + 1 < len(sec2_recs):
                         nxt_rec = sec2_recs[rec_idx + 1]
                         if not nxt_rec["in_fence"] and not nxt_rec["in_indented_code"]:
                             nxt_st = nxt_rec["visible"].strip()
@@ -1239,7 +972,7 @@ def audit_project_anchors(
                 else:
                     if rec_idx == skip_sep_idx:
                         continue
-                    if len(cells) >= 2:
+                    if cells:
                         if _is_gfm_sep_row(cells):
                             continue
                         for c_idx, cell_val in enumerate(cells):
@@ -1252,7 +985,7 @@ def audit_project_anchors(
                                     "match": f"{hdr}: {clean_cell}",
                                 })
                         c0 = _strip_md_emphasis(cells[0])
-                        c1 = _strip_md_emphasis(cells[1])
+                        c1 = _strip_md_emphasis(cells[1]) if len(cells) > 1 else ""
                         if _ANCHOR_VOLATILE_TABLE_KEY_RE.search(c0) and _ANCHOR_NUMERIC_CELL_RE.match(c1):
                             violations.append({
                                 "code": "ANCHOR_SEC2_VOLATILE_COUNT",

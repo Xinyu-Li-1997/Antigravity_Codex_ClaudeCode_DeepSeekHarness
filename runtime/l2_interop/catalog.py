@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import datetime
 import json
 import os
@@ -17,13 +16,24 @@ import time
 import tomllib
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+sys.dont_write_bytecode = True
+
+_SCRIPTS = Path(__file__).resolve().parent
+if not __package__ and (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file():
+    if str(_SCRIPTS.parent.parent) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS.parent.parent))
 
 try:
     from runtime.l0_core import core
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
+    if _exc.__traceback__.tb_next is not None:
+        raise
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
     import core  # type: ignore[no-redef]
 
 CLIENTS = ("agy", "codex", "claude", "dsh", "opencode")
@@ -240,6 +250,8 @@ def _probe_binary_version(exe: str) -> str:
             errors="replace",
             timeout=5,
         )
+        if proc.returncode != 0:
+            return ""
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         return _extract_version(out)
     except (OSError, subprocess.SubprocessError):
@@ -255,6 +267,8 @@ def _is_gui_wrapper_path(path: Path, *, is_windows: bool | None = None) -> bool:
     low = path.name.lower()
     win = (os.name == "nt") if is_windows is None else bool(is_windows)
     if win:
+        if re.search(r"(?:^|/)(?:antigravity(?: ide)?|ide)/bin/agy\.cmd$", str(path).replace("\\", "/"), re.I):
+            return True
         return (
             low in ("antigravity.exe", "antigravity.cmd", "opencode-desktop.exe", "opencode-desktop.cmd", "opencode desktop.exe")
             or low.startswith(("antigravity-ide", "opencode-desktop"))
@@ -315,7 +329,9 @@ def _candidate_binaries(canon: str) -> list[str]:
         raw = str(p)
         key = os.path.normcase(raw)
         path_obj = Path(raw)
-        if key in seen_raw or not path_obj.is_file() or _is_gui_wrapper_path(path_obj):
+        if key in seen_raw or not path_obj.is_file() or (os.name != "nt" and not os.access(path_obj, os.X_OK)):
+            return
+        if _is_gui_wrapper_path(path_obj):
             return
         try:
             res_key = os.path.normcase(str(path_obj.resolve()))
@@ -338,10 +354,7 @@ def _candidate_binaries(canon: str) -> list[str]:
                 home / ".gemini/bin/agy.exe",
                 local_app / "agy/bin/agy.exe",
             ])
-            extra.extend([
-                local_app / "Programs/Antigravity/bin/agy.cmd",
-                home / ".local/bin/agy.exe",
-            ])
+            extra.append(home / ".local/bin/agy.exe")
         elif canon == "codex":
             preferred_first.extend([
                 local_app / "Programs/OpenAI/Codex/bin/codex.exe",
@@ -414,14 +427,16 @@ def _candidate_binaries(canon: str) -> list[str]:
     for cand in preferred_first:
         add(cand)
     for name in names_map[canon]:
-        found_on_path = shutil.which(name)
-        add(found_on_path)
-        if os.name != "nt" and found_on_path and _is_wsl_mnt_path(found_on_path):
-            raw_path = os.environ.get("PATH") or ""
-            native_dirs = [d for d in raw_path.split(os.pathsep) if d and not _is_wsl_mnt_path(d)]
-            if native_dirs:
-                with contextlib.suppress(TypeError):
-                    add(shutil.which(name, path=os.pathsep.join(native_dirs)))
+        hit = shutil.which(name)
+        if hit and _is_gui_wrapper_path(Path(hit)):
+            for directory in os.environ.get("PATH", "").split(os.pathsep):
+                if directory:
+                    candidate = shutil.which(os.path.join(directory, name))
+                    if candidate and not _is_gui_wrapper_path(Path(candidate)):
+                        add(candidate)
+                        break
+        else:
+            add(hit)
     for cand in extra:
         add(cand)
     return found
@@ -465,7 +480,7 @@ def probe_live_cli_models(
 ) -> tuple[bool, list[dict[str, str]]]:
     """调用客户端原生 models 子命令枚举现役模型列表（超时有界保护，不支持或失败返回 (False, [])）。"""
     c = canonical_target(canon)
-    if c not in ("agy", "opencode"):
+    if c not in ("agy", "codex", "opencode"):
         return False, []
     exe = binary_path
     if not exe:
@@ -475,7 +490,7 @@ def probe_live_cli_models(
         exe = str(binfo["path"])
     try:
         proc = subprocess.run(
-            [exe, "models"],
+            [exe, "debug", "models"] if c == "codex" else [exe, "models"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -490,34 +505,39 @@ def probe_live_cli_models(
     if proc.returncode != 0:
         return False, []
 
-    items: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for raw_line in (proc.stdout or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if c == "agy":
-            if "\t" in line:
-                slug_part, disp_part = line.split("\t", 1)
-                slug = slug_part.strip()
-                disp = disp_part.strip() or slug
-            else:
-                parts = line.split(None, 1)
-                slug = parts[0].strip()
-                disp = parts[1].strip() if len(parts) > 1 else slug
-            if not slug or not _MODEL_NAME_RE.fullmatch(slug):
+    output = (proc.stdout or "").lstrip("\ufeff")
+    if c == "codex":
+        try:
+            payload = json.loads(output)
+        except (ValueError, RecursionError):
+            return False, []
+        rows = payload.get("models") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            return False, []
+    else:
+        rows = output.splitlines()
+
+    items: dict[str, dict[str, str]] = {}
+    for row in rows:
+        if c == "codex":
+            if not isinstance(row, dict) or row.get("visibility") == "hide":
                 continue
+            slug, display = row.get("slug"), row.get("display_name")
+            if not isinstance(slug, str):
+                continue
+            slug = slug.strip()
         else:
-            slug = line.split(None, 1)[0].strip()
-            disp = slug
-            if "/" not in slug or not _MODEL_NAME_RE.fullmatch(slug):
+            parts = row.split(None, 1)
+            if not parts:
                 continue
-        key = slug.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        items.append({"slug": slug, "display": disp})
-    return (True, items) if items else (False, [])
+            slug = parts[0]
+            display = parts[1] if c == "agy" and len(parts) > 1 else slug
+            if c == "opencode" and "/" not in slug:
+                continue
+        if _MODEL_NAME_RE.fullmatch(slug):
+            name = display.strip() if isinstance(display, str) else ""
+            items.setdefault(slug.casefold(), {"slug": slug, "display": name or slug})
+    return bool(items), list(items.values())
 
 
 _CC_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -567,7 +587,7 @@ def _redact_url(url: str) -> str:
     try:
         parts = urllib.parse.urlsplit(raw)
     except ValueError:
-        return _CC_SECRET_RE.sub("<REDACTED_KEY>", raw)
+        return "<INVALID_URL>"
     if not parts.scheme or not parts.netloc:
         cleaned = raw.split("#", 1)[0].split("?", 1)[0]
         if "@" in cleaned:
@@ -695,8 +715,9 @@ def _extract_agy_ccswitch_card(cfg_obj: dict[str, Any]) -> dict[str, Any]:
         model_provider.casefold() == "gemini"
         or any(
             bool(str(env.get(k) or "").strip())
-            for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI")
+            for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL")
         )
+        or str(env.get("GOOGLE_GENAI_USE_VERTEXAI") or "").strip().lower() in ("1", "true", "yes", "on")
         or any(
             bool(str(d.get(k) or "").strip())
             for d in (cfg_obj, cfg)
@@ -717,7 +738,7 @@ def _extract_codex_toml_model(raw_toml: Any) -> str:
         parsed = tomllib.loads(raw_toml)
         if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
             return parsed["model"].strip()
-    except ValueError:
+    except (ValueError, RecursionError):
         pass
     return ""
 
@@ -732,25 +753,29 @@ def read_codex_config_readonly(codex_home: Path | None = None) -> dict[str, Any]
         "reasoning_effort": "",
         "context_window": None,
         "auto_compact_token_limit": None,
+        "windows_sandbox": "",
         "features": {},
     }
     if not core.is_safe_local_path(cfg) or not core.win_fs_path(cfg).is_file():
         return out
     try:
         parsed = tomllib.loads(core.read_bounded_bytes(cfg, 1024 * 1024).decode("utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return out
     if not isinstance(parsed, dict):
         return out
     out["present"] = True
     if isinstance(parsed.get("model"), str):
-        out["model"] = parsed["model"].strip()
+        out["model"] = parsed["model"].strip(" \t")
     if isinstance(parsed.get("model_reasoning_effort"), str):
         out["reasoning_effort"] = parsed["model_reasoning_effort"].strip()
     if isinstance(parsed.get("model_context_window"), int) and not isinstance(parsed.get("model_context_window"), bool):
         out["context_window"] = parsed["model_context_window"]
     if isinstance(parsed.get("model_auto_compact_token_limit"), int) and not isinstance(parsed.get("model_auto_compact_token_limit"), bool):
         out["auto_compact_token_limit"] = parsed["model_auto_compact_token_limit"]
+    raw_windows = parsed.get("windows")
+    if isinstance(raw_windows, dict) and raw_windows.get("sandbox") in ("elevated", "unelevated"):
+        out["windows_sandbox"] = str(raw_windows["sandbox"])
     raw_features = parsed.get("features")
     if isinstance(raw_features, dict):
         out["features"] = {
@@ -759,6 +784,216 @@ def read_codex_config_readonly(codex_home: Path | None = None) -> dict[str, Any]
             if isinstance(k, str) and k.strip() and isinstance(v, bool)
         }
     return out
+
+
+def _read_catalog_db(
+    path: Path, limit: int, reader: Callable[[sqlite3.Connection, set[str]], dict[str, Any]],
+) -> tuple[dict[str, Any], str]:
+    """只发布完整快照，读取失败时不混入上次尝试的部分结果。"""
+    for attempt in range(2):
+        try:
+            if not core.is_safe_local_path(path) or not core.win_fs_path(path).is_file():
+                raise ValueError("数据库路径不安全或已不存在")
+            with core.readonly_sqlite_snapshot(path, max_bytes=limit) as conn:
+                conn.execute("PRAGMA trusted_schema=OFF")
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                return reader(conn, tables), ""
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            if not attempt and isinstance(exc, (sqlite3.DatabaseError, OSError)):
+                time.sleep(0.05)
+                continue
+            return {}, redact_ccswitch_label(f"{type(exc).__name__}: {exc}")[:240]
+    raise AssertionError("数据库读取循环未返回")
+
+
+def _ccswitch_defaults() -> dict[str, Any]:
+    return {
+        "active_card": "",
+        "active_model": "",
+        "effective_model": "",
+        "active_codex_card": "",
+        "active_codex_card_model": "",
+        "active_agy_card": "",
+        "active_agy_card_model": "",
+        "active_agy_card_category": "",
+        "agy_takeover_active": False,
+        "active_cards_by_app": {},
+        "active_card_tuning": {},
+        "cards": [],
+        "cards_by_app": {},
+        "schema_version": None,
+        "mcp_servers": [],
+        "enabled_prompts": [],
+        "prompt_counts_by_app": {},
+        "enabled_skills": [],
+        "skill_count": 0,
+        "proxy_takeover": [],
+        "proxy_configs": {},
+    }
+
+
+def _read_ccswitch_tables(conn: sqlite3.Connection, tables: set[str]) -> dict[str, Any]:
+    data = _ccswitch_defaults()
+    ver_row = conn.execute("PRAGMA user_version").fetchone()
+    if ver_row and isinstance(ver_row[0], int):
+        data["schema_version"] = ver_row[0]
+
+    if "providers" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(providers)")}
+        if {"name", "settings_config"} <= cols:
+            fields = ("name", "settings_config", "id", "app_type", "is_current", "category")
+            select_cols = [c for c in fields if c in cols]
+            q_select = ",".join(core.quote_sqlite_ident(c) for c in select_cols)
+            for row in conn.execute(f"SELECT {q_select} FROM providers"):
+                rec = dict(zip(select_cols, row))
+                prov_id = str(rec.get("id") or "").strip()
+                raw_card_name = str(rec.get("name") or "").strip()
+                if not raw_card_name:
+                    continue
+                card_name = redact_ccswitch_label(raw_card_name, prov_id)
+                app_type = str(rec.get("app_type") or "claude").strip()
+                is_cur = bool(rec.get("is_current"))
+                raw_cfg = rec["settings_config"]
+                card_model = ""
+                card_tuning: dict[str, Any] = {}
+                agy_meta: dict[str, Any] = {}
+                if isinstance(raw_cfg, str) and raw_cfg.strip():
+                    try:
+                        cfg_obj = json.loads(raw_cfg)
+                        if isinstance(cfg_obj, dict):
+                            if app_type == "codex":
+                                card_model = _extract_codex_toml_model(cfg_obj.get("config"))
+                            elif app_type == "agy":
+                                agy_meta = _extract_agy_ccswitch_card(cfg_obj)
+                                card_model = agy_meta["model"]
+                            else:
+                                card_tuning = _extract_claude_tuning(cfg_obj)
+                                card_model = card_tuning["model"]
+                    except (ValueError, RecursionError):
+                        card_model = ""
+                category = str(rec.get("category") or "")
+                entry = {"name": card_name, "model": card_model, "category": category}
+                data["cards_by_app"].setdefault(app_type, []).append({**entry, "active": is_cur})
+                if is_cur:
+                    active_entry = entry
+                    if card_tuning.get("base_url"):
+                        active_entry["base_url"] = _redact_url(card_tuning["base_url"])
+                    if agy_meta.get("model_provider"):
+                        active_entry["model_provider"] = agy_meta["model_provider"]
+                    data["active_cards_by_app"][app_type] = active_entry
+                if is_cur and app_type in ("codex", "agy"):
+                    data[f"active_{app_type}_card"] = card_name
+                    data[f"active_{app_type}_card_model"] = card_model
+                    if app_type == "agy":
+                        data["active_agy_card_category"] = category
+                        if category.strip().lower() not in ("", "official") or agy_meta.get("has_api_override"):
+                            data["agy_takeover_active"] = True
+                elif app_type == "claude":
+                    data["cards"].append({"name": card_name, "model": card_model, "active": is_cur})
+                    if is_cur:
+                        data["active_card"] = card_name
+                        data["active_card_tuning"] = card_tuning
+                        data["active_model"] = card_model
+
+    if "mcp_servers" in tables:
+        mcols = [str(r[1]) for r in conn.execute("PRAGMA table_info(mcp_servers)") if isinstance(r[1], str)]
+        en_mcols = [c for c in mcols if _SQL_ENABLED_COL_RE.fullmatch(c)]
+        sel_mcols = [c for c in ("id", "name", "server_config", *en_mcols) if c in mcols]
+        if "name" in sel_mcols or "id" in sel_mcols:
+            q_mcols = ",".join(core.quote_sqlite_ident(c) for c in sel_mcols)
+            for row in conn.execute(f"SELECT {q_mcols} FROM mcp_servers"):
+                mrec = dict(zip(sel_mcols, row))
+                mid = redact_ccswitch_label(str(mrec.get("id") or ""))
+                mname = redact_ccswitch_label(str(mrec.get("name") or mid))
+                mtype = ""
+                cmd_base = ""
+                raw_sc = mrec.get("server_config")
+                if isinstance(raw_sc, str) and raw_sc.strip():
+                    try:
+                        sc_obj = json.loads(raw_sc)
+                        if isinstance(sc_obj, dict):
+                            mtype = str(sc_obj.get("type") or "").strip()
+                            raw_cmd = str(sc_obj.get("command") or "").strip()
+                            if raw_cmd:
+                                cmd_base = Path(raw_cmd.replace("\\", "/")).name
+                    except (ValueError, RecursionError):
+                        pass
+                enabled_apps = sorted(
+                    c.removeprefix("enabled_") for c in en_mcols if bool(mrec.get(c))
+                )
+                data["mcp_servers"].append({
+                    "id": mid or mname,
+                    "name": mname or mid,
+                    "type": mtype,
+                    "command_name": cmd_base,
+                    "enabled_apps": enabled_apps,
+                })
+
+    if "prompts" in tables:
+        pcols = {r[1] for r in conn.execute("PRAGMA table_info(prompts)")}
+        if {"name", "enabled"}.issubset(pcols):
+            q = (
+                "SELECT app_type, name, enabled FROM prompts"
+                if "app_type" in pcols
+                else "SELECT 'claude', name, enabled FROM prompts"
+            )
+            for app_t, pname, pen in conn.execute(q):
+                app_key = str(app_t or "claude")
+                data["prompt_counts_by_app"][app_key] = data["prompt_counts_by_app"].get(app_key, 0) + 1
+                if pen:
+                    data["enabled_prompts"].append({
+                        "app_type": app_key,
+                        "name": redact_ccswitch_label(str(pname or "")),
+                    })
+
+    if "skills" in tables:
+        scols = [str(r[1]) for r in conn.execute("PRAGMA table_info(skills)") if isinstance(r[1], str)]
+        en_cols = [c for c in scols if _SQL_ENABLED_COL_RE.fullmatch(c)]
+        cnt_row = conn.execute("SELECT COUNT(*) FROM skills").fetchone()
+        data["skill_count"] = int(cnt_row[0]) if cnt_row and isinstance(cnt_row[0], int) else 0
+        if "name" in scols and en_cols:
+            dir_col = "directory" if "directory" in scols else "name"
+            cond = " OR ".join(f"{core.quote_sqlite_ident(c)} != 0" for c in en_cols)
+            sel_scols = ["name", dir_col, *en_cols]
+            q_scols = ",".join(core.quote_sqlite_ident(c) for c in sel_scols)
+            for srow in conn.execute(f"SELECT {q_scols} FROM skills WHERE {cond}"):
+                sname = redact_ccswitch_label(str(srow[0] or ""))
+                sdir = redact_ccswitch_label(str(srow[1] or ""))
+                en_apps = sorted(
+                    c.removeprefix("enabled_") for c, val in zip(en_cols, srow[2:]) if bool(val)
+                )
+                data["enabled_skills"].append({
+                    "name": sname,
+                    "directory": sdir,
+                    "enabled_apps": en_apps,
+                })
+
+    if "proxy_config" in tables:
+        xcols = {r[1] for r in conn.execute("PRAGMA table_info(proxy_config)")}
+        if "app_type" in xcols:
+            sel_xcols = [
+                c
+                for c in ("app_type", "enabled", "proxy_enabled", "live_takeover_active", "auto_failover_enabled")
+                if c in xcols
+            ]
+            q_xcols = ",".join(core.quote_sqlite_ident(c) for c in sel_xcols)
+            for xrow in conn.execute(f"SELECT {q_xcols} FROM proxy_config"):
+                xrec = dict(zip(sel_xcols, xrow))
+                app_t = str(xrec.get("app_type") or "").strip()
+                if not app_t:
+                    continue
+                live_en = bool(xrec.get("live_takeover_active"))
+                data["proxy_configs"][app_t] = {
+                    "enabled": bool(xrec.get("enabled")),
+                    "proxy_enabled": bool(xrec.get("proxy_enabled")),
+                    "live_takeover_active": live_en,
+                    "auto_failover_enabled": bool(xrec.get("auto_failover_enabled")),
+                }
+                if live_en:
+                    data["proxy_takeover"].append(app_t)
+    if "agy" in data["proxy_takeover"]:
+        data["agy_takeover_active"] = True
+    return data
 
 
 def read_ccswitch_readonly(
@@ -770,32 +1005,9 @@ def read_ccswitch_readonly(
     c_home = claude_home or Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
     db = db_path or (Path.home() / ".cc-switch" / "cc-switch.db")
     info: dict[str, Any] = {
-        "settings_model": "",
-        "active_card": "",
-        "active_model": "",
-        "effective_model": "",
-        "active_codex_card": "",
-        "active_codex_card_model": "",
-        "active_agy_card": "",
-        "active_agy_card_model": "",
-        "active_agy_card_category": "",
-        "agy_takeover_active": False,
-        "active_cards_by_app": {},
-        "claude_settings_tuning": {},
-        "active_card_tuning": {},
-        "cards": [],
-        "cards_by_app": {},
-        "db_present": False,
-        "schema_version": None,
-        "read_error": "",
-        "mcp_servers": [],
-        "enabled_prompts": [],
-        "prompt_counts_by_app": {},
-        "enabled_skills": [],
-        "skill_count": 0,
-        "proxy_takeover": [],
-        "proxy_configs": {},
-        "warnings": [],
+        **_ccswitch_defaults(),
+        "settings_model": "", "claude_settings_tuning": {}, "db_present": False,
+        "read_error": "", "warnings": [],
     }
 
     settings_file = c_home / "settings.json"
@@ -806,7 +1018,7 @@ def read_ccswitch_readonly(
                 tuning = _extract_claude_tuning(sdata)
                 info["claude_settings_tuning"] = tuning
                 info["settings_model"] = tuning["model"]
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
 
     if not core.is_safe_local_path(db) or not core.win_fs_path(db).is_file():
@@ -815,249 +1027,9 @@ def read_ccswitch_readonly(
         return info
 
     info["db_present"] = True
-    active_card_model = ""
-    read_error = ""
-    for attempt in range(2):
-        att_schema: int | None = None
-        att_active_card = ""
-        att_active_card_model = ""
-        att_active_card_tuning: dict[str, Any] = {}
-        att_active_codex_card = ""
-        att_active_codex_card_model = ""
-        att_active_agy_card = ""
-        att_active_agy_card_model = ""
-        att_active_agy_card_category = ""
-        att_agy_card_override = False
-        att_active_cards_by_app: dict[str, dict[str, Any]] = {}
-        att_cards: list[dict[str, Any]] = []
-        att_cards_by_app: dict[str, list[dict[str, Any]]] = {}
-        att_mcp_servers: list[dict[str, Any]] = []
-        att_enabled_prompts: list[dict[str, str]] = []
-        att_prompt_counts: dict[str, int] = {}
-        att_enabled_skills: list[dict[str, Any]] = []
-        att_skill_count = 0
-        att_proxy_takeover: list[str] = []
-        att_proxy_configs: dict[str, dict[str, bool]] = {}
-        try:
-            if not core.is_safe_local_path(db) or not core.win_fs_path(db).is_file():
-                raise ValueError("CC Switch 数据库路径不安全或已不存在")
-            with core.readonly_sqlite_snapshot(db, max_bytes=max_bytes) as conn:
-                conn.execute("PRAGMA trusted_schema=OFF")
-                ver_row = conn.execute("PRAGMA user_version").fetchone()
-                if ver_row and isinstance(ver_row[0], int):
-                    att_schema = ver_row[0]
-                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-
-                if "providers" in tables:
-                    cols = {r[1] for r in conn.execute("PRAGMA table_info(providers)")}
-                    id_col = "id" if "id" in cols else None
-                    name_col = "name" if "name" in cols else None
-                    app_col = "app_type" if "app_type" in cols else None
-                    cur_col = "is_current" if "is_current" in cols else None
-                    cfg_col = "settings_config" if "settings_config" in cols else None
-                    cat_col = "category" if "category" in cols else None
-                    if name_col and cfg_col:
-                        select_cols = [name_col, cfg_col]
-                        if id_col:
-                            select_cols.append(id_col)
-                        if app_col:
-                            select_cols.append(app_col)
-                        if cur_col:
-                            select_cols.append(cur_col)
-                        if cat_col:
-                            select_cols.append(cat_col)
-                        q_select = ",".join(core.quote_sqlite_ident(c) for c in select_cols)
-                        for row in conn.execute(f"SELECT {q_select} FROM providers"):
-                            rec = dict(zip(select_cols, row))
-                            prov_id = str(rec.get(id_col) or "").strip() if id_col else ""
-                            raw_card_name = str(rec.get(name_col) or "").strip()
-                            if not raw_card_name:
-                                continue
-                            card_name = redact_ccswitch_label(raw_card_name, prov_id)
-                            app_type = str(rec.get(app_col) or "claude").strip() if app_col else "claude"
-                            is_cur = bool(rec.get(cur_col)) if cur_col else False
-                            raw_cfg = rec.get(cfg_col)
-                            card_model = ""
-                            card_tuning: dict[str, Any] = {}
-                            agy_meta: dict[str, Any] = {}
-                            if isinstance(raw_cfg, str) and raw_cfg.strip():
-                                try:
-                                    cfg_obj = json.loads(raw_cfg)
-                                    if isinstance(cfg_obj, dict):
-                                        if app_type == "codex":
-                                            card_model = _extract_codex_toml_model(cfg_obj.get("config"))
-                                        elif app_type == "agy":
-                                            agy_meta = _extract_agy_ccswitch_card(cfg_obj)
-                                            card_model = agy_meta["model"]
-                                        else:
-                                            card_tuning = _extract_claude_tuning(cfg_obj)
-                                            card_model = card_tuning["model"]
-                                except ValueError:
-                                    pass
-                            category = str(rec.get(cat_col) or "") if cat_col else ""
-                            entry = {
-                                "name": card_name,
-                                "model": card_model,
-                                "active": is_cur,
-                                "category": category,
-                            }
-                            att_cards_by_app.setdefault(app_type, []).append(entry)
-                            if is_cur:
-                                active_entry: dict[str, Any] = {
-                                    "name": card_name,
-                                    "model": card_model,
-                                    "category": category,
-                                }
-                                if card_tuning.get("base_url"):
-                                    active_entry["base_url"] = _redact_url(card_tuning["base_url"])
-                                if agy_meta.get("model_provider"):
-                                    active_entry["model_provider"] = agy_meta["model_provider"]
-                                att_active_cards_by_app[app_type] = active_entry
-                            if app_type == "codex" and is_cur:
-                                att_active_codex_card = card_name
-                                att_active_codex_card_model = card_model
-                            elif app_type == "agy" and is_cur:
-                                att_active_agy_card = card_name
-                                att_active_agy_card_model = card_model
-                                att_active_agy_card_category = category
-                                if category.strip().lower() not in ("", "official") or agy_meta.get("has_api_override"):
-                                    att_agy_card_override = True
-                            elif app_type == "claude":
-                                att_cards.append({"name": card_name, "model": card_model, "active": is_cur})
-                                if is_cur:
-                                    att_active_card = card_name
-                                    if card_tuning:
-                                        att_active_card_tuning = card_tuning
-                                    if card_model:
-                                        att_active_card_model = card_model
-
-                if "mcp_servers" in tables:
-                    mcols = [str(r[1]) for r in conn.execute("PRAGMA table_info(mcp_servers)") if isinstance(r[1], str)]
-                    en_mcols = [c for c in mcols if _SQL_ENABLED_COL_RE.fullmatch(c)]
-                    sel_mcols = [c for c in ("id", "name", "server_config", *en_mcols) if c in mcols]
-                    if "name" in sel_mcols or "id" in sel_mcols:
-                        q_mcols = ",".join(core.quote_sqlite_ident(c) for c in sel_mcols)
-                        for row in conn.execute(f"SELECT {q_mcols} FROM mcp_servers"):
-                            mrec = dict(zip(sel_mcols, row))
-                            mid = redact_ccswitch_label(str(mrec.get("id") or ""))
-                            mname = redact_ccswitch_label(str(mrec.get("name") or mid))
-                            mtype = ""
-                            cmd_base = ""
-                            raw_sc = mrec.get("server_config")
-                            if isinstance(raw_sc, str) and raw_sc.strip():
-                                try:
-                                    sc_obj = json.loads(raw_sc)
-                                    if isinstance(sc_obj, dict):
-                                        mtype = str(sc_obj.get("type") or "").strip()
-                                        raw_cmd = str(sc_obj.get("command") or "").strip()
-                                        if raw_cmd:
-                                            cmd_base = Path(raw_cmd.replace("\\", "/")).name
-                                except ValueError:
-                                    pass
-                            enabled_apps = sorted(
-                                c.removeprefix("enabled_") for c in en_mcols if bool(mrec.get(c))
-                            )
-                            att_mcp_servers.append({
-                                "id": mid or mname,
-                                "name": mname or mid,
-                                "type": mtype,
-                                "command_name": cmd_base,
-                                "enabled_apps": enabled_apps,
-                            })
-
-                if "prompts" in tables:
-                    pcols = {r[1] for r in conn.execute("PRAGMA table_info(prompts)")}
-                    if {"name", "enabled"}.issubset(pcols):
-                        q = (
-                            "SELECT app_type, name, enabled FROM prompts"
-                            if "app_type" in pcols
-                            else "SELECT 'claude', name, enabled FROM prompts"
-                        )
-                        for app_t, pname, pen in conn.execute(q):
-                            app_key = str(app_t or "claude")
-                            att_prompt_counts[app_key] = att_prompt_counts.get(app_key, 0) + 1
-                            if pen:
-                                att_enabled_prompts.append({
-                                    "app_type": app_key,
-                                    "name": redact_ccswitch_label(str(pname or "")),
-                                })
-
-                if "skills" in tables:
-                    scols = [str(r[1]) for r in conn.execute("PRAGMA table_info(skills)") if isinstance(r[1], str)]
-                    en_cols = [c for c in scols if _SQL_ENABLED_COL_RE.fullmatch(c)]
-                    cnt_row = conn.execute("SELECT COUNT(*) FROM skills").fetchone()
-                    att_skill_count = int(cnt_row[0]) if cnt_row and isinstance(cnt_row[0], int) else 0
-                    if "name" in scols and en_cols:
-                        dir_col = "directory" if "directory" in scols else "name"
-                        cond = " OR ".join(f"{core.quote_sqlite_ident(c)} != 0" for c in en_cols)
-                        sel_scols = ["name", dir_col, *en_cols]
-                        q_scols = ",".join(core.quote_sqlite_ident(c) for c in sel_scols)
-                        for srow in conn.execute(f"SELECT {q_scols} FROM skills WHERE {cond}"):
-                            sname = redact_ccswitch_label(str(srow[0] or ""))
-                            sdir = redact_ccswitch_label(str(srow[1] or ""))
-                            en_apps = sorted(
-                                c.removeprefix("enabled_") for c, val in zip(en_cols, srow[2:]) if bool(val)
-                            )
-                            att_enabled_skills.append({
-                                "name": sname,
-                                "directory": sdir,
-                                "enabled_apps": en_apps,
-                            })
-
-                if "proxy_config" in tables:
-                    xcols = {r[1] for r in conn.execute("PRAGMA table_info(proxy_config)")}
-                    if "app_type" in xcols:
-                        sel_xcols = [
-                            c
-                            for c in ("app_type", "enabled", "proxy_enabled", "live_takeover_active", "auto_failover_enabled")
-                            if c in xcols
-                        ]
-                        q_xcols = ",".join(core.quote_sqlite_ident(c) for c in sel_xcols)
-                        for xrow in conn.execute(f"SELECT {q_xcols} FROM proxy_config"):
-                            xrec = dict(zip(sel_xcols, xrow))
-                            app_t = str(xrec.get("app_type") or "").strip()
-                            if not app_t:
-                                continue
-                            live_en = bool(xrec.get("live_takeover_active"))
-                            att_proxy_configs[app_t] = {
-                                "enabled": bool(xrec.get("enabled")),
-                                "proxy_enabled": bool(xrec.get("proxy_enabled")),
-                                "live_takeover_active": live_en,
-                                "auto_failover_enabled": bool(xrec.get("auto_failover_enabled")),
-                            }
-                            if live_en:
-                                att_proxy_takeover.append(app_t)
-            info["schema_version"] = att_schema
-            info["active_card"] = att_active_card
-            active_card_model = att_active_card_model
-            info["active_card_tuning"] = att_active_card_tuning
-            info["active_codex_card"] = att_active_codex_card
-            info["active_codex_card_model"] = att_active_codex_card_model
-            info["active_agy_card"] = att_active_agy_card
-            info["active_agy_card_model"] = att_active_agy_card_model
-            info["active_agy_card_category"] = att_active_agy_card_category
-            info["agy_takeover_active"] = ("agy" in att_proxy_takeover) or att_agy_card_override
-            info["active_cards_by_app"] = att_active_cards_by_app
-            info["cards"] = att_cards
-            info["cards_by_app"] = att_cards_by_app
-            info["mcp_servers"] = att_mcp_servers
-            info["enabled_prompts"] = att_enabled_prompts
-            info["prompt_counts_by_app"] = att_prompt_counts
-            info["enabled_skills"] = att_enabled_skills
-            info["skill_count"] = att_skill_count
-            info["proxy_takeover"] = att_proxy_takeover
-            info["proxy_configs"] = att_proxy_configs
-            read_error = ""
-            break
-        except (sqlite3.DatabaseError, OSError) as exc:
-            read_error = _CC_EMAIL_RE.sub("<EMAIL>", _CC_SECRET_RE.sub("<REDACTED_KEY>", f"{type(exc).__name__}: {exc}"))[:240]
-            if attempt == 0:
-                time.sleep(0.05)
-                continue
-        except (sqlite3.Error, ValueError) as exc:
-            read_error = _CC_EMAIL_RE.sub("<EMAIL>", _CC_SECRET_RE.sub("<REDACTED_KEY>", f"{type(exc).__name__}: {exc}"))[:240]
-            break
-
+    snapshot, read_error = _read_catalog_db(db, max_bytes, _read_ccswitch_tables)
+    info.update(snapshot)
+    active_card_model = info["active_model"]
     info["read_error"] = read_error
     if read_error:
         info["warnings"].append({
@@ -1117,7 +1089,7 @@ def probe_dsh_profile_readonly(dsh_home: Path | None = None) -> dict[str, str]:
             continue
         try:
             text = core.read_bounded_bytes(patch_file, 256 * 1024).decode("utf-8-sig", errors="replace")
-        except OSError:
+        except (ValueError, OSError):
             continue
         in_block = False
         in_config = False
@@ -1157,7 +1129,10 @@ def probe_dsh_profile_readonly(dsh_home: Path | None = None) -> dict[str, str]:
                 m_kv = re.match(r"^(provider|model|reasoningEffort)\s*:\s*(.+?)\s*$", stripped)
                 if m_kv:
                     key = m_kv.group(1)
-                    val = re.sub(r"\s+#.*$", "", m_kv.group(2)).strip().strip("\"'")
+                    raw_val = re.sub(r"\s+#.*$", "", m_kv.group(2)).strip()
+                    if raw_val.startswith("#") or raw_val.lower() in ("null", "~"):
+                        continue
+                    val = raw_val.strip("\"'")
                     if val and not val.startswith("!!"):
                         found[key] = val
         if in_block and not block_disabled and (found.get("provider") or found.get("model")):
@@ -1239,12 +1214,13 @@ def probe_agy_auth_dual_state_readonly(
     win_oauth, win_byok = _probe_windows_cmdkey_targets() if use_win_cred else (False, False)
 
     oauth_files = (
-        gem / "antigravity-unified-session",
         gem / "oauth_creds.json",
         gem / "jetski-standalone-oauth-token",
         xdg_cfg / "antigravity" / "credential-user-scope",
     )
-    file_oauth = any(_nonempty_safe_file(p, min_bytes=1) for p in oauth_files)
+    file_oauth = _nonempty_safe_file(gem / "antigravity-unified-session", min_bytes=0) or any(
+        _nonempty_safe_file(p) for p in oauth_files
+    )
     account_oauth_present = bool(win_oauth or file_oauth)
 
     api_override_sources: list[str] = []
@@ -1268,7 +1244,7 @@ def probe_agy_auth_dual_state_readonly(
                     cli_settings_model = raw_m.strip()
                 cli_settings_provider = str(sdata.get("modelProvider") or "").strip()
                 cli_custom_models = bool(sdata.get("customModelsConfig"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
     if cli_settings_provider.casefold() == "gemini":
         api_override_sources.append("cli_settings_gemini_provider")
@@ -1399,7 +1375,7 @@ def read_opencode_config_readonly(
         return out
     try:
         parsed = json.loads(core.read_bounded_bytes(cfg_file, 2 * 1024 * 1024).decode("utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return out
     if not isinstance(parsed, dict):
         return out
@@ -1451,11 +1427,10 @@ def read_opencode_config_readonly(
             has_inline_key = bool(
                 str(pval.get("apiKey") or pval.get("api_key") or opts.get("apiKey") or opts.get("api_key") or "").strip()
             )
-            env_vars = [
-                str(ev).strip()
-                for ev in (pval.get("env") or [])
-                if isinstance(ev, str) and ev.strip()
-            ]
+            env = pval.get("env")
+            if isinstance(env, str):
+                env = [env]
+            env_vars = [v.strip() for v in env if isinstance(v, str) and v.strip()] if isinstance(env, list) else []
             models_safe: dict[str, dict[str, Any]] = {}
             raw_models = pval.get("models")
             if isinstance(raw_models, dict):
@@ -1498,16 +1473,21 @@ def read_opencode_config_readonly(
 
 
 def is_opencode_provider_ready(provider: str, auth_info: dict[str, Any]) -> bool:
-    """判断 OpenCode 指定供应商在当前凭据快照中是否已就绪（兼容 google-ai-plan 与 google 别名，拒绝空供应商回退）。"""
+    """google 的 API Key 与 google-ai-plan 的 OAuth 授权分别核对。"""
     pid = (provider or "").strip().lower()
-    if not pid:
+    return bool(pid) and any(pid == str(p).strip().lower() for p in (auth_info.get("ready_providers") or ()))
+
+
+def _credential_present(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if not isinstance(value, dict) or value.get("disabled") is True or value.get("active") is False:
         return False
-    ready_set = {str(p).strip().lower() for p in (auth_info.get("ready_providers") or []) if str(p).strip()}
-    if pid in ready_set:
-        return True
-    if pid == "google-ai-plan" and "google" in ready_set:
-        return True
-    return False
+    return any(
+        isinstance(v, str) and v.strip()
+        for k, v in value.items()
+        if k in ("key", "apiKey", "api_key", "token", "access", "refresh", "access_token", "refresh_token", "secret", "value")
+    )
 
 
 def _probe_opencode_auth_json_files(
@@ -1542,7 +1522,7 @@ def _probe_opencode_auth_json_files(
             continue
         try:
             raw_obj = json.loads(core.read_bounded_bytes(ap, 2 * 1024 * 1024).decode("utf-8-sig"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(raw_obj, dict):
             continue
@@ -1558,22 +1538,50 @@ def _probe_opencode_auth_json_files(
                 pid = raw_pid.strip().lower()
                 if not pid:
                     continue
-                if isinstance(pval, str) and pval.strip():
-                    discovered.append((pid, "auth_json"))
-                elif isinstance(pval, dict) and pval:
-                    if pval.get("disabled") is True or pval.get("active") is False:
-                        continue
-                    has_nonempty = any(
-                        (isinstance(v, str) and bool(v.strip())) or (isinstance(v, (dict, list)) and bool(v))
-                        for k, v in pval.items()
-                        if k not in ("disabled", "active")
-                    )
-                    if not has_nonempty:
-                        continue
-                    rt = str(pval.get("type") or "").strip().lower()
+                if _credential_present(pval):
+                    rt = str(pval.get("type") or "").strip().lower() if isinstance(pval, dict) else ""
                     tag = f"auth_json:{rt}" if _OPENCODE_SAFE_CRED_TYPE_RE.fullmatch(rt) else "auth_json"
                     discovered.append((pid, tag))
     return found_file, discovered
+
+
+def _read_opencode_credentials(conn: sqlite3.Connection, tables: set[str]) -> dict[str, Any]:
+    if "credential" not in tables:
+        return {}
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(credential)")}
+    if "integration_id" not in cols:
+        return {}
+    selected = [k for k in ("integration_id", "active", "value") if k in cols]
+    fields = ",".join(core.quote_sqlite_ident(c) for c in selected)
+    creds: dict[str, Any] = {}
+    ready = []
+    for row in conn.execute(f"SELECT {fields} FROM credential"):
+        rec = dict(zip(selected, row))
+        pid = str(rec["integration_id"] or "").strip().lower()
+        if not pid:
+            continue
+        cred_type = ""
+        raw = rec.get("value")
+        obj = raw
+        if isinstance(raw, str) and raw.strip().startswith("{"):
+            try:
+                obj = json.loads(raw)
+            except (ValueError, RecursionError):
+                obj = None
+            if isinstance(obj, dict):
+                tag = str(obj.get("type") or "").strip().lower()
+                if _OPENCODE_SAFE_CRED_TYPE_RE.fullmatch(tag):
+                    cred_type = tag
+        bucket = creds.setdefault(pid, {"active_count": 0, "total_count": 0, "types": set()})
+        bucket["total_count"] += 1
+        if cred_type:
+            bucket["types"].add(cred_type)
+        if rec.get("active", True) and _credential_present(obj):
+            bucket["active_count"] += 1
+            ready.append((pid, f"db:{cred_type}" if cred_type else "db"))
+    for bucket in creds.values():
+        bucket["types"] = sorted(bucket["types"])
+    return {"credentials": dict(sorted(creds.items())), "ready": ready}
 
 
 def probe_opencode_auth_readonly(
@@ -1602,71 +1610,10 @@ def probe_opencode_auth_readonly(
 
     if core.is_safe_local_path(db_path) and core.win_fs_path(db_path).is_file():
         db_present = True
-        for attempt in range(2):
-            att_creds: dict[str, dict[str, Any]] = {}
-            att_ready: list[tuple[str, str]] = []
-            try:
-                with core.readonly_sqlite_snapshot(db_path, max_bytes=_MAX_CCSWITCH_DB_BYTES) as conn:
-                    conn.execute("PRAGMA trusted_schema=OFF")
-                    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                    if "credential" in tables:
-                        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(credential)") if isinstance(r[1], str)}
-                        if "integration_id" in cols:
-                            sel_cols = ["integration_id"]
-                            has_active = "active" in cols
-                            has_value = "value" in cols
-                            if has_active:
-                                sel_cols.append("active")
-                            if has_value:
-                                sel_cols.append("value")
-                            q_sel = ",".join(core.quote_sqlite_ident(c) for c in sel_cols)
-                            for row in conn.execute(f"SELECT {q_sel} FROM credential"):
-                                rec = dict(zip(sel_cols, row))
-                                raw_iid = str(rec.get("integration_id") or "").strip().lower()
-                                if not raw_iid:
-                                    continue
-                                is_active = bool(rec.get("active")) if has_active else True
-                                cred_type = ""
-                                raw_val = rec.get("value")
-                                if has_value and isinstance(raw_val, str) and raw_val.strip().startswith("{"):
-                                    try:
-                                        vobj = json.loads(raw_val)
-                                        if isinstance(vobj, dict):
-                                            rt = str(vobj.get("type") or "").strip().lower()
-                                            if _OPENCODE_SAFE_CRED_TYPE_RE.fullmatch(rt):
-                                                cred_type = rt
-                                    except ValueError:
-                                        pass
-                                bucket = att_creds.setdefault(
-                                    raw_iid,
-                                    {"active_count": 0, "total_count": 0, "types": set()},
-                                )
-                                bucket["total_count"] += 1
-                                if cred_type:
-                                    bucket["types"].add(cred_type)
-                                if is_active:
-                                    bucket["active_count"] += 1
-                                    att_ready.append((raw_iid, f"db:{cred_type}" if cred_type else "db"))
-                db_credentials = {
-                    pid: {
-                        "active_count": meta["active_count"],
-                        "total_count": meta["total_count"],
-                        "types": sorted(meta["types"]),
-                    }
-                    for pid, meta in sorted(att_creds.items())
-                }
-                for pid, src in att_ready:
-                    _mark_ready(pid, src)
-                read_error = ""
-                break
-            except (sqlite3.DatabaseError, OSError) as exc:
-                read_error = _CC_EMAIL_RE.sub("<EMAIL>", _CC_SECRET_RE.sub("<REDACTED_KEY>", f"{type(exc).__name__}: {exc}"))[:240]
-                if attempt == 0:
-                    time.sleep(0.05)
-                    continue
-            except (sqlite3.Error, ValueError) as exc:
-                read_error = _CC_EMAIL_RE.sub("<EMAIL>", _CC_SECRET_RE.sub("<REDACTED_KEY>", f"{type(exc).__name__}: {exc}"))[:240]
-                break
+        snapshot, read_error = _read_catalog_db(db_path, _MAX_CCSWITCH_DB_BYTES, _read_opencode_credentials)
+        db_credentials = snapshot.get("credentials", {})
+        for pid, src in snapshot.get("ready", ()):
+            _mark_ready(pid, src)
 
     auth_json_present, auth_json_entries = _probe_opencode_auth_json_files(data_dir=data_dir, home=home)
     for pid, src in auth_json_entries:
@@ -1755,7 +1702,7 @@ def probe_auth_readiness(
         ready = bool(
             os.environ.get("ANTHROPIC_API_KEY")
             or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-            or cc["active_model"]
+            or cc.get("active_model")
             or _nonempty_safe_file(claude_home / "settings.json", min_bytes=1)
         )
         safe_card = redact_ccswitch_label(str(cc.get("active_card") or ""))
@@ -1799,7 +1746,7 @@ def default_profile_path() -> Path:
     here = Path(__file__).resolve()
     candidates = [
         here.parent.parent / "fleet_profile.json",
-        here.parents[2] / "template" / "skills" / "cae-interop" / "fleet_profile.json",
+        here.parent.parent.parent / "template" / "skills" / "cae-interop" / "fleet_profile.json",
     ]
     for cand in candidates:
         if cand.is_file():
@@ -1820,10 +1767,14 @@ def model_supports_client(meta: Any, canon: str) -> bool:
     return False
 
 
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _profile_models_map(profile: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """统一读取 Schema v2 model_families 与旧版 subscription_matrix.models。"""
     out: dict[str, dict[str, Any]] = {}
-    v1_models = (profile.get("subscription_matrix") or {}).get("models")
+    v1_models = _mapping(profile.get("subscription_matrix")).get("models")
     if isinstance(v1_models, dict):
         for k, v in v1_models.items():
             if isinstance(k, str) and k.strip() and isinstance(v, dict):
@@ -1839,42 +1790,88 @@ def _profile_models_map(profile: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def _client_selection_rules(profile: dict[str, Any], canon: str) -> dict[str, Any]:
     """统一读取 Schema v2 selection_policy.clients.<canon> 与旧版 client_catalog_rules.<canon>。"""
-    v1_rules = ((profile.get("client_catalog_rules") or {}).get(canon)) or {}
-    v2_rules = (((profile.get("selection_policy") or {}).get("clients") or {}).get(canon)) or {}
-    if isinstance(v1_rules, dict) and isinstance(v2_rules, dict):
-        return core.deep_merge_dict(v1_rules, v2_rules)
-    return dict(v2_rules if isinstance(v2_rules, dict) else (v1_rules if isinstance(v1_rules, dict) else {}))
+    legacy = _mapping(profile.get("client_catalog_rules")).get(canon)
+    clients = _mapping(profile.get("selection_policy")).get("clients")
+    return core.deep_merge_dict(_mapping(legacy), _mapping(_mapping(clients).get(canon)))
 
 
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|off|low|medium|high|xhigh|max)$", re.I)
-_CLAUDE_CROSS_VENDOR_PREFIXES: tuple[str, ...] = ("k3", "kimi", "claude-", "gpt-", "gemini-")
+_CLAUDE_CROSS_VENDOR_PREFIXES: tuple[str, ...] = ("k3", "kimi", "deepseek", "claude-", "gpt-", "gemini-")
+
+
+def _codex_models_cache(codex_home: Path | None) -> tuple[str, dict[str, dict[str, Any]]]:
+    home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    path = home / "models_cache.json"
+    if not core.is_safe_local_path(path) or not core.win_fs_path(path).is_file():
+        return "", {}
+    try:
+        data = json.loads(core.read_bounded_bytes(path, 4 * 1024 * 1024).decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return "", {}
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+        return "", {}
+    return str(data.get("client_version") or ""), {
+        item["slug"].strip().casefold(): item
+        for item in data["models"]
+        if isinstance(item, dict) and isinstance(item.get("slug"), str) and item["slug"].strip()
+    }
+
+
+def _codex_net_window(
+    meta: dict[str, Any], default_win: int, codex_cfg: dict[str, Any], cached: dict[str, Any],
+) -> int:
+    base_win = (
+        meta.get("effective_net_window_tokens")
+        or meta.get("catalog_default_context_window")
+        or cached.get("context_window")
+        or default_win
+    )
+    if type(base_win) is not int or base_win <= 0:
+        base_win = default_win
+    max_win = (
+        meta.get("expanded_net_window_tokens")
+        or meta.get("max_context_window")
+        or cached.get("max_context_window")
+        or cached.get("context_window")
+        or base_win
+    )
+    if type(max_win) is not int or max_win <= 0:
+        max_win = base_win
+    base_win = min(base_win, max_win)
+    cfg_win = codex_cfg.get("context_window")
+    raw_win = min(cfg_win, max_win) if type(cfg_win) is int and cfg_win > 0 else base_win
+    for source in (cached, meta):
+        pct = source.get("effective_context_window_percent")
+        if type(pct) is int and 1 <= pct <= 100:
+            return raw_win * pct // 100
+    return raw_win * 95 // 100
+
+
+def _default_net_window(prof: dict[str, Any], c: str) -> int:
+    clients_meta = prof.get("clients") if isinstance(prof.get("clients"), dict) else {}
+    c_meta = clients_meta.get(c) if isinstance(clients_meta.get(c), dict) else {}
+    win = c_meta.get("default_net_window_tokens")
+    if type(win) is int and win > 0:
+        return win
+    return {"agy": 512_000, "codex": 272_000, "claude": 200_000, "dsh": 1_048_576, "opencode": 272_000}[c]
 
 
 def resolve_effective_net_window(
-    canon: str,
+    client: str,
     model: str = "",
     *,
     profile: dict[str, Any] | None = None,
     profile_path: Path | None = None,
     codex_home: Path | None = None,
+    ignore_user_config: bool = False,
 ) -> int:
     """解析目标客户端与模型在当前环境下的有效净上下文窗口 Token 数（供双约束分片预算计算）。"""
-    c = canonical_target(canon)
+    c = canonical_target(client)
     prof = profile
     if prof is None:
         ppath = profile_path or default_profile_path()
         prof = core.load_profile_with_local(ppath) if core.win_fs_path(ppath).is_file() else {}
-    clients_meta = prof.get("clients") if isinstance(prof.get("clients"), dict) else {}
-    c_meta = clients_meta.get(c) if isinstance(clients_meta.get(c), dict) else {}
-    default_win = {
-        "agy": 512_000,
-        "codex": 272_000,
-        "claude": 200_000,
-        "dsh": 1_048_576,
-        "opencode": 272_000,
-    }[c]
-    if type(c_meta.get("default_net_window_tokens")) is int and c_meta["default_net_window_tokens"] > 0:
-        default_win = int(c_meta["default_net_window_tokens"])
+    default_win = _default_net_window(prof, c)
 
     raw_base = (model or "").split("#", 1)[0].strip()
     low_base = raw_base.casefold()
@@ -1887,31 +1884,29 @@ def resolve_effective_net_window(
         fam_key = _AGY_EFFORT_SUFFIX_RE.sub("", fam_key)
     meta = by_lower.get(low_base) or by_lower.get(fam_key) or {}
 
+    model_win = next((v for v in (meta.get("effective_net_window_tokens"), meta.get("context_window"))
+                      if type(v) is int and v > 0), None)
     if c == "claude":
         if "[1m]" in low_base:
-            return int(meta.get("effective_net_window_tokens") or meta.get("context_window") or 1_048_576)
+            return model_win or 1_048_576
         untagged = meta.get("claude_untagged_net_window_tokens")
         return int(untagged) if (type(untagged) is int and untagged > 0) else 200_000
 
     if c == "codex":
-        codex_cfg = read_codex_config_readonly(codex_home)
-        cfg_win = codex_cfg.get("context_window")
-        if type(cfg_win) is int and cfg_win > 0:
-            return cfg_win
-        cat_def = meta.get("effective_net_window_tokens") or meta.get("catalog_default_context_window")
-        return int(cat_def) if (type(cat_def) is int and cat_def > 0) else default_win
+        codex_cfg = {} if ignore_user_config else read_codex_config_readonly(codex_home)
+        _, cached_models = _codex_models_cache(codex_home)
+        return _codex_net_window(meta, default_win, codex_cfg, cached_models.get(low_base, {}))
 
     if c == "opencode":
         if low_base.endswith("-free") or low_base.startswith("opencode/"):
-            return int(meta.get("effective_net_window_tokens") or meta.get("context_window") or 200_000)
+            return model_win or 200_000
         oc_win = meta.get("opencode_net_window_tokens") or meta.get("input_window") or meta.get("effective_net_window_tokens") or meta.get("context_window")
         return int(oc_win) if (type(oc_win) is int and oc_win > 0) else default_win
 
     if c == "agy" and ("claude-" in low_base or "opus" in low_base or "sonnet" in low_base):
-        return 200_000
+        default_win = 200_000
 
-    win_val = meta.get("effective_net_window_tokens") or meta.get("context_window")
-    return int(win_val) if (type(win_val) is int and win_val > 0) else default_win
+    return model_win or default_win
 
 
 def _detect_claude_provider_family(cc: dict[str, Any], router_card_name: str = "PrimaryRouter") -> str:
@@ -1984,6 +1979,12 @@ def _build_client_catalog(
     models: dict[str, dict[str, Any]] = {}
     cache_client_ver = ""
 
+    if canon == "codex":
+        # 每次构建目录只读一次模型缓存和用户配置，保持所有模型的窗口口径一致。
+        cache_client_ver, cached_models = _codex_models_cache(None)
+        codex_cfg = read_codex_config_readonly()
+        codex_default = _default_net_window(profile, canon)
+
     matrix = _profile_models_map(profile)
     rules = _client_selection_rules(profile, canon)
     blocked_tokens = tuple(
@@ -2019,7 +2020,22 @@ def _build_client_catalog(
             return False
         return is_opencode_provider_ready(prov.strip().lower(), oc_auth)
 
+    builtins = rules.get("builtin_models")
+    if not isinstance(builtins, list):
+        builtins = []
+    disabled = {
+        str(bm.get("slug") or "").strip().casefold()
+        for bm in builtins
+        if isinstance(bm, dict) and (bm.get("enabled") is False or bm.get("auto_selectable") is False)
+    }
+
     def _classify_auto_selectability(slug_text: str, meta: dict[str, Any] | None) -> tuple[bool, str]:
+        try:
+            validate_model_name(slug_text)
+        except ValueError:
+            return False, "invalid_model_name"
+        if slug_text.strip().casefold() in disabled:
+            return False, "disabled_in_profile"
         if isinstance(meta, dict) and (meta.get("enabled") is False or meta.get("auto_selectable") is False):
             hit_bt = _match_blocked_auto_token(slug_text, blocked_tokens)
             return False, f"blocked_auto_token:{hit_bt}" if hit_bt else "disabled_in_profile"
@@ -2062,8 +2078,11 @@ def _build_client_catalog(
         else:
             fam_key = key
         m_meta = matrix_by_key.get(key) or matrix_by_key.get(fam_key)
-        auto_ok, filter_reason = _classify_auto_selectability(s, m_meta)
-        net_win = resolve_effective_net_window(canon, s, profile=profile)
+        auto_ok, filter_reason = _classify_auto_selectability(slug, m_meta)
+        if canon == "codex":
+            net_win = _codex_net_window(m_meta or {}, codex_default, codex_cfg, cached_models.get(key, {}))
+        else:
+            net_win = resolve_effective_net_window(canon, s, profile=profile)
         row = models.setdefault(
             key,
             {
@@ -2076,7 +2095,9 @@ def _build_client_catalog(
                 "effective_net_window_tokens": net_win,
             },
         )
-        if source in ("live_cli", "local_catalog") or row["source"] == "profile":
+        if source == "live_cli" or row["source"] == "profile" or (
+            source == "local_catalog" and row["source"] != "live_cli"
+        ):
             row["slug"] = s
             row["source"] = source
             if display:
@@ -2126,7 +2147,7 @@ def _build_client_catalog(
             levels=list(meta.get("supported_efforts") or []),
         )
 
-    for bm in rules.get("builtin_models", []):
+    for bm in builtins:
         if isinstance(bm, dict) and bm.get("slug"):
             bslug = str(bm["slug"]).strip()
             bmeta = matrix_by_key.get(bslug.casefold())
@@ -2140,7 +2161,7 @@ def _build_client_catalog(
 
     live_probed_ok = False
     live_cli_slugs: list[str] = []
-    if probe_live_cli and canon in ("agy", "opencode"):
+    if probe_live_cli and canon in ("agy", "codex", "opencode"):
         binfo = binary_info if isinstance(binary_info, dict) else resolve_client_binary(canon)
         if binfo.get("installed") and binfo.get("path"):
             ok_live, live_items = probe_live_cli_models(canon, str(binfo["path"]))
@@ -2151,31 +2172,19 @@ def _build_client_catalog(
                     register(item["slug"], "live_cli", display=item["display"])
 
     if canon == "codex":
-        codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
-        cache = codex_home / "models_cache.json"
-        if core.is_safe_local_path(cache) and core.win_fs_path(cache).is_file():
-            try:
-                data = json.loads(core.read_bounded_bytes(cache, 4 * 1024 * 1024).decode("utf-8-sig"))
-                if isinstance(data, dict):
-                    cache_client_ver = str(data.get("client_version") or "")
-                    for item in data.get("models") or []:
-                        if isinstance(item, dict) and item.get("slug") and item.get("visibility", "list") != "hide":
-                            effs = [
-                                str(lv.get("effort") if isinstance(lv, dict) else lv).lower()
-                                for lv in (item.get("supported_reasoning_levels") or item.get("supported_efforts") or [])
-                            ]
-                            register(
-                                str(item["slug"]),
-                                "local_catalog",
-                                display=str(item.get("display_name") or ""),
-                                levels=effs,
-                                context_window=item.get("context_window"),
-                                max_context_window=item.get("max_context_window"),
-                                effective_context_window_percent=item.get("effective_context_window_percent"),
-                            )
-            except (OSError, ValueError):
-                pass
-        codex_cfg = read_codex_config_readonly(codex_home)
+        for item in cached_models.values():
+            if item.get("visibility", "list") == "hide":
+                continue
+            levels = item.get("supported_reasoning_levels") or item.get("supported_efforts")
+            effs = [
+                str(lv.get("effort") if isinstance(lv, dict) else lv).lower()
+                for lv in (levels if isinstance(levels, list) else [])
+            ]
+            register(
+                item["slug"], "local_catalog", display=str(item.get("display_name") or ""), levels=effs,
+                context_window=item.get("context_window"), max_context_window=item.get("max_context_window"),
+                effective_context_window_percent=item.get("effective_context_window_percent"),
+            )
         raw_codex_eff = str(codex_cfg.get("reasoning_effort") or "").strip().lower()
         cfg_eff = raw_codex_eff if raw_codex_eff in ALL_EFFORTS else ""
         if codex_cfg["model"]:
@@ -2211,11 +2220,11 @@ def _build_client_catalog(
                                 levels=effs or None,
                             )
                         break
-                except (OSError, ValueError):
+                except (OSError, ValueError, RecursionError):
                     pass
 
     elif canon == "claude":
-        cc = claude_cc or read_ccswitch_readonly()
+        cc = {**_ccswitch_defaults(), "settings_model": "", **(claude_cc or {})}
         eff_model = cc.get("effective_model") or cc["active_model"]
         if eff_model and _claude_model_matches_family(eff_model, matrix_by_key.get(eff_model.casefold()), claude_family):
             active_src = "provider_card" if ("claude" in cc["proxy_takeover"] and cc["active_card"]) else "client_config"
@@ -2252,7 +2261,7 @@ def _build_client_catalog(
                 data = json.loads(core.read_bounded_bytes(cfg, 512 * 1024).decode("utf-8-sig"))
                 if isinstance(data, dict) and isinstance(data.get("model"), str):
                     register(data["model"], "client_config", active=True)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 pass
 
     elif canon == "opencode":
@@ -2437,14 +2446,9 @@ def discover_fleet(
             "cli_path": bin_info["path"],
             "cli_version": bin_info["version"],
             "cli_installations": bin_info.get("installations", []),
-            "cache_client_version": cat["cache_client_version"],
-            "discovery_completeness": cat["discovery_completeness"],
-            "live_cli_models": cat["live_cli_models"],
-            "missing_live_models": cat["missing_live_models"],
-            "filtered_out": cat["filtered_out"],
+            **cat,
             "auth_ready": auth_info["ready"],
             "auth_hint": auth_info["hint"],
-            "models": cat["models"],
         }
         if canon == "agy":
             entry["auth_mode"] = auth_info.get("auth_mode", "none")
@@ -2486,6 +2490,8 @@ def resolve_model_and_effort(
 ) -> tuple[str, str, str]:
     """按别名、完整型号或默认首选解析目标模型与推理挡位；自动选型排除 auto_selectable=False 型号，显式点名保留识别。"""
     c = canonical_target(canon)
+    if any(ch in (query or "") for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"无效的模型标识: {query!r}")
     eff_explicit = validate_effort(effort, c)
     ppath = profile_path or default_profile_path()
     profile = core.load_profile_with_local(ppath) if core.win_fs_path(ppath).is_file() else {}

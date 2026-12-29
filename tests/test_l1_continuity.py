@@ -3,6 +3,7 @@
 """L1 零阻断连续性钩子、三端真实 Wire Schema 对齐、四节结构化保活锚点与回执置顶告警单元测试。"""
 from __future__ import annotations
 import ast
+import contextlib
 import copy
 import errno
 import io
@@ -97,15 +98,17 @@ class TestL1Continuity(unittest.TestCase):
         probe = subprocess.run(
             [
                 sys.executable,
+                "-I",
                 "-B",
                 "-X",
                 "utf8",
                 "-c",
                 (
-                    "import sys, runtime.l1_continuity.uguard_hook; "
-                    "forbidden = ('runtime.history', 'runtime.l2_interop', 'runtime.axioms', 'runtime.l3_meta'); "
-                    "assert not any(m in sys.modules for m in forbidden)"
+                    "import sys\nsys.path.insert(0, sys.argv[1])\nimport runtime.l1_continuity.uguard_hook\n"
+                    "forbidden = ('runtime.history', 'runtime.l2_interop', 'runtime.axioms', 'runtime.l3_meta')\n"
+                    "if any(m in sys.modules for m in forbidden):\n    raise AssertionError(forbidden)"
                 ),
+                str(REPO_ROOT),
             ],
             cwd=REPO_ROOT,
             check=True,
@@ -174,7 +177,7 @@ class TestL1Continuity(unittest.TestCase):
                             self.assertIn(core.ON_STOP_CLI_ARGS[0], spawned_argv)
                             self.assertIn(f"{core.ON_STOP_CLI_ARGS[1]}={case['client']}", spawned_argv)
                             self.assertIn(f"{core.ON_STOP_CLI_ARGS[2]}={payload['sessionId']}", spawned_argv)
-                            self.assertIn(f"{core.ON_STOP_CLI_ARGS[3]}={ws_dir}", spawned_argv)
+                            self.assertIn(f"{core.ON_STOP_CLI_ARGS[3]}={core.strip_win_extended_drive(ws_dir)}", spawned_argv)
                         extracted = transcript.extract_assistant_output(payload, client=case["client"])
                         if "expected_extracted_assistant_output" in case:
                             self.assertEqual(extracted, case["expected_extracted_assistant_output"])
@@ -321,6 +324,310 @@ class TestL1Continuity(unittest.TestCase):
                     check=True,
                 )
                 self.assertEqual(proc_stop.stdout, "{}\n")
+
+    def test_agy_parallel_cards_followup_without_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0"}
+        ):
+            root = Path(tmp)
+            tp = root / "transcript_full.jsonl"
+            state = root / "state"
+            sid = "agy-parallel"
+            hook = {"conversationId": sid, "workspacePaths": [tmp], "transcriptPath": str(tp), "invocationNum": 1}
+            calls = [{"name": "update_focus", "id": "f"}, {"name": "ask_question", "id": "a"},
+                     {"name": "ask_question", "id": "b"}]
+            planner = {"type": "PLANNER_RESPONSE", "sessionId": sid, "plannerResponse": {"toolCalls": calls}}
+
+            def advance(*rows: dict[str, Any]) -> dict[str, Any]:
+                with tp.open("a", encoding="utf-8") as fp:
+                    for row in rows:
+                        fp.write(json.dumps(row) + "\n")
+                self.assertEqual(_invoke_hook_main("antigravity", "PreInvocation", hook, state), (0, "{}\n"))
+                return recovery.load_phase_anchor_state(state, sid)["cursor"]
+
+            cur = advance(planner)
+            self.assertEqual(cur["pending_cards"], [["ask_question", "a"], ["ask_question", "b"]])
+            generic = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "done"}
+            timed = "Created At: 12:00\r\nCompleted At: 12:01\r\nDuration: 60s\r\n\r\nQ1: 方法？\r\nA1: "
+            cur = advance({**generic, "call_id": "f", "content": "完成"},
+                          {**generic, "sessionId": "child", "agentId": "child", "call_id": "a", "is_error": True},
+                          {**generic, "call_id": "b", "content": timed + "乙"})
+            self.assertEqual(cur["pending_cards"], [["ask_question", "a"]])
+            legacy = dict(cur)
+            legacy["pending_card"] = legacy.pop("pending_cards")[0]
+            cur = advance({**generic, "call_id": "a", "content": timed + "甲"})
+            self.assertEqual(cur["pending_cards"], [])
+            self.assertEqual(transcript.inspect_turn_activity(tp, sid, legacy)["user_turn_count"], 2)
+            advance()
+            words = [w["content"] for w in recovery.load_recorded_user_words(state, sid)]
+            self.assertEqual(words, ["【提问卡选择】\nA1: 乙", "【提问卡选择】\nA1: 甲"])
+            self.assertEqual(words, [w["content"] for w in transcript.extract_user_words_from_jsonl(tp, sid)])
+            self.assertEqual(words, [w["content"] for w in transcript.extract_user_words_from_jsonl(tp)])
+            self.assertEqual(words, [w["content"] for w in recovery.resolve_user_words(hook, client="antigravity", state_dir=state)])
+            no_ids = {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": c["name"]} for c in calls]}
+            self.assertEqual(advance(no_ids)["pending_cards"], [["ask_question", ""]] * 2)
+            self.assertEqual(advance({**generic, "content": timed + "一"})["pending_cards"], [["ask_question", ""]])
+            self.assertEqual(advance({**generic, "content": timed + "二"})["pending_cards"], [])
+
+    def test_agy_empty_initial_and_user_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0",
+                         "UGUARD_RECEIPT_STATE_DIR": tmp, "GEMINI_HOME": tmp}
+        ):
+            root = Path(tmp)
+            state = root / "state"
+            tp = root / "transcript_full.jsonl"
+            tp.touch()
+
+            def submit(sid: str, num: int, text: str, **extra: Any) -> list[str]:
+                hook = {"conversationId": sid, "invocationNum": num, "lastUserInput": text,
+                        "workspacePaths": [tmp], **extra}
+                self.assertEqual(_invoke_hook_main("antigravity", "PreInvocation", hook, state), (0, "{}\n"))
+                return [w["content"] for w in recovery.load_recorded_user_words(state, sid)]
+
+            args = {"transcriptPath": str(tp)}
+            self.assertEqual(submit("steps", 0, "", **args), [])
+            for step, text in [(1, "第一条"), (3, "继续"), (4, "继续")]:
+                with tp.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps({"type": "USER_INPUT", "step_index": step, "content": text}) + "\n")
+                words = submit("steps", step, text, **args)
+                with tp.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps({"type": "SYSTEM_MESSAGE", "step_index": step + 1}) + "\n")
+                self.assertEqual(submit("steps", step + 1, "第一条", **args), words)
+            self.assertEqual(words, ["第一条", "继续", "继续"])
+            self.assertEqual(submit("synthetic", 0, ""), [])
+            self.assertEqual(submit("synthetic", 1, "首条"), ["首条"])
+            self.assertEqual(submit("synthetic", 2, "首条"), ["首条"])
+            self.assertEqual(submit("synthetic", 3, "新增"), ["首条", "新增"])
+            # 转录延迟出现时，已从载荷记下的首轮只对齐一次，同文的新步号仍须保留。
+            delayed = root / "delayed.jsonl"
+            self.assertEqual(submit("delayed", 0, "继续", transcriptPath=str(delayed)), ["继续"])
+            delayed.write_text("".join(json.dumps({"type": "USER_INPUT", "content": "继续", "step_index": n}) + "\n"
+                                       for n in (0, 1)), encoding="utf-8")
+            self.assertEqual(submit("delayed", 1, "继续", transcriptPath=str(delayed)), ["继续", "继续"])
+            with delayed.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "USER_INPUT", "content": "旧步重发", "step_index": 1}) + "\n")
+            self.assertEqual(submit("delayed", 2, "旧步重发", transcriptPath=str(delayed)), ["继续", "继续"])
+            self.assertEqual([x["content"] for x in transcript.extract_user_words_from_jsonl(delayed)], ["继续", "继续"])
+
+    def test_codex_post_tool_use_ids_and_json_answers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            sid = "codex-card"
+            payload = {
+                "session_id": sid, "tool_use_id": "call-1", "tool_name": "request_user_input",
+                "tool_input": {"questions": [{"id": "x", "question": "方法？"}, {"id": "y", "question": "步长？"}]},
+                "tool_response": json.dumps({"answers": {"x": {"answers": ["甲", "乙"]}, "z": {"answers": ["丙"]}}}),
+            }
+            items = transcript.extract_question_card_answers(payload)
+            self.assertEqual([i["selected"] for i in items], [["甲", "乙"], ["丙"]])
+            self.assertEqual(items[0]["question"], "方法？")
+            self.assertNotIn("步长", items[1]["question"])
+            as_list = json.dumps([{"id": "unknown", "answer": "第四项"}])
+            self.assertEqual(transcript.extract_question_card_answers({**payload, "tool_response": as_list})[0]["question"], "")
+            for bad in ('{"answers":', "[" * 2000, '{"is_error": true, "answers": {"x": "错"}}'):
+                self.assertEqual(transcript.extract_question_card_answers({**payload, "tool_response": bad}), [])
+            for name in ("", "shell", "read_file"):
+                ordinary = {**payload, "tool_name": name, "tool_response": {"answers": {"x": "误录"}}}
+                recovery.handle_post_tool_use(ordinary, client="codex", state_dir=state)
+            self.assertEqual(recovery.load_recorded_user_words(state, sid), [])
+            for call in ("call-1", "call-1", "call-2"):
+                recovery.handle_post_tool_use({**payload, "tool_use_id": call}, client="codex", state_dir=state)
+            rows = recovery.load_recorded_user_words(state, sid)
+            self.assertEqual(len(rows), 2)
+            self.assertNotEqual(rows[0]["turn_key"], rows[1]["turn_key"])
+            self.assertIn("甲；乙", rows[0]["content"])
+
+    def test_codex_sqlite_filter_before_limit_and_epoch_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            db = sqlite3.connect(home / "thread_history_1.sqlite")
+            try:
+                db.execute("CREATE TABLE thread_items (thread_id TEXT, item_type TEXT, item_json TEXT)")
+                db.executemany("INSERT INTO thread_items VALUES (?, 'agentMessage', '{}')",
+                               ((sid,) for sid in ("A", "A_B") for _ in range(4096)))
+                for sid in ("A", "A_B", "B"):
+                    msg = json.dumps({"type": "userMessage", "content": sid})
+                    db.execute("INSERT INTO thread_items VALUES (?, 'userMessage', ?)", (sid, msg))
+                db.commit()
+            finally:
+                db.close()
+            for sid in ("A", "A_B"):
+                words = transcript.extract_codex_sqlite_user_words(sid, home)
+                self.assertEqual([w["content"] for w in words], ["A", "A_B"])
+            self.assertEqual(transcript._SQLITE_MAX_BYTES, 1024**3)
+
+    def test_malformed_transcript_fields(self):
+        for mode in ("rb", "r+b"):
+            with self.subTest(mode=mode), mock.patch.object(os, "fdopen", side_effect=PermissionError) as fdopen:
+                with self.assertRaises(PermissionError), transcript._open_binary(Path(__file__), os.O_RDONLY, mode):
+                    self.fail("fdopen 失败后不应进入读取分支")
+                with self.assertRaises(OSError):
+                    os.fstat(fdopen.call_args.args[0])
+        for key in ("tool_response", "tool_result"):
+            self.assertFalse(transcript._same_session({"session_id": "A", key: {"session_id": "B"}}, "A"))
+        for dirname in ("logs_old", "brainstorm"):
+            self.assertFalse(transcript.is_antigravity_session_log_path(f".gemini/antigravity/{dirname}/note"))
+        self.assertNotEqual(transcript.resolve_workspace_cwd({"cwd": __file__}), Path(__file__))
+        self.assertEqual(transcript._user_body(["系统", "用户"], {"content_item_kinds": ["system"]}), "")
+        self.assertEqual(transcript._user_body(["系统", "用户"], {"content_item_kinds": ["system", "user"]}), "用户")
+        tag = "send_user_message_question_reply"
+        self.assertEqual(transcript.clean_user_text(f'<{tag}>[{{"answers":[null]}}]</{tag}>'), "")
+        self.assertEqual(transcript._parse_text_card_items("A" + "9" * 4301 + ": x"), [])
+        self.assertIsNone(transcript._tool_call_entry_args({"args": "[" * 20000 + "]" * 20000}))
+        self.assertRegex(transcript.safe_session_key("\ud800"), r"^[a-f0-9]{16}$")
+
+    def test_sqlite_session_columns_and_repetition(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE thread_items(thread_id TEXT,session_id TEXT,item_type TEXT,item_json TEXT)")
+            db.execute("CREATE INDEX bad ON thread_items(thread_id COLLATE NOCASE)")
+            info = list(db.execute("PRAGMA table_info(thread_items)"))
+            self.assertNotIn("thread_id", transcript._table_indexed_lead_cols(db, "thread_items", info))
+            db.execute("CREATE INDEX good ON thread_items(thread_id)")
+            for sid, kind in (("B", "userMessage"), ("A", "userMessage"), ("A", "agentMessage"), ("A", "userMessage")):
+                item = json.dumps(dict(type=kind, content=sid))
+                db.execute("INSERT INTO thread_items VALUES ('A',?,?,?)", (sid, kind, item))
+            for oversize in (False, True):
+                with self.subTest(oversize=oversize), mock.patch.object(transcript, "_discover_codex_db_files", side_effect=[[], [Path()]]), \
+                        mock.patch.object(transcript, "_open_codex_sqlite_readonly", return_value=contextlib.nullcontext((db, oversize))):
+                    rows = transcript.extract_codex_sqlite_user_words("A", REPO_ROOT)
+                    self.assertEqual([r["content"] for r in rows], ["A", "A"])
+
+    def test_shard_cursor_and_compressed_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "A_e.jsonl"
+            rows = [dict(type="CHECKPOINT", step_index=v) for v in (True, float("inf"))]
+            for sid in ("A", "A_e"):
+                rows.extend([dict(type="USER_INPUT", session_id=sid, content=sid),
+                             dict(type="assistant", session_id=sid, message=dict(role="assistant", content=sid, stop_reason="max_tokens"))])
+            raw = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+            tp.write_bytes(raw)
+            cursor = transcript.inspect_turn_activity(tp, "A")
+            self.assertEqual((cursor["user_turn_count"], cursor["latest_checkpoint_step"]), (2, -1))
+            for field, value in (("checkpoint_count", None), ("user_turn_count", -1)):
+                act = transcript.inspect_turn_activity(tp, "A", prev_cursor={**cursor, field: value})
+                self.assertEqual(act["user_turn_count"], 2)
+            self.assertEqual(transcript.inspect_last_assistant_turn(tp, "A"), ("A_e", False, False, True))
+            comp = tp.with_suffix(".jsonl.zst")
+            comp.write_bytes(zstd.compress(raw + b"{}\n"))
+            with mock.patch.object(transcript, "_ZSTD_MAX_DECOMPRESSED_BYTES", len(raw)):
+                self.assertEqual(transcript.inspect_last_assistant_turn(comp, "A")[0], "")
+            head = dict(type="SYSTEM_MESSAGE", content="[Message] timestamp=1 sender=12345678-1234-1234-1234-123456789abc")
+            comp.write_bytes(zstd.compress(json.dumps(head).encode() + b"\n"))
+            self.assertTrue(transcript.is_delegated_agy_transcript(comp))
+
+    def test_recovery_boundaries_and_turn_keys(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, GEMINI_HOME=tmp, UGUARD_RECEIPT_STATE_DIR=tmp):
+            root = Path(tmp)
+            args = dict(client="antigravity", state_dir=root)
+            hook = dict(sessionId="s", cwd=tmp, hookEventName="PreInvocation")
+            recovery.save_phase_anchor_state(root, "s", dict(cursor=dict(scan_offset=None)))
+            self.assertIsNone(recovery.load_phase_anchor_state(root, "s")["cursor"])
+            for num, word in ((0, "旧输入"), (0, "新输入"), (2, "旧输入")):
+                recovery.handle_prompt_submit(dict(hook, invocationNum=num, lastUserInput=word), **args)
+            self.assertEqual([r["content"] for r in recovery.load_recorded_user_words(root, "s")], ["旧输入", "新输入"])
+            for i, word in enumerate(("首条", "测" * 17000, "末条")):
+                self.assertTrue(recovery.append_user_prompt(root, "log", word, turn_key=str(i) * 64))
+            self.assertFalse(recovery.append_user_prompt(root, "log", "首条", turn_key="0" * 64))
+            prior, current = [dict(content="同文", turn_key=k * 64) for k in "ab"]
+            with mock.patch.object(transcript, "resolve_payload_transcript_path", return_value=root), \
+                    mock.patch.object(transcript, "extract_user_words_from_jsonl", return_value=[current]), \
+                    mock.patch.object(transcript, "extract_codex_prior_shard_user_words", return_value=[prior]), \
+                    mock.patch.object(recovery, "load_recorded_user_words", return_value=[current]):
+                self.assertEqual(len(recovery.resolve_user_words(hook, client="codex", state_dir=root)), 2)
+
+    def test_receipt_budget_and_injection_state(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, UGUARD_RECEIPT_STATE_DIR=tmp):
+            root = Path(tmp)
+            rd = core.local_state_receipt_dir(root, create=True)
+            for name, data in (("A.stream.jsonl", "{}"), ("A.final.json", "{}"), ("B.json", "[" * 30000 + "]" * 30000)):
+                (rd / ("receipt_" + name)).write_text(data, encoding="utf-8")
+            self.assertEqual(recovery.load_recent_receipt_objects(root)[1], [])
+            alerts = [dict(receipt_id=f"case{i:02}", verdict="REJECT", summary="x" * 130) for i in range(8)]
+            args = dict(client="claude", state_dir=root)
+            payload = dict(cwd=tmp, session_id="s", recent_subagent_receipts=alerts)
+            for source in ("startup", "resume"):
+                res = recovery.handle_session_start(dict(payload, source=source, injection_budget_chars=64), **args)
+                self.assertLessEqual(len(res["hookSpecificOutput"]["additionalContext"]), 64)
+            recovery.append_user_prompt(root, "s", "### 课题基准声明\n" + recovery.SESSION_HEALTH_MARKER)
+            for val in ("false", "0", False, 0):
+                res = recovery.handle_session_start(dict(payload, source="resume", isCompaction=val), **args)
+                ctx = res["hookSpecificOutput"]["additionalContext"]
+                self.assertTrue(all(r["receipt_id"] in ctx for r in alerts))
+                state = recovery.load_phase_anchor_state(root, "s")
+                self.assertEqual(state["compaction_count"], 0)
+                self.assertFalse(state["anchors_injected"] or state["saturation_advisory_emitted"])
+
+    def test_unkeyed_repeated_short_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tp = root / "transcript_full.jsonl"
+            tp.write_text((json.dumps({"type": "USER_INPUT", "content": "继续"}) + "\n") * 2, encoding="utf-8")
+            recovery.append_user_prompt(root, "repeat", "继续")
+            words = recovery.resolve_user_words({"sessionId": "repeat", "transcriptPath": str(tp)},
+                                                client="antigravity", state_dir=root)
+            self.assertEqual([w["content"] for w in words], ["继续", "继续"])
+            first = {"content": "继续", "timestamp": "2026-12-25T00:00:00Z"}
+            second = {"content": "继续", "timestamp": "2026-12-25T00:01:00Z"}
+            self.assertEqual(recovery._reconcile_transcript_and_local_words([second], [first]), [first, second])
+            self.assertEqual(recovery._reconcile_transcript_and_local_words([first, second], [first, second]), [first, second])
+            history = [{"content": "起始"}, {"content": "核对"}, first, second]
+            self.assertEqual(recovery._reconcile_transcript_and_local_words(history, [first, second]), history)
+            self.assertEqual(recovery._reconcile_transcript_and_local_words(history, [second]), history)
+            self.assertEqual(recovery._reconcile_transcript_and_local_words([first], [first, second]), [first, second])
+
+    def test_agy_long_cursor_retains_pending_cards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            sid = "long-cursor"
+            cursor = recovery._cursor_snapshot({
+                "scan_offset": 90000, "latest_user_step": 1000,
+                "seen_user_step_keys": [f"{n}:" + "a" * 64 for n in range(1001)],
+                "pending_cards": [["ask_question", "a"]], "pending_card_session": sid,
+            })
+            recovery.save_phase_anchor_state(state, sid, {"cursor": cursor})
+            saved = recovery.load_phase_anchor_state(state, sid)["cursor"]
+            for key in ("latest_user_step", "scan_offset", "pending_cards", "pending_card_session"):
+                self.assertEqual(saved[key], cursor[key])
+            self.assertEqual(saved["seen_user_step_keys"][-1], cursor["seen_user_step_keys"][-1])
+
+    def test_local_receipt_alert_has_priority_over_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"UGUARD_RECEIPT_STATE_DIR": tmp}):
+            ws = Path(tmp) / "workspace"
+            old = ws / ".agents" / "subagent_receipts"
+            old.mkdir(parents=True)
+            current = core.local_state_receipt_dir(ws, create=True)
+            self.assertIsNotNone(current)
+            (current / "now.final.json").write_text('{"receipt_id":"now","verdict":"REJECT"}', encoding="utf-8")
+            legacy = old / "legacy.final.json"
+            legacy.write_text('{"receipt_id":"legacy","verdict":"REJECT"}', encoding="utf-8")
+            os.utime(legacy, (legacy.stat().st_mtime + 5,) * 2)
+            rows, _ = recovery.load_recent_receipt_objects(ws, max_items=1)
+            self.assertIn("now", recovery.build_top_receipt_alert(rows))
+            rows, _ = recovery.load_recent_receipt_objects(ws)
+            self.assertEqual([r["receipt_id"] for r in rows], ["now", "legacy"])
+
+    def test_anchor_byte_budget_and_physical_line_numbers(self) -> None:
+        heads = [f"## {h}" for h in core.REQUIRED_ANCHOR_HEADINGS]
+        md = "\n\n" + heads[0] + "\n\n首行\n" + "数据🧪" * 1200 + "\n\n" + "\n\n".join(heads[1:])
+        minimum = len("\n\n".join(heads).encode())
+        for limit in (minimum, minimum + 1, minimum + 5, 512, 2048):
+            text = recovery.format_project_anchors(md, max_bytes=limit)
+            self.assertLessEqual(len(text.encode()), limit)
+            self.assertNotIn("\ufffd", text)
+            for head in heads:
+                self.assertIn(head, text.splitlines())
+            if limit >= 512:
+                self.assertIn("project_anchors.md#L6-L6", text)
+                self.assertIn("本节 #L3-L6", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "project_anchors.md").write_text(md, encoding="utf-8")
+            wrapped = recovery.load_project_anchors(root)
+            self.assertTrue(wrapped.startswith("### 课题基准声明\n\n"))
+            self.assertLessEqual(len(wrapped.encode()), recovery.DEFAULT_ANCHOR_BUDGET)
+            self.assertIn("project_anchors.md#L6-L6", wrapped)
+            self.assertIn("本节 #L3-L6", wrapped)
 
     def test_chinese_four_section_headings_and_exact_2048_boundary(self) -> None:
         for h_tuple in (core.REQUIRED_ANCHOR_HEADINGS, core.LEGACY_ANCHOR_HEADINGS):
@@ -493,6 +800,42 @@ class TestL1Continuity(unittest.TestCase):
                 self.assertLess(cp_txt.index("rcpt-veto-99"), cp_txt.index("### 课题基准声明"))
                 self.assertIn("继续核查边界层", cp_txt)
 
+    def test_stop_real_fields_and_oversize_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0", "GEMINI_HOME": tmp}
+        ):
+            root = Path(tmp)
+            state = root / "state"
+            payload = {"sessionId": "stop-real", "workspacePaths": [tmp], "executionNum": 3,
+                       "terminationReason": "DONE", "fullyIdle": False, "continuationActive": True}
+            with (
+                mock.patch.object(uguard_hook, "_history_config_enabled", return_value=True),
+                mock.patch.object(uguard_hook, "_find_history_cli", return_value=root / "cae_history.py"),
+                mock.patch.object(uguard_hook, "_spawn_detached_on_stop", return_value=SimpleNamespace(pid=0)) as spawn,
+                mock.patch.object(uguard_hook.time, "time", return_value=1000),
+            ):
+                for change in ({}, {"executionNum": 4}, {"terminationReason": "USER_CANCELED"},
+                               {"fullyIdle": True}, {"continuationActive": False}):
+                    payload.update(change)
+                    self.assertTrue(uguard_hook._trigger_history_stop("antigravity", payload, state_dir=state))
+                    self.assertFalse(uguard_hook._trigger_history_stop("antigravity", payload, state_dir=state))
+                huge = "测" * (uguard_hook._MAX_HOOK_STDIN_BYTES // 3 + 1)
+                oversized = {"nested": {"sessionId": "wrong"}, **payload, "sessionId": "stop-large",
+                             "finalModelOutput": huge}
+                self.assertEqual(_invoke_hook_main("antigravity", "Stop", oversized, state), (0, "{}\n"))
+                self.assertEqual(spawn.call_count, 6)
+                cmd = spawn.call_args.args[0]
+                self.assertIn("--session-id=stop-large", cmd)
+                self.assertIn("--cwd=" + str(core.strip_win_extended_drive(Path(tmp))), cmd)
+                self.assertNotIn("--session-id=wrong", cmd)
+                sub = {"agentId": "child", **oversized, "sessionId": "child-stop"}
+                self.assertEqual(_invoke_hook_main("antigravity", "Stop", sub, state), (0, "{}\n"))
+                injected = {**oversized, "sessionId": "injected", "terminationReason": "INJECTED_RESPONSE"}
+                self.assertEqual(_invoke_hook_main("antigravity", "Stop", injected, state), (0, "{}\n"))
+                self.assertEqual(spawn.call_count, 6)
+                self.assertEqual(uguard_hook._stop_prefix(b'{"body":{"sessionId":"wrong"},"output":"...'), {})
+                self.assertEqual(uguard_hook._stop_prefix(b'{"sessionId":"a","sessionId":"b","output":"...'), {})
+
     def test_windows_breakaway_job_fallback_and_single_instance_on_stop(self) -> None:
         cmd = ["python.exe", "-I", "-B", "-X", "utf8", "cae_history.py", "on-stop"]
         primary_expected = (
@@ -543,6 +886,7 @@ class TestL1Continuity(unittest.TestCase):
                 os.chmod(fake_cli, 0o755)
             plugin_root = uguard_hook.HOOKS_DIR.parent
             env_iso = {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0", "UGUARD_HISTORY_STATE_DIR": str(hist_dir)}
+            env_iso["GEMINI_HOME"] = str(root / "isolated-gemini")
             with (
                 mock.patch.dict(os.environ, env_iso, clear=False),
                 mock.patch.object(uguard_hook, "_find_history_cli", return_value=fake_cli),
@@ -557,7 +901,7 @@ class TestL1Continuity(unittest.TestCase):
                     {"workspacePaths": ["../unsafe", str(root / "missing_ws"), str(plugin_root), str(ws)]},
                     plugin_root=plugin_root,
                 )
-                self.assertEqual(picked_ws, ws)
+                self.assertEqual(picked_ws, core.strip_win_extended_drive(ws))
                 # 提供 workspacePaths 时优先提取真实工作区并单实例去重
                 mock_spawn.return_value = SimpleNamespace(pid=os.getpid())
                 p_stop = {"sessionId": "agy-live", "workspacePaths": [str(ws)], "stepCount": 4, "finalModelOutput": "完成"}
@@ -567,6 +911,16 @@ class TestL1Continuity(unittest.TestCase):
                 p_stop_next = {**p_stop, "stepCount": 5}
                 self.assertFalse(uguard_hook._trigger_history_stop("antigravity", p_stop_next, state_dir=state_dir))
                 self.assertEqual(mock_spawn.call_count, 1)
+                for sid in ("QATest", "qatest"):
+                    self.assertTrue(uguard_hook._trigger_history_stop("antigravity", dict(p_stop, sessionId=sid), state_dir=state_dir))
+                meta = state_dir / "on_stop" / "antigravity_agy-live.json"
+                meta.write_text('{"wall":null}', encoding="utf-8")
+                self.assertTrue(uguard_hook._trigger_history_stop("antigravity", p_stop_next, state_dir=state_dir))
+                self.assertIs(type(json.loads(meta.read_bytes())["wall"]), float)
+        if os.name == "nt":
+            with subprocess.Popen([sys.executable, "-I", "-B", "-c", "raise SystemExit(259)"]) as child:
+                self.assertEqual(child.wait(timeout=10), 259)
+                self.assertFalse(recovery._is_pid_alive(child.pid))
 
     def test_posix_uid_zero_privilege_escalation_blocked(self) -> None:
         script = Path("/opt/uguard/skills/cae-history/scripts/cae_history.py")
@@ -630,7 +984,7 @@ class TestL1Continuity(unittest.TestCase):
                     client="antigravity",
                     gemini_home=gem_home,
                 )
-                self.assertEqual(found, tp)
+                self.assertEqual(found, core.strip_win_extended_drive(tp))
             # 子代理与嵌套深度在顶层一刀短路为 {} / {}\n
             with mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "1"}, clear=False):
                 self.assertEqual(_invoke_hook_main("codex", "UserPromptSubmit", {"session_id": "s1", "prompt": "x"}, state_dir), (0, "{}\n"))
@@ -677,17 +1031,21 @@ class TestL1Continuity(unittest.TestCase):
             for w in merged_words:
                 self.assertNotEqual(w.get("source"), "两处同文")
                 self.assertNotIn("order_uncertain", w)
+            with zstd.open(s1, "ab") as zfp:
+                zfp.write((json.dumps(dict(type="USER_INPUT", thread_id="thr-zst", content="压缩分片独有")) + "\n").encode())
+            self.assertIn("压缩分片独有", [w["content"] for w in transcript.extract_user_words_from_jsonl(s1, "thr-zst")])
+            merged = recovery.resolve_user_words({"session_id": "thr-zst", "transcript_path": str(s2)}, client="codex", state_dir=state_dir)
+            self.assertIn("压缩分片独有", [w["content"] for w in merged])
             # 2. Codex SQLite 只读快照恢复（不改动原库时间戳）
             db = codex_home / "thread_history_1.sqlite"
-            conn = sqlite3.connect(db)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("CREATE TABLE thread_items (thread_id TEXT, rollout_ordinal INTEGER, item_json TEXT)")
-            conn.execute(
-                "INSERT INTO thread_items VALUES (?, ?, ?)",
-                ("thr-sql", 1, json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "验证网格加密二阶收敛"}})),
-            )
-            conn.commit()
-            conn.close()
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("CREATE TABLE thread_items (thread_id TEXT, rollout_ordinal INTEGER, item_json TEXT)")
+                conn.execute(
+                    "INSERT INTO thread_items VALUES (?, ?, ?)",
+                    ("thr-sql", 1, json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "验证网格加密二阶收敛"}})),
+                )
+                conn.commit()
             mtime_before = db.stat().st_mtime_ns
             sql_words = transcript.extract_codex_sqlite_user_words("thr-sql", codex_home=codex_home)
             self.assertEqual([w["content"] for w in sql_words], ["验证网格加密二阶收敛"])

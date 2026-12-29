@@ -8,15 +8,19 @@ import datetime
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
+
+sys.dont_write_bytecode = True
 
 from runtime.l0_core import core
 from runtime.l2_interop import catalog
@@ -148,6 +152,7 @@ class DeployPlan:
     preserved_user_files: list[Path] = field(default_factory=list)
     preserved_notes: list[str] = field(default_factory=list)
     observed: dict[Path, bytes | None] = field(default_factory=dict)
+    duplicate_profiles: dict[Path, Path] = field(default_factory=dict)
 
 
 _APP_TOKEN_ALIASES: dict[str, tuple[str, ...]] = {
@@ -212,7 +217,7 @@ def _queue_retire_candidate_dirs(plan: DeployPlan, candidate_dirs: set[Path]) ->
             entries = [d / e.name for e in fs_d.iterdir()]
         except OSError:
             continue
-        if all((e in retire_file_set or e in retire_dir_set) for e in entries):
+        if entries and all((e in retire_file_set or e in retire_dir_set) for e in entries):
             plan.retire_dirs.append(d)
             retire_dir_set.add(d)
 
@@ -225,9 +230,11 @@ def _retire_matching_pyc(plan: DeployPlan, py_path: Path) -> None:
     fs_cache = core.win_fs_path(cache_dir)
     if not fs_cache.is_dir() or not core.is_safe_local_path(cache_dir):
         return
-    for pyc_fs in sorted(fs_cache.glob(f"{py_path.stem}.*.pyc")):
+    pattern = re.compile(re.escape(py_path.stem) + r"\.\w+-\d+\w*(?:\.opt-\w+)?\.pyc")
+    for pyc_fs in sorted(fs_cache.iterdir()):
         pyc = cache_dir / pyc_fs.name
-        if ".local." not in pyc.name and pyc_fs.is_file() and pyc not in plan.retire_files:
+        if (pattern.fullmatch(pyc.name) and pyc_fs.is_file() and core.is_safe_local_path(pyc)
+                and pyc not in plan.retire_files):
             plan.retire_files.append(pyc)
     _queue_retire_candidate_dirs(plan, {cache_dir})
 
@@ -237,21 +244,7 @@ def _read_repo_bytes(repo: Path, rel: str) -> bytes:
 
 
 def _read_repo_version(repo: Path) -> str:
-    vfile = repo / "VERSION"
-    if core.win_fs_path(vfile).is_file():
-        try:
-            ver = core.win_fs_path(vfile).read_text(encoding="utf-8-sig").strip()
-            if ver:
-                return ver
-        except OSError:
-            pass
-    pjson_path = repo / "template/user-guard/plugin.json"
-    if core.win_fs_path(pjson_path).is_file():
-        try:
-            return str(json.loads(core.win_fs_path(pjson_path).read_text(encoding="utf-8-sig")).get("version") or "8.0.1")
-        except (OSError, ValueError):
-            pass
-    return "8.0.1"
+    return core.read_repo_version(repo)
 
 
 def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, bytes]]:
@@ -271,7 +264,7 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
             f"scripts/{f.name}": core.win_fs_path(f).read_bytes()
             for f in iter_flat_layer_scripts(repo, "runtime/l2_interop")
         }
-        for req_s in ("catalog.py", "peer_agent.py", "select_card.py", "slice_budget.py", "r6_verify.py"):
+        for req_s in ("catalog.py", "peer_agent.py", "peer_worktree.py", "select_card.py", "slice_budget.py", "r6_verify.py"):
             if f"scripts/{req_s}" not in interop_scripts:
                 raise ValueError(f"runtime/l2_interop/ 缺少必需脚本 {req_s}")
         out["cae-interop"] = {
@@ -287,8 +280,9 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
             f"scripts/{f.name}": core.win_fs_path(f).read_bytes()
             for f in iter_flat_layer_scripts(repo, "runtime/history")
         }
-        if "scripts/cae_history.py" not in history_scripts:
-            raise ValueError("runtime/history/ 缺少入口脚本 cae_history.py")
+        for req_s in ("cae_history.py", "history_sources.py"):
+            if f"scripts/{req_s}" not in history_scripts:
+                raise ValueError(f"runtime/history/ 缺少必需脚本 {req_s}")
         out["cae-history"] = {
             **legal_files,
             "SKILL.md": _read_repo_bytes(repo, "template/skills/cae-history/SKILL.md"),
@@ -350,13 +344,15 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
 
 
 def _hook_payloads(repo: Path) -> dict[str, bytes]:
-    return {
-        "uguard_hook.py": _read_repo_bytes(repo, "runtime/l1_continuity/uguard_hook.py"),
-        "_lib/__init__.py": b"",
-        "_lib/core.py": _read_repo_bytes(repo, "runtime/l0_core/core.py"),
-        "_lib/transcript.py": _read_repo_bytes(repo, "runtime/l1_continuity/transcript.py"),
-        "_lib/recovery.py": _read_repo_bytes(repo, "runtime/l1_continuity/recovery.py"),
-    }
+    payloads = {"_lib/__init__.py": b"", "_lib/core.py": _read_repo_bytes(repo, "runtime/l0_core/core.py")}
+    for script in iter_flat_layer_scripts(repo, "runtime/l1_continuity"):
+        rel = "uguard_hook.py" if script.name == "uguard_hook.py" else f"_lib/{script.name}"
+        if rel in payloads:
+            raise ValueError(f"钩子模块与公共库重名: {rel}")
+        payloads[rel] = core.win_fs_path(script).read_bytes()
+    if "uguard_hook.py" not in payloads:
+        raise ValueError("runtime/l1_continuity/ 缺少入口脚本 uguard_hook.py")
+    return payloads
 
 
 _MANAGED_FILE_MAX_BYTES = 32 * 1024 * 1024
@@ -446,18 +442,6 @@ def _hooks(
 _KNOWN_AGY_MARKERS = (
     render.USER_GUARD_MANIFEST_FILE,
     render.AGY_OWNERSHIP_FILE,
-    ".user-guard-owned.json",
-    "hooks/uguard_hook.py",
-    "hooks.json",
-    "rules/AGENTS.md",
-    "skills/self-check/SKILL.md",
-    "skills/cae-interop/SKILL.md",
-    "skills/cae-history/SKILL.md",
-    "skills/cae-writing/SKILL.md",
-    "skills/cae-numerical/SKILL.md",
-    "skills/cae-axioms/SKILL.md",
-    "skills/cae-harness/SKILL.md",
-    "skills/fleet-evolve/SKILL.md",
 )
 
 
@@ -481,18 +465,9 @@ def _verify_antigravity_target_ownership(root: Path, *, for_uninstall: bool = Fa
     has_marker = any(core.win_fs_path(root / rel).is_file() for rel in _KNOWN_AGY_MARKERS)
     if has_marker:
         return
-    if for_uninstall:
-        if any(fs_root.iterdir()):
-            raise ValueError(f"拒绝卸载缺少 user-guard 受管指纹的非空目录: {root}")
-        return
-    if core.win_fs_path(root / ".git").exists():
-        raise ValueError(f"拒绝在含 .git 的非受管目录覆盖安装 Antigravity 插件: {root}")
-    for generic_doc in ("README.md", "LICENSE", "NOTICE"):
-        gpath = root / generic_doc
-        if core.win_fs_path(gpath).is_file():
-            if generic_doc == "README.md" and b"user-guard" in (_read_file(gpath) or b""):
-                continue
-            raise ValueError(f"拒绝在归属不明的非空目录覆盖已有文件 ({gpath}): {root}")
+    if any(fs_root.iterdir()):
+        action = "卸载" if for_uninstall else "覆盖安装"
+        raise ValueError(f"拒绝{action}缺少 user-guard 受管指纹的非空目录: {root}")
 
 
 def _detect_agy_legacy_host_keys_readonly(root: Path) -> list[str]:
@@ -536,14 +511,11 @@ def _cleanup_agy_legacy_host_keys_on_uninstall(plan: DeployPlan, root: Path) -> 
     prev_marker = _config_text(plan, marker) if core.win_fs_path(marker).is_file() else None
     created_from: str | None = None
     if prev_marker is not None:
-        try:
-            rec = render._read_settings(prev_marker)
-            if rec.get("schema") == 1 and rec.get("added_enabled") is True:
-                cf = rec.get("created_from")
-                if cf in ("config.json", "plugins", "user-guard", "enabled"):
-                    created_from = str(cf)
-        except ValueError:
-            created_from = None
+        rec = render._read_settings(prev_marker)
+        if type(rec.get("schema")) is int and rec["schema"] == 1 and rec.get("added_enabled") is True:
+            cf = rec.get("created_from")
+            if cf in ("config.json", "plugins", "user-guard", "enabled"):
+                created_from = cf
 
     cfg_path = cfg_dir / "config.json"
     if core.is_safe_local_path(cfg_path) and core.win_fs_path(cfg_path).is_file():
@@ -571,7 +543,7 @@ def _cleanup_agy_legacy_host_keys_on_uninstall(plan: DeployPlan, root: Path) -> 
                                 plan.retire_files.append(cfg_path)
                         else:
                             _config_write(plan, cfg_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-                else:
+                elif prev_marker is None:
                     # 无归属清单时，显式卸载清理 plugins.user-guard 专属残留键，绝不触碰其他插件与设置
                     plugins_next = {k: v for k, v in plugins.items() if k != "user-guard"}
                     data_next = dict(data)
@@ -663,6 +635,33 @@ def load_legacy_canonical_templates(repo: Path | None = None) -> dict[str, dict[
     return out
 
 
+def _canonicalize_legacy_skill_md(rel: str, norm: str) -> tuple[str, int]:
+    """将已渲染的历史官方 SKILL.md 精确还原为模板槽位形态，仅动态命令与路径槽位还原后全文 SHA-256 命中时放行。"""
+    total = 0
+    norm, n = re.subn(r"(?m)^([ \t]*)```(?:powershell|bash|sh)$", r"\1```{{SHELL}}", norm)
+    total += n
+    cmd_slots = (
+        ("peer_agent.py", "{{PEER_CMD}}"),
+        ("slice_budget.py", "{{SLICE_BUDGET_CMD}}"),
+        ("r6_verify.py", "{{R6_VERIFY_CMD}}"),
+        ("cae_history.py", "{{HISTORY_CMD}}"),
+        ("cae_axioms.py", "{{AXIOMS_CMD}}"),
+    )
+    for script_name, slot in cmd_slots:
+        esc = re.escape(script_name)
+        pat = (
+            r'(?:&\s+)?(?:"[^"\n]+"|\'(?:[^\'\n]|\'\\\'\')+\'|[^\s`"\'\n]+)\s+-B\s+-X\s+utf8\s+'
+            r'(?:"[^"\n]*[/\\]scripts[/\\]' + esc + r'"|\'(?:[^\'\n]|\'\\\'\')*[/\\]scripts[/\\]' + esc + r'\'|[^\s`"\'\n]*[/\\]scripts[/\\]' + esc + r")"
+        )
+        norm, n = re.subn(pat, lambda _, s=slot: s, norm)
+        total += n
+    if rel == "skills/cae-interop/SKILL.md":
+        norm, n1 = re.subn(r"(`)([^`\n]*[/\\]skills)(/cae-interop/fleet_profile(?:\.local)?\.json`)", r"\1{{SKILLS_DIR}}\3", norm)
+        norm, n2 = re.subn(r"--target (?:codex|claude|agy) --cwd \. --preset clean", "--target {{PEER_EXAMPLE_TARGET}} --cwd . --preset clean", norm)
+        total += n1 + n2
+    return norm, total
+
+
 def _matches_historical_or_canonical_hash(
     rel: str,
     raw: bytes,
@@ -688,15 +687,21 @@ def _matches_historical_or_canonical_hash(
     norm = text.replace("\r\n", "\n")
     if rel == "commands/peer-card.md":
         canon_text, n_sub = _CANON_PEER_CARD_RE.subn("```{{SHELL}}\n{{PEER_CMD}} --card\n```", norm, count=1)
+        if n_sub != 1:
+            return False
     elif rel in ("commands/self-check.md", "skills/self-check/SKILL.md"):
         canon_text, n_sub = _CANON_SELF_CHECK_RE.subn(
             "`{{SKILLS_DIR}}/cae-interop/references/author-inquiry-checklist.md`",
             norm,
             count=1,
         )
+        if n_sub != 1:
+            return False
+    elif rel in ("skills/cae-interop/SKILL.md", "skills/cae-history/SKILL.md", "skills/cae-axioms/SKILL.md"):
+        canon_text, n_sub = _canonicalize_legacy_skill_md(rel, norm)
+        if n_sub < 2:
+            return False
     else:
-        return False
-    if n_sub != 1:
         return False
     canon_sha = hashlib.sha256(canon_text.encode("utf-8")).hexdigest()
     return canon_sha in canon_hashes
@@ -865,13 +870,11 @@ def _custom_referenced_hook_relpaths(plan: DeployPlan, root: Path, client: str) 
                         tok_clean = tok.strip("\"'")
                         if not tok_clean:
                             continue
-                        raw_posix = tok_clean.replace("\\", "/")
-                        if raw_posix.startswith("./"):
-                            raw_posix = raw_posix[2:]
+                        raw_posix = posixpath.normpath(tok_clean.replace("\\", "/"))
                         if raw_posix.casefold().startswith("hooks/"):
                             referenced.add("hooks/" + raw_posix[6:])
                             continue
-                        exp_posix = str(Path(tok_clean).expanduser()).replace("\\", "/")
+                        exp_posix = posixpath.normpath(str(Path(tok_clean).expanduser()).replace("\\", "/"))
                         if exp_posix.casefold().startswith(norm_hooks + "/"):
                             referenced.add("hooks/" + exp_posix[len(norm_hooks) + 1:])
     return {r.casefold() for r in referenced}
@@ -881,6 +884,9 @@ def _iter_managed_scope_files(
     root: Path,
     client: str,
     ledger_relpaths: set[str],
+    *,
+    plan: DeployPlan,
+    script_rels: set[str],
 ) -> tuple[list[Path], set[Path]]:
     """枚举目标端受管子目录（skills/cae-*、hooks/、agents/、commands/ 等）及账本登记路径下的存量文件与候选空目录。"""
     fs_root = core.win_fs_path(root)
@@ -891,6 +897,14 @@ def _iter_managed_scope_files(
     found_files: dict[str, Path] = {}
     cand_dirs: set[Path] = set()
 
+    # 限定到同目录的受管脚本词干，源文件已消失时仍能回收孤儿字节码。
+    cache_sources: dict[Path, set[Path]] = {}
+    for rel in ledger_relpaths | script_rels:
+        if rel.endswith(".py") and ".local." not in rel and ".." not in Path(rel).parts:
+            script = root / rel
+            if script.is_relative_to(root) and script.stem.isidentifier():
+                cache_sources.setdefault(script.parent / "__pycache__", set()).add(script)
+
     def _scan_subtree(sub_root: Path, *, skip_hook_runtime_state: bool = False) -> None:
         fs_sub = core.win_fs_path(sub_root)
         if not fs_sub.is_dir() or not core.is_safe_local_path(sub_root):
@@ -898,12 +912,16 @@ def _iter_managed_scope_files(
         cand_dirs.add(sub_root)
         for item_fs in sorted(fs_sub.rglob("*")):
             rel_parts = item_fs.relative_to(fs_sub).parts
-            if "__pycache__" in rel_parts:
-                continue
-            if skip_hook_runtime_state and rel_parts and rel_parts[0] in ("state", "logs"):
+            if skip_hook_runtime_state and rel_parts and os.path.normcase(rel_parts[0]) in ("state", "logs"):
                 continue
             clean_item = sub_root.joinpath(*rel_parts)
             if not core.is_safe_local_path(clean_item):
+                continue
+            if "__pycache__" in rel_parts:
+                if item_fs.is_dir() and rel_parts[-1] == "__pycache__":
+                    for script in cache_sources.get(clean_item, ()):
+                        if not core.win_fs_path(script).exists():
+                            _retire_matching_pyc(plan, script)
                 continue
             if item_fs.is_dir():
                 cand_dirs.add(clean_item)
@@ -955,7 +973,7 @@ def _iter_managed_scope_files(
     for lrel in sorted(ledger_relpaths):
         if lrel in shared_skip or lrel in found_files:
             continue
-        if lrel.startswith(("hooks/state/", "hooks/logs/")):
+        if os.path.normcase(lrel).replace("\\", "/").startswith(("hooks/state/", "hooks/logs/")):
             continue
         lp = root.joinpath(*lrel.split("/"))
         if core.is_safe_local_path(lp) and core.win_fs_path(lp).is_file():
@@ -974,6 +992,7 @@ def _reconcile_legacy_with_hash_ledger(
     client: str,
     ledger: dict[str, set[str]],
     canonical_templates: Mapping[str, set[str]] | None = None,
+    historical_scripts: Iterable[str] = (),
 ) -> None:
     """按历史静态哈希与规范化模板精确清理未改动旧受管文件，完整保留用户自建与已改写文件。"""
     if client == "claude" and core.win_fs_path(root / "hooks.json").is_file():
@@ -982,7 +1001,10 @@ def _reconcile_legacy_with_hash_ledger(
     active_paths = set(plan.writes) | {src for src, _ in plan.migrations} | {dst for _, dst in plan.migrations}
     protected_hook_rels = _custom_referenced_hook_relpaths(plan, root, client)
     canon_map = canonical_templates or {}
-    existing_files, cand_dirs = _iter_managed_scope_files(root, client, set(ledger) | set(canon_map))
+    script_rels = {p.relative_to(root).as_posix() for p in plan.writes if p.is_relative_to(root)}
+    existing_files, cand_dirs = _iter_managed_scope_files(
+        root, client, set(ledger) | set(canon_map), plan=plan, script_rels=script_rels.union(historical_scripts),
+    )
 
     for fpath in existing_files:
         if fpath in active_paths or fpath in plan.retire_files or fpath in plan.preserved_user_files:
@@ -1169,11 +1191,7 @@ def build_install_plan(
             _config_write(plan, oc_cfg, merged_oc)
             _config_write(plan, oc_own, ownership_text)
 
-        known_managed_rels = (
-            set(client_ledger)
-            | set(client_canon)
-            | (set(v7_ledger_all.get(client) or {}) if historical_ledger is None else set())
-        )
+        known_hashes = (v7_ledger_all.get(client) or {}) if prev_manifest is not None else client_ledger
         shared_skip = _SHARED_MERGED_HOST_RELPATHS.get(client, frozenset())
         for wpath, payload in sorted(plan.writes.items(), key=lambda kv: kv[0].as_posix()):
             if not wpath.is_relative_to(root):
@@ -1183,10 +1201,13 @@ def build_install_plan(
                 continue
             existing_raw = _read_file(wpath)
             plan.observed[wpath] = existing_raw
-            if existing_raw is None:
+            if existing_raw is None or existing_raw == payload:
                 continue
-            if existing_raw != payload and rel not in known_managed_rels:
-                raise ValueError(f"拒绝覆盖未登记受管归属的已有同名文件 ({rel}): {wpath}")
+            if prev_manifest is not None and rel in prev_manifest["files"]:
+                continue
+            if _matches_historical_or_canonical_hash(rel, existing_raw, known_hashes, client_canon):
+                continue
+            raise ValueError(f"拒绝覆盖未登记受管归属的已有同名文件 ({rel}): {wpath}")
 
         # 4. 写入当前客户端受管哈希账本 .user-guard-manifest.json
         plan.writes[manifest_path] = _build_manifest_bytes(
@@ -1200,7 +1221,11 @@ def build_install_plan(
 
         # 5. 按历史 SHA-256 账本核销旧受管文件（仅精确命中路径+哈希者入 planned_deletions，其余全部入 preserved_user_files）
         if core.win_fs_path(old_local).is_file():
-            if (old_local, new_local) in plan.migrations or _read_file(old_local) == _read_file(new_local):
+            old_data = plan.observed[old_local] = _read_file(old_local)
+            new_data = plan.observed[new_local] = _read_file(new_local)
+            if (old_local, new_local) in plan.migrations or (old_data is not None and old_data == new_data):
+                if new_data is not None:
+                    plan.duplicate_profiles[old_local] = new_local
                 if old_local not in plan.retire_files:
                     plan.retire_files.append(old_local)
             else:
@@ -1208,7 +1233,9 @@ def build_install_plan(
                     plan.preserved_user_files.append(old_local)
                 plan.preserved_notes.append(f"新旧个人配置不同，保留两份供核对: {old_local}")
 
-        _reconcile_legacy_with_hash_ledger(plan, root, client, client_ledger, client_canon)
+        _reconcile_legacy_with_hash_ledger(
+            plan, root, client, client_ledger, client_canon, v7_ledger_all.get(client, {}),
+        )
 
     return plan
 
@@ -1216,19 +1243,13 @@ def build_install_plan(
 def _backup_root(sandbox: bool) -> Path:
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
     if sandbox:
-        dir_name = (
-            f"cae-runtime-sandbox-backups-{os.getuid()}"
-            if os.name != "nt" and hasattr(os, "getuid")
-            else "cae-runtime-sandbox-backups"
-        )
-        base = Path(tempfile.gettempdir()) / dir_name
-    else:
-        state = (
-            Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
-            if os.name == "nt"
-            else Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
-        )
-        base = state / "cae-runtime" / "backups"
+        return Path(tempfile.mkdtemp(prefix=f"cae-sbx-bak-{ts}_"))
+    state = (
+        Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        if os.name == "nt"
+        else Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+    )
+    base = state / "cae-runtime" / "backups"
     if not core.is_safe_local_path(base):
         raise ValueError("备份目录包含无效路径")
     core.win_fs_path(base).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1317,14 +1338,17 @@ def _changes(plan: DeployPlan) -> dict[Path, tuple[bytes | None, bytes | None]]:
         data = _read_file(src)
         if data is None or _read_file(dst) is not None:
             raise ValueError("个人配置在迁移前发生变化")
-        plan.observed[src] = data
-        plan.observed[dst] = None
+        plan.observed.setdefault(src, data)
+        plan.observed.setdefault(dst, None)
         expected[dst] = data
     for path in plan.retire_files:
         if path in expected:
             raise ValueError(f"文件同时列为写入和删除目标: {path}")
         expected[path] = None
 
+    for dst in plan.duplicate_profiles.values():
+        if _read_file(dst) != plan.observed[dst]:
+            raise ValueError(f"生成预演后个人配置已变化: {dst}")
     changes = {}
     for path, after in expected.items():
         before = _read_file(path)
@@ -1335,10 +1359,7 @@ def _changes(plan: DeployPlan) -> dict[Path, tuple[bytes | None, bytes | None]]:
     return changes
 
 
-def _backup(changes: dict[Path, tuple[bytes | None, bytes | None]], sandbox: bool) -> Path | None:
-    if not any(before is not None for before, _ in changes.values()):
-        return None
-    directory = _backup_root(sandbox)
+def _write_backup(changes: dict[Path, tuple[bytes | None, bytes | None]], directory: Path) -> None:
     manifest = []
     for idx, (path, (before, _)) in enumerate(changes.items()):
         name = f"{idx:04d}_{path.name}" if before is not None else None
@@ -1346,7 +1367,30 @@ def _backup(changes: dict[Path, tuple[bytes | None, bytes | None]], sandbox: boo
             core.atomic_write_bytes(directory / name, before, reject_hardlink=True)
         manifest.append({"path": str(path), "original": name})
     core.atomic_write_json(directory / "manifest.json", manifest, reject_hardlink=True)
-    return directory
+
+
+def _remove_sandbox_backup(directory: Path) -> None:
+    """只解除本次临时备份中的只读属性，不跟随链接修改外部文件。"""
+    if not core.is_safe_local_path(directory):
+        raise ValueError(f"沙盒备份目录不安全: {directory}")
+    root = core.win_fs_path(directory)
+    root.chmod(0o700)
+    for parent, dirs, files in root.walk():
+        dirs[:] = [name for name in dirs if not core.is_reparse_or_link(parent / name)]
+        for name in dirs:
+            (parent / name).chmod(0o700)
+        for name in files:
+            path = parent / name
+            if not core.is_reparse_or_link(path) and path.lstat().st_nlink == 1:
+                path.chmod(0o600)
+    for delay in (*_WIN_TRANSIENT_FS_DELAYS, 0.0):
+        try:
+            shutil.rmtree(root)
+            return
+        except OSError as exc:
+            if os.name != "nt" or not delay or getattr(exc, "winerror", None) not in (5, 32, 145):
+                raise
+            time.sleep(delay)
 
 
 def apply_plan(
@@ -1368,7 +1412,7 @@ def apply_plan(
                 raise ValueError(f"拒绝在 POSIX 文件系统落盘 Windows 盘符或扩展设备路径: {cand}")
     changes = _changes(plan)
     journal = undo if undo is not None else ChangeSet()
-    backup_dir = None if dry_run else _backup(changes, sandbox)
+    backup_dir = None
     retire_dirs = set(plan.retire_dirs)
     for parent in plan.retire_dirs:
         for path in plan.retire_files:
@@ -1376,11 +1420,16 @@ def apply_plan(
                 retire_dirs.update(d for d in path.parents if parent in d.parents)
 
     try:
+        if not dry_run and any(before is not None for before, _ in changes.values()):
+            backup_dir = _backup_root(sandbox)
+            _write_backup(changes, backup_dir)
         for path, (before, after) in changes.items():
             if dry_run:
                 action = "RETIRE" if after is None else "WRITE"
                 print(f"[Dry-Run {action}] {path}")
                 continue
+            if path in plan.duplicate_profiles and _read_file(plan.duplicate_profiles[path]) != before:
+                raise ValueError(f"删除前个人配置已变化: {path}")
             if _read_file(path) != before:
                 raise ValueError(f"配置在核对后发生变化: {path}")
             journal.files[path] = (before, after)
@@ -1392,11 +1441,21 @@ def apply_plan(
                         break
                     journal.created_dirs.add(parent)
                 core.atomic_write_bytes(path, after, reject_hardlink=True)
+        if sandbox and backup_dir is not None:
+            pending, backup_dir = backup_dir, None
+            _remove_sandbox_backup(pending)
         if not dry_run:
             _prune_empty(retire_dirs)
     except BaseException:
         journal.rollback()
+        if sandbox and backup_dir is not None:
+            pending, backup_dir = backup_dir, None
+            _remove_sandbox_backup(pending)
         raise
+    finally:
+        if sandbox and backup_dir is not None and dry_run:
+            _remove_sandbox_backup(backup_dir)
+            backup_dir = None
     if dry_run:
         for dpath in sorted(retire_dirs):
             if core.win_fs_path(dpath).is_dir():
@@ -1471,19 +1530,14 @@ def uninstall_clients(
             if raw_codex is not None:
                 codex_own = parsed_manifest.get("codex_config_ownership") if parsed_manifest else None
                 try:
-                    if codex_own is not None:
-                        stripped_toml, should_del_toml = render.strip_codex_config_toml_with_ownership(
-                            raw_codex, codex_own
-                        )
-                    else:
-                        # 无 manifest 存量 V7 目录：先校验语法；若字节精确命中 V7 默认 config.toml 哈希则删除，否则仅解析不误删用户配置
-                        render.tomllib.loads(raw_codex)
+                    stripped_toml, should_del_toml = render.strip_codex_config_toml_with_ownership(
+                        raw_codex, codex_own, hooks_path=root / "hooks.json",
+                    )
+                    if codex_own is None:
                         raw_codex_bytes = plan.observed.get(codex_cfg) or b""
                         v7_cfg_hashes = (v7_ledger_all.get("codex") or {}).get("config.toml", set())
                         if hashlib.sha256(raw_codex_bytes).hexdigest() in v7_cfg_hashes:
                             stripped_toml, should_del_toml = "", True
-                        else:
-                            stripped_toml, should_del_toml = raw_codex, False
                 except (ValueError, render.tomllib.TOMLDecodeError) as exc:
                     raise ValueError(f"配置文件解析失败 ({codex_cfg}): {exc}") from exc
                 if should_del_toml:
@@ -1568,7 +1622,10 @@ def uninstall_clients(
                     current_expected_bytes.setdefault(name, set()).add(_read_repo_bytes(repo, name))
 
         protected_hook_rels = _custom_referenced_hook_relpaths(plan, root, client)
-        existing_files, cand_dirs = _iter_managed_scope_files(root, client, set(combined_ledger) | set(client_canon))
+        existing_files, cand_dirs = _iter_managed_scope_files(
+            root, client, set(combined_ledger) | set(client_canon),
+            plan=plan, script_rels=set(current_expected_bytes),
+        )
         for fpath in existing_files:
             if fpath in plan.retire_files:
                 continue

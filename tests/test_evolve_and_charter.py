@@ -3,6 +3,7 @@
 """L3 演进核查（实机 CLI 动态子集核对、WSL 崩溃防洗白、版本与适配检查）、静态全景 SVG 与总纲核验器单元测试。"""
 from __future__ import annotations
 import ast
+from http.client import IncompleteRead
 import json
 import os
 import shutil
@@ -41,7 +42,7 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
         self.assertFalse(hasattr(runtime_panorama, "_sanitize_charter_text"))
         payload = runtime_panorama.build_runtime_panorama_payload(REPO_ROOT)
         self.assertEqual(payload["version"], core.read_repo_version(REPO_ROOT))
-        self.assertEqual(payload["version"], "8.0.1")
+        self.assertEqual(payload["version"], "8.1.0")
         self.assertEqual(len(payload["layers"]), 6)
         self.assertNotIn("numerical", payload["layers"])
         self.assertIn("axioms", payload["layers"])
@@ -138,7 +139,7 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
             local_dsh_prof={},
         )
         self.assertNotIn("claude_native_endpoint_fallback_risk", {w["code"] for w in native_claude_cfg["warnings"]})
-        # 3) 实机 CLI 动态子集核对：不跳过 source=="profile" 陈旧项，检出 live_cli 新型号、missing_live_models 与窗口偏移
+        # 3) 核对现役型号、缺失项和陈旧项，并区分窗口一致与偏移。
         fake_fleet = {
             "clients": {
                 "agy": {
@@ -168,8 +169,12 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
         stale_slugs = {x["slug"] for x in rec["stale_profile_models"]}
         self.assertIn("gemini-4-carbon", stale_slugs)
         self.assertFalse(rec["live_cli_reconciliation"]["agy"]["subset_reconciled"])
-        self.assertEqual(len(rec["context_window_drifts"]), 1)
-        self.assertEqual(rec["context_window_drifts"][0]["slug"], "gpt-6-luna")
+        self.assertEqual(rec["context_window_drifts"], [])
+        self.assertNotIn("sync_model_context_windows", {p["kind"] for p in rec["recommended_profile_updates"]})
+        # 仅更改模拟目录中的上限，确认仍能检出真实偏移。
+        fake_fleet["clients"]["codex"]["models"][0]["max_context_window"] = 872001
+        drifted = evolve.build_llm_recommendations(fake_fleet, profile, offline=True)
+        self.assertEqual([d["slug"] for d in drifted["context_window_drifts"]], ["gpt-6-luna"])
 
     def test_ascii_lookaround_secret_redaction_and_version_helpers(self) -> None:
         tok_sk = "sk-proj-" + ("A" * 24)
@@ -393,7 +398,8 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
         with tempfile.TemporaryDirectory(prefix="test-charter-svg-priv-") as tmp:
             sb = Path(tmp).resolve()
             (sb / "docs" / "assets").mkdir(parents=True)
-            (sb / "CHARTER.md").write_text("# CHARTER\n\n[broken](docs/missing.md)\n", encoding="utf-8")
+            (sb / "CHARTER.md").write_text("# CHARTER\n~~~\n[example](fake.md)\n~~~\n"
+                                             "````\n```\n````\n[broken](docs/missing.md)\n", encoding="utf-8")
             (sb / "AGENTS.md").write_bytes(b"# Huge\n" + (b"x" * 3600))
             (sb / "docs" / "assets" / "axiom-machine-panorama.svg").write_text(
                 '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><script>alert(1)</script></svg>\n',
@@ -409,6 +415,7 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
             joined = "\n".join(res_svg["issues"])
             self.assertIn("AGENTS.md UTF-8 字节数超限", joined)
             self.assertIn("docs/missing.md", joined)
+            self.assertNotIn("fake.md", joined)
             self.assertIn("<script>", joined)
             self.assertIn("外链或脚本协议引用", joined)
             self.assertIn("runtime-architecture-panorama.html", joined)
@@ -420,6 +427,84 @@ class TestRuntimeEvolveAndGuards(_AllowlistedSkipTestCase):
             p_joined = "\n".join(priv["issues"])
             self.assertIn("real_sk_token", p_joined)
             self.assertIn("windows_user_path", p_joined)
+
+    def test_offline_scan_read_failures(self):
+        with mock.patch.object(evolve.urllib.request, "urlopen", side_effect=IncompleteRead(b"abc")):
+            self.assertEqual(evolve._fetch_url_text("https://example.org", retries=1), (None, "IncompleteRead"))
+            self.assertEqual(evolve._extension_release("x.y", "vscode", offline=False)["error"], "IncompleteRead")
+        with mock.patch.object(os, "fdopen", side_effect=PermissionError) as stream:
+            self.assertEqual(evolve._read_asar_pkg_version(REPO_ROOT / "VERSION"), "")
+            with self.assertRaises(OSError):
+                os.fstat(stream.call_args.args[0])
+        with (mock.patch.object(os, "name", "posix"), mock.patch.object(shutil, "which", return_value="dpkg-query"),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "1.2.3-rc.1-1"))):
+            self.assertEqual(evolve._detect_linux_dpkg_version("pkg"), "1.2.3-rc.1")
+
+    def test_scan_peer_structure_and_stages(self):
+        for env, audit in (({}, {}), ({"clients": {"codex": None}}, {}), ({"clients": {}}, [1]),
+                           ({"clients": {"codex": {"cli_installations": [{}, {}]}}}, {})):
+            payload = {"environments": [{"system": "wsl", "ok": True, **env} if env else {}],
+                       "upgrade_audit": audit, "adaptation_audit": {"ok": True}}
+            with (mock.patch.object(os, "name", "nt"), mock.patch.object(probe, "safe_which", return_value="wsl"),
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(payload)))):
+                peer = evolve._scan_wsl_peer(REPO_ROOT, app="codex", runtime_only=False, no_zotero=True)
+                self.assertFalse(peer["ok"])
+                self.assertFalse(peer["adaptation_ok"])
+        with mock.patch.object(evolve, "_run_help_text", return_value="remote_control stable true\nmulti_agent removed true"):
+            stages = evolve._probe_codex_feature_stages("codex")
+            self.assertNotIn("remote_control", stages["removed"])
+            self.assertNotIn("multi_agent", stages["deprecated"])
+            self.assertIn("multi_agent", stages["removed"])
+        audit = evolve.audit_client_adaptation(REPO_ROOT, {}, {}, help_overrides={"dsh": "  --profile  Deprecated"})
+        self.assertTrue(audit["deprecated_flag_signals"])
+
+    def test_compaction_precision_and_model_selection(self):
+        self.assertEqual(evolve._parse_token_count("256.001k"), 256001)
+        for val in ("NaN%", "Inf%", "9" * 309, 10**309):
+            self.assertIsNone(evolve._parse_compaction_buffer_ratio(val))
+        warnings = []
+        evolve._audit_claude_agent_config({"claude_settings_tuning": {"auto_compact_window": "190000"}}, {}, [], warnings)
+        self.assertIn("claude_auto_compact_headroom_low", [w["code"] for w in warnings])
+        codex = {"present": True, "context_window": 500000}
+        warnings = []
+        evolve._audit_codex_agent_config({}, {}, {}, codex, [], None, warnings)
+        self.assertLessEqual(warnings[0]["recommended"]["model_auto_compact_token_limit"], 425000)
+        for order in ("ab", "ba"):
+            models = {k: {"limit": {"context": 500000 if k == "a" else 1000000}} for k in order}
+            cfg = {"present": True, "model": "openai/b", "providers": {"openai": {"models": models}},
+                   "compaction": {"buffer": 100000}}
+            warnings = []
+            evolve._audit_opencode_agent_config({}, {}, cfg, [], warnings)
+            self.assertIn("opencode_compaction_headroom_low", [w["code"] for w in warnings])
+
+    def test_charter_rejects_invalid_imports_hooks_and_assets(self):
+        imports = charter_check._imported_modules(REPO_ROOT / "runtime/abc/x.py", REPO_ROOT, ast.parse("from ... import core"))
+        self.assertIn("<invalid_relative_import>", imports)
+        tree = ast.parse("try:\n import runtime.l0_core.core\nexcept ModuleNotFoundError:\n import core")
+        self.assertFalse(charter_check._has_deployed_dual_import_fallback(tree))
+        for client, event in (("codex", "Stop"), ("antigravity", "PreInvocation"), ("claude", "UserPromptSubmit"),
+                              ("codex", "PostToolUse")):
+            config = render.render_hooks_json(client, "/bin/python", REPO_ROOT, platform_name="posix")
+            if event == "PostToolUse":
+                config["hooks"][event][0]["hooks"].clear()
+            else:
+                del config["hooks"][event]
+            issues = charter_check._check_hook_config(json.dumps(config), client, "posix", client, "/bin/python", REPO_ROOT)
+            self.assertTrue(any(event in i for i in issues))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for raw in ("{", "null", '{"source_extensions":[null]}', '{"project_files":[1,{}],"source_extensions":[]}'):
+                (root / "asset-licenses.json").write_text(raw, encoding="utf-8")
+                issues = charter_check._check_version_and_asset_manifest(root)["issues"]
+                self.assertTrue(any("asset-licenses.json" in i for i in issues))
+            (root / ".git").write_text("gitdir: C:\\Users\\" + "demo\\repo\n", encoding="utf-8")
+            self.assertTrue(charter_check._check_privacy_and_redaction(root)["ok"])
+
+
+def _check_with_replay(check):
+    """每次在当前环境实际重放，避免跨工具链复用成功结果。"""
+    return check(REPO_ROOT)
+
 
 class TestCharterFullAndLeanMasterCheck(_AllowlistedSkipTestCase):
     def test_charter_h1_fixture_ids_and_results_offline(self) -> None:
@@ -533,13 +618,13 @@ class TestCharterFullAndLeanMasterCheck(_AllowlistedSkipTestCase):
                 missing_lean = charter_check._check_axioms_and_lean_single_source(REPO_ROOT)
             self.assertFalse(missing_lean["ok"])
             self.assertFalse(missing_lean["lean_kernel_replayed"])
-        norm4 = charter_check._check_axioms_and_lean_single_source(REPO_ROOT)
+        norm4 = _check_with_replay(charter_check._check_axioms_and_lean_single_source)
         self.assertTrue(norm4["ok"], norm4["issues"])
         self.assertTrue(norm4["lean_kernel_replayed"])
         self.assertEqual(norm4["fixture_case_count"], 23)
 
     def test_charter_master_check_all_eight_norms(self) -> None:
-        report = charter_check.verify_charter(REPO_ROOT)
+        report = _check_with_replay(charter_check.verify_charter)
         self.assertTrue(report["ok"], json.dumps(report, ensure_ascii=False, indent=2))
         self.assertEqual(report["passed_count"], 8)
         self.assertEqual(report["failed_checks"], [])

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+from copy import deepcopy
 import re
 import sys
 from typing import NamedTuple
@@ -19,7 +21,8 @@ QUESTION_CARD_TOOLS = frozenset({
 CARD_NAMES = frozenset(name.casefold() for name in QUESTION_CARD_TOOLS)
 _INTERNAL = {"system", "developer", "hook", "tool", "reasoning", "analysis", "system_message"}
 _RECEIPT = re.compile(r"^\s*\[Message\][^\n]*?sender=(\S+)[^\n]*?content=(.*)", re.S)
-_ANSWER = re.compile(r"(?m)^[ \t]*A1[ \t]*[:：][ \t]*")
+_TIMING = re.compile(r"\A[ \t]*Created At:[^\n]*\n[ \t]*Completed At:[^\n]*\n[ \t]*Duration:[^\n]*\n")
+_CARD_LABEL = re.compile(r"(?m)^[ \t]*([QA])([0-9]+)[ \t]*[:：][ \t]*")
 _HOST_TAG = re.compile(r"<(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|environment_context)\b", re.I)
 _CANCEL = {"cancelled", "canceled", "user_canceled", "user_cancelled", "skipped"}
 _INCOMPLETE = _CANCEL | {"failed", "error"}
@@ -51,6 +54,13 @@ def sidechain(row: dict) -> bool:
     return any(obj.get("isSidechain") for record in carriers(row) for obj in _metadata(record))
 
 
+def agent_source(source) -> bool:
+    if isinstance(source, dict):
+        return (bool(source.get("subagent")) or "guardian_review" in source or "thread_spawn" in source
+                or source.get("type") in ("subagent", "guardian_review"))
+    return isinstance(source, str) and source.strip().casefold() in {"agent", "subagent", "guardian_review"}
+
+
 def subagent(row: dict) -> bool:
     """核查会话、消息与元数据中显式标注的子代理来源。"""
     if kind(row) == "session":
@@ -64,9 +74,9 @@ def subagent(row: dict) -> bool:
         for obj in _metadata(record):
             source = obj.get("source")
             if (obj.get("isSidechain") or obj.get("agent_id") or obj.get("agentId")
-                    or (isinstance(source, dict) and bool(source.get("subagent")))
+                    or agent_source(source)
                     or any(str(obj.get(k)).strip().casefold() in {"agent", "subagent"}
-                           for k in ("source", "role", "author"))):
+                           for k in ("role", "author"))):
                 return True
     return False
 
@@ -92,7 +102,7 @@ _CODEX_THREAD_SCOPED_TAGS = frozenset({
 })
 
 
-def _session_values(row: dict, *, include_thread=False):
+def _session_fields(row: dict, *, include_thread=False):
     tag = kind(row)
     pay = row.get("payload") if isinstance(row.get("payload"), dict) else None
     codex_thread_scoped = (
@@ -114,18 +124,34 @@ def _session_values(row: dict, *, include_thread=False):
                 if k in obj:
                     if codex_thread_scoped and obj is pay and k in ("session_id", "sessionId"):
                         continue
-                    yield obj[k]
+                    yield obj, k
     if codex_thread_scoped and pay is not None:
         if tag == "session_meta":
-            yield pay.get("id")
+            yield pay, "id"
         elif not include_thread:
             for k in ("thread_id", "threadId"):
                 if k in pay:
-                    yield pay[k]
+                    yield pay, k
     elif include_thread and tag == "session_meta" and pay is not None:
-        yield pay.get("id")
+        yield pay, "id"
     if include_thread and tag == "session" and "id" in row and "data" not in row and "payload" not in row:
-        yield row.get("id")
+        yield row, "id"
+
+
+def _session_values(row: dict, *, include_thread=False):
+    for obj, key in _session_fields(row, include_thread=include_thread):
+        yield obj.get(key)
+
+
+def rewrite_session_aliases(row: dict, aliases: tuple[str, ...], logical_sid: str) -> dict:
+    """只改写归属核验读取的字段，保留原记录和工具参数。"""
+    if not any(value in aliases for value in _session_values(row, include_thread=True)):
+        return row
+    out = deepcopy(row)
+    for obj, key in _session_fields(out, include_thread=True):
+        if obj.get(key) in aliases:
+            obj[key] = logical_sid
+    return out
 
 
 def session_ids(row: dict) -> tuple[str, ...]:
@@ -307,17 +333,19 @@ def _agent_source(record: dict) -> bool:
 def _visible_blocks(raw, records):
     """逐块核对所有层次声明的来源。长度不符时无法安全地按位置配对。"""
     origins = []
+    kinds = []
     for record in records:
         if _agent_source(record):
             return []
         for meta in _metadata(record):
-            if "content_item_metadata" not in meta:
-                continue
-            items = meta["content_item_metadata"]
-            if not isinstance(raw, list) or not isinstance(items, list) or len(raw) != len(items):
-                return []
-            origins.append(items)
-    if not origins:
+            for key, target in (("content_item_metadata", origins), ("content_item_kinds", kinds)):
+                if key not in meta:
+                    continue
+                items = meta[key]
+                if not isinstance(raw, list) or not isinstance(items, list) or len(raw) != len(items):
+                    return []
+                target.append(items)
+    if not origins and not kinds:
         return raw
 
     def allowed(item):
@@ -325,9 +353,13 @@ def _visible_blocks(raw, records):
             return False
         source = item["provenance"]
         return source.get("type") == "user" and not any(
-            hidden(src) or sidechain(src) or _agent_source(src) for src in (item, source))
+            hidden(src) or subagent(src) or _agent_source(src) for src in (item, source))
 
-    return [block for i, block in enumerate(raw) if all(allowed(items[i]) for items in origins)]
+    return [
+        block for i, block in enumerate(raw)
+        if all(isinstance(tags[i], str) and tags[i].startswith("user") for tags in kinds)
+        and all(allowed(items[i]) for items in origins)
+    ]
 
 
 def user_blocks(raw, *records):
@@ -341,7 +373,7 @@ def user_texts(raw):
             yield block
         elif (isinstance(block, dict) and block.get("type") in (None, "input_text", "text")
               and block.get("role", "user") in ("human", "user")
-              and not sidechain(block) and not hidden(block) and not _agent_source(block)
+              and not subagent(block) and not hidden(block) and not _agent_source(block)
               and not any(k in block for k in ("functionCall", "toolResult", "tool_result"))):
             text = block.get("text", block.get("content"))
             if isinstance(text, str):
@@ -507,23 +539,41 @@ def _native_tool_events(row: dict):
                 yield ("tool_use", ident), False
 
 
+def _agy_reply(value: str) -> CardReply:
+    """只解析提问工具的结果。多题时按原顺序保留题干与答案。"""
+    content = _HOST_TAG.split(_TIMING.sub("", value, count=1), maxsplit=1)[0].strip()
+    labels = list(_CARD_LABEL.finditer(content))
+    if not labels or labels[0].start():
+        return CardReply("failed")
+    questions = labels[0][1] == "Q"
+    if questions and len(labels) % 2:
+        return CardReply("failed")
+    for i, label in enumerate(labels):
+        expected = ("QA"[i % 2], str(i // 2 + 1)) if questions else ("A", str(i + 1))
+        end = labels[i + 1].start() if i + 1 < len(labels) else len(content)
+        text = content[label.end():end].rstrip()
+        if label.groups() != expected or not text or text[0].isspace():
+            return CardReply("failed")
+        if label[1] == "A" and text.casefold() in _CANCEL:
+            return CardReply("skipped")
+    return CardReply("answered", content if questions else content[labels[0].end():])
+
+
 class CardTracker:
-    """每条转录独立维护。旧协议只接受相邻的单个提问与非空答复。"""
+    """按调用顺序消费同轮结果。普通工具也占一个位置，不得借用提问的答复位置。"""
 
     def __init__(self, session_id: str = ""):
         self.session_id = session_id
-        self.pending: tuple[str, str] | None = None
+        self.pending: deque[tuple[str, str]] = deque()
         self.native = None
 
     def reset(self) -> None:
-        self.pending = None
+        self.pending.clear()
         self.native = None
 
     def observe(self, row: dict) -> CardReply | None:
         if subagent(row):
-            # 子代理不能应答主会话。缺少调用标识时，插入一行即失去相邻证据。
-            if self.pending and not self.pending[1]:
-                self.pending = None
+            self._drop_unidentified()
             return None
         tag = kind(row)
         ids = session_ids(row)
@@ -533,6 +583,7 @@ class CardTracker:
                 return None
             self.session_id = ids[0]
         if tag == "system_message":
+            self._drop_unidentified()
             return None
         for key, started in _native_tool_events(row):
             if started:
@@ -540,29 +591,36 @@ class CardTracker:
             elif key == self.native:
                 self.reset()
                 return CardReply("completed")
-        pending, self.pending = self.pending, None
         if tag != "generic":
-            # 有调用标识时允许同端子代理回执穿插。无标识的旧协议无法跨记录推定配对。
-            if pending and pending[1] and (request := agy_input(row)) and request.role == "receipt":
-                self.pending = pending
+            if self.pending and (request := agy_input(row)) and request.role == "receipt":
+                self._drop_unidentified()
                 return None
+            self.pending.clear()
             if tag in _AGY_CALLS or (
                     isinstance(row.get("plannerResponse"), dict) or isinstance(row.get("askQuestion"), dict)):
                 calls = list(tool_calls(row))
-                if len(calls) == 1:
-                    name, ident = calls[0]
-                    if name.casefold() in CARD_NAMES and ident is not None:
-                        self.pending = (name.casefold(), ident)
+                declared = sum(len(container[key]) for container in (row, row.get("plannerResponse"))
+                               if isinstance(container, dict) for key in ("toolCalls", "tool_calls")
+                               if isinstance(container.get(key), list))
+                # 跳过的畸形调用会打乱无标识结果的位置，不得压缩队列继续配对。
+                if (len(calls) >= declared and all(ident is not None for _, ident in calls)
+                        and any(name.casefold() in CARD_NAMES for name, _ in calls)):
+                    self.pending.extend((name.casefold(), ident) for name, ident in calls)
             return None
-        if pending is None or "userInput" in row or str(row.get("source") or "").casefold() not in ("", "model"):
+        if not self.pending:
             return None
+        name, ident = self.pending.popleft()
         parts = [row, *(row[k] for k in ("tool_result", "toolResult") if k in row)]
-        for obj in parts:
-            if not isinstance(obj, dict) or subagent(obj) or hidden(obj):
-                return None
-            if any(name.casefold() != pending[0] for name in _tool_names(obj)):
-                return None
-        if _call_id(*parts) != pending[1]:
+        if ("userInput" in row or any(not isinstance(obj, dict)
+                       or any(alias.casefold() != name for alias in _tool_names(obj)) for obj in parts)
+                or _call_id(*parts) != ident):
+            self.pending.clear()
+            return None
+        if name not in CARD_NAMES:
+            return None
+        if (str(row.get("source") or "").casefold() not in ("", "model")
+                or any(subagent(obj) or hidden(obj) for obj in parts)):
+            self.pending.clear()
             return None
         states = {str(r[k]).casefold() for r in parts for k in ("status", "state") if k in r}
         if states and states <= _CANCEL:
@@ -572,13 +630,7 @@ class CardTracker:
         value = row.get("content")
         if not isinstance(value, str):
             return CardReply("failed")
-        content = _HOST_TAG.split(value, maxsplit=1)[0]
-        match = _ANSWER.search(content)
-        if not match or _ANSWER.search(content, match.end()):
-            return CardReply("failed")
-        answer = content[match.end():].rstrip()
-        if not answer or answer[0].isspace():
-            return CardReply("failed")
-        if answer.casefold() in _CANCEL:
-            return CardReply("skipped")
-        return CardReply("answered", answer)
+        return _agy_reply(value)
+
+    def _drop_unidentified(self) -> None:
+        self.pending = deque(pair for pair in self.pending if pair[1])

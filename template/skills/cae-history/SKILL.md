@@ -1,7 +1,7 @@
 ---
 name: cae-history
 description: >-
-  将五客户端可见会话脱敏归档至本机与可选私人云盘，提供采集、检索索引与云盘同步三项独立状态查询、SQLite FTS5 全文检索、最新优先时间窗游标翻页（since --cwd --cursor）及定时增量采集。仅在跨会话历史检索、课题时间窗回顾或归档同步排查时加载；日常代码实现与无需查阅历史记录的任务勿加载。
+  将五客户端可见会话脱敏归档至本机与可选私人云盘，提供采集、检索索引与云盘同步三项独立状态查询、SQLite FTS5 全文检索、按最近活动时间倒序查询会话摘要及定时增量采集。仅在跨会话历史检索、课题时间窗回顾或归档同步排查时加载；日常代码实现与无需查阅历史记录的任务勿加载。
 ---
 
 # 会话历史脱敏归档与检索（cae-history）
@@ -12,11 +12,11 @@ description: >-
 
 ## 本机归档、检索索引与云盘同步状态
 
-`status`、`sync`、`on-stop` 与 `reindex` 统一返回三项彼此独立的状态指标：
+`status`、`sync` 和 `reindex` 分别报告以下三项状态。`on-stop` 实际执行同步时也返回这些指标。未配置、已停用或锁忙时可能跳过采集，不返回三项指标。
 
-- `local_capture_ok`（布尔值）：反映本机采集与 `archive/` 归档目录是否正常。命中 `--exclude` 排除路径或通配规则的会话会立即清理 `pending/` 暂存且不留存任何对话正文，仅在 `state/excluded_seen.json` 记录 7 天有效期的文件统计元数据（`path_sha256`、`size`、`mtime_ns`、`expires_at`），不会导致状态降级；超大或损坏的源日志按 `(path_sha256, size, mtime_ns)` 记录负向状态缓存，原文件未变化时不重复解析报错，亦不采用长时锁死退避。
-- `local_index_ok`（布尔值）：依据 `state/watermarks.json` 中的递增批次序号判定，当且仅当 `index_gen >= capture_gen` 且待更新文档队列 `dirty_doc_ids == []`（为空）时为 `true`。`on-stop` 采集会话后立即对本机 `index/history.db` 执行单文档写入更新；若遇 `SQLITE_BUSY` 锁竞争，会将该文档标识记入 `dirty_doc_ids` 并报告 `local_index_ok: false`，待后续 `on-stop`、`sync` 或 `reindex` 补建待更新索引并清空队列后恢复为 `true`。
-- `cloud_sync_status`（字符串）：取值为 `"ok"`（云盘记录已同步一致）、`"unconfigured"`（未配置云盘目录，纯本机模式）、`"pending"`（云盘离线，或仍有待上传及待回读项）或 `"error"`（云盘清单或写入校验异常）。
+- `local_capture_ok` 表示本机采集状态。`status` 检查待交付目录，`sync` 还检查存储中止、空间不足和文档不可读等错误。正常排除不视为采集失败。命中 `--exclude` 时清除 `pending/` 暂存，不保留正文，仅在 `state/excluded_seen.json` 保存 7 天的文件统计信息。超大或损坏日志的负向缓存仅在记录未满 7 天且路径摘要、大小和修改时间未变时有效，全量回填 `backfill` 忽略该缓存。
+- `local_index_ok` 要求 `state/watermarks.json` 有效、`index_gen >= capture_gen` 且 `dirty_doc_ids` 为空。`status` 和实际同步还核查索引。发布未完成、存在异常旁文件、索引不可读、结构版本不符，或 `capture_gen > 0` 时缺少索引，均返回 `false`。`on-stop` 更新单文档索引遇到 `SQLITE_BUSY` 时，待更新标识保留在队列中。后续同步或重建后须再次核查。
+- `cloud_sync_status` 未配置云盘时为 `unconfigured`，清单或校验出错时为 `error`。无此类错误时，离线、仍有待交付或待回读项，或 `status` 检测到远端批次尚未同步，均记为 `pending`，其余为 `ok`。同步结果中的 `archive.confirmed` 表示归档确认，读回状态另见 `readback`。
 
 ## 只读查询、最新优先时间窗回顾与游标翻页
 
@@ -30,16 +30,17 @@ description: >-
 {{HISTORY_CMD}} schedule install --interval-minutes 300 --dry-run
 {{HISTORY_CMD}} search "关键词" --project proj_a --limit 10
 {{HISTORY_CMD}} since --after 2026-12-10 --cwd . --with-user-turns --limit 30
-{{HISTORY_CMD}} since --after 2026-12-10 --cwd "<任意已登记或未登记课题目录>" --cursor "<上一页 next_cursor>" --with-user-turns
+{{HISTORY_CMD}} since --after 2026-12-10 --cwd . --cursor "<上一页 next_cursor>" --with-user-turns
 {{HISTORY_CMD}} since --after 2026-12-10T00:00:00Z --until 2026-12-15T18:00:00Z --project proj_a --client codex --with-user-turns
 ```
 
-`since` 按逻辑会话合并跨日分卷，支持直接对未预先登记的任意课题目录传入 `--cwd <dir>` 执行规范化路径前缀匹配（Windows 盘符与 WSL `/mnt/<drive>` 自动跨侧映射匹配，无 `cwd_unmatched` 阻断）。返回结果按**最新会话优先（活动时间戳降序）**排列并优先分配摘录配额；当匹配会话超出单页 `--limit` 或单页摘录配额时，返回确定性 `next_cursor`、`truncated: true` 与剩余 `omitted_sessions`，可连续传入 `--cursor <next_cursor>` 翻页直至 `next_cursor` 为 `null` 完成完整时间窗回顾。
+`since` 按逻辑会话合并跨日分卷，按最新活动时间降序返回会话摘要。`--cwd` 可指定未登记的课题目录，按规范化路径前缀匹配，支持 Windows 盘符与 WSL `/mnt/<drive>` 之间的路径映射。首页省略 `--cursor`，续页保持时间窗和筛选条件不变，传入上一页的 `next_cursor`。游标只用于遍历会话摘要。`--with-user-turns` 每个会话最多选取首轮和末 5 轮用户发言，摘录还受字符上限约束。
 
 更新课题基准文件（`.cae/project_anchors.md`）并推进 `last_reorganized_at` 时间戳前，须依次确认：
 
 1. `local_capture_ok` 与 `local_index_ok` 均为 `true`，且 `cloud_sync_status` 为 `"ok"`（或纯本机模式 `"unconfigured"`；已接入云盘时先运行 `sync` 拉取其他设备记录）。
-2. `since` 已翻至末页（`next_cursor` 为 `null` 且 `omitted_sessions: 0`），或返回有效空时间窗（`status` 与 `reason` 均为 `no_match`）。
+2. `since` 各页的 `status` 均为 `ok`，且末页 `next_cursor` 为 `null`、`omitted_sessions` 为 0。若时间窗内无匹配会话，首页的 `status` 和 `reason` 须均为 `no_match`，且 `total_matched` 为 0。索引缺失或不可读时不得推进时间戳。
+3. 使用 `--with-user-turns` 时逐个检查会话的 `omitted_turns` 和 `truncated`。有省略或截断时，先回查归档正文，核实相关发言。
 
 ## 初始化接入、增量同步与索引重建
 
@@ -61,7 +62,11 @@ description: >-
 
 Antigravity、Codex 与 Claude Code 通过会话结束钩子触发 `on-stop` 即时采集与单文档索引；DeepSeek Harness（DSH）与 OpenCode 通过手动或定时任务运行 `sync` 执行增量采集。
 
+增量同步将 Antigravity（AGY）2.0 Swarm 看板 `.system_generated/swarm/board.jsonl` 和计划 `.system_generated/swarm/plan.json` 作为交接附件归档。解析 JSON 后逐字段脱敏。Codex 配置目录下的 `plans/*.md` 仅采集该目录直属的 Markdown 文件，清理并脱敏后归档。同步还会查找各课题对应的工作区外本机状态回执，跳过未结束任务的 `.running.json`。
+
 ## 定时任务注册与隐私脱敏边界
+
+`schedule` 仅管理宿主机默认状态目录。若 `--state-dir`、`CAE_HISTORY_HOME` 或 `UGUARD_HISTORY_STATE_DIR` 指向其他目录或显式传入空值，命令返回 `2`。
 
 安装、修改、恢复或移除系统定时任务前须先获用户批准。Windows 采用 UTF-16 标准任务计划程序可扩展标记语言（XML）配合 `schtasks /Create /XML <xml_path> /TN <name> /F` 注册，Linux 与 WSL 采用 `systemd --user` 定时器；常规重新安装保留既有停用状态，仅在获准恢复运行时附加 `--resume`。
 
@@ -71,4 +76,4 @@ Antigravity、Codex 与 Claude Code 通过会话结束钩子触发 `on-stop` 即
 {{HISTORY_CMD}} schedule remove
 ```
 
-所有入库文本均按美国信息交换标准代码（ASCII）字符边界匹配规则自动脱敏紧邻中日韩文字的应用程序编程接口（API）密钥、邮箱地址、带 Base64 `=` 或 `==` 填充的 `Bearer` 令牌、隐私增强邮件格式（Privacy-Enhanced Mail，简称 PEM）私钥块、`.env` 敏感键值、本机用户主目录路径与内网地址，同时原样保留科学计算术语与无量纲参数。私人云盘同步客户端须排除各客户端原始配置目录、本机历史状态根目录与代码版本库 `.git/`。
+归档前先脱敏，再截取摘要。密钥、邮箱、带填充的 `Bearer` 令牌、`.env` 敏感值、用户主目录和内网地址均在处理范围内。PEM、PGP 与 OpenSSH 私钥标记按大小写不敏感方式识别，遇到不完整的私钥块也须遮蔽可疑内容。私人云盘同步客户端须排除各客户端原始配置目录、本机历史状态根目录与代码版本库 `.git/`。

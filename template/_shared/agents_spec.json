@@ -1,6 +1,7 @@
 {
   "schema_version": 2,
   "description": "面向 Antigravity、Codex、Claude Code 与 OpenCode 动态渲染的四张本端只读审查与协作子代理角色规格（DSH 采用内置只读子代理，不分发外部卡片）。各端模板启用原生只读沙箱、禁止外部网页检索、内置大型二进制数据或场文件（如 .vtk、.cgns、.h5）止读保护，不再分发跨端包装卡片。",
+  "common_intro": "宿主文件读取工具无每行行号前缀时须结合 StartLine 或只读脚本精确计行。",
   "agents": {
     "readonly-auditor": {
       "summary": "只读核对与验收。逐条核对技术汇报、子任务回执、文件路径与行号、代码逻辑及数学或数值判据是否与原文件一致",
@@ -22,6 +23,9 @@
         "sandbox_mode": "read-only",
         "features": {
           "request_permissions_tool": false,
+          "shell_tool": false,
+          "browser_use": false,
+          "computer_use": false,
           "apps": false,
           "plugins": false,
           "memories": false
@@ -80,6 +84,9 @@
         "sandbox_mode": "read-only",
         "features": {
           "request_permissions_tool": false,
+          "shell_tool": false,
+          "browser_use": false,
+          "computer_use": false,
           "apps": false,
           "plugins": false,
           "memories": false
@@ -137,6 +144,9 @@
         "sandbox_mode": "read-only",
         "features": {
           "request_permissions_tool": false,
+          "shell_tool": false,
+          "browser_use": false,
+          "computer_use": false,
           "apps": false,
           "plugins": false,
           "memories": false
@@ -196,6 +206,9 @@
         "sandbox_mode": "read-only",
         "features": {
           "request_permissions_tool": false,
+          "shell_tool": false,
+          "browser_use": false,
+          "computer_use": false,
           "apps": false,
           "plugins": false,
           "memories": false,

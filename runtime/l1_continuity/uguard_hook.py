@@ -38,6 +38,7 @@ except ModuleNotFoundError as _exc:
 core.ensure_utf8_stdio()
 
 _MAX_HOOK_STDIN_BYTES = 4 * 1024 * 1024
+_MAX_STOP_STDIN_BYTES = 32 * 1024 * 1024
 _ON_STOP_DUPLICATE_THROTTLE_SEC = 2.0
 _ON_STOP_ALIVE_GUARD_SEC = 30.0
 
@@ -142,21 +143,30 @@ def _find_history_cli() -> Path | None:
     return None
 
 
+_INJECTED_STOP_KEYS = (
+    "terminalStepType", "terminal_step_type", "terminationReason", "stopReason", "stop_reason", "stepType",
+)
+
+
+def _has_direct_injected_stop(obj: dict[str, Any]) -> bool:
+    for key in _INJECTED_STOP_KEYS:
+        val = str(obj.get(key) or "").strip().upper()
+        if not val:
+            continue
+        norm = val.removeprefix("CORTEX_STEP_TYPE_").removeprefix("EXECUTOR_TERMINATION_REASON_")
+        if norm == "INJECTED_RESPONSE":
+            return True
+    return False
+
+
 def _is_injected_response_stop(payload: dict[str, Any]) -> bool:
     """判定 Stop 事件是否由系统注入响应（terminalStepType == INJECTED_RESPONSE）产生。"""
-    containers: list[dict[str, Any]] = [payload]
+    if _has_direct_injected_stop(payload):
+        return True
     for nested_key in ("payload", "terminalStep", "stopInfo", "metadata"):
         nested = payload.get(nested_key)
-        if isinstance(nested, dict):
-            containers.append(nested)
-    for obj in containers:
-        for key in ("terminalStepType", "terminal_step_type", "terminationReason", "stopReason", "stop_reason", "stepType"):
-            val = str(obj.get(key) or "").strip().upper()
-            if not val:
-                continue
-            norm = val.removeprefix("CORTEX_STEP_TYPE_").removeprefix("EXECUTOR_TERMINATION_REASON_")
-            if norm == "INJECTED_RESPONSE":
-                return True
+        if isinstance(nested, dict) and _has_direct_injected_stop(nested):
+            return True
     return False
 
 
@@ -248,6 +258,8 @@ def _trigger_history_stop(
         return False
 
     skey = transcript.safe_session_key(sid, tp)
+    if os.name == "nt" and skey != skey.lower():
+        skey = "~" + hashlib.sha256(skey.encode()).hexdigest()
     lock_dir = _resolve_on_stop_lock_dir(state_dir)
     lock_path = lock_dir / f".{client}_{skey}.lock"
     meta_path = lock_dir / f"{client}_{skey}.json"
@@ -258,10 +270,12 @@ def _trigger_history_stop(
                 sid,
                 cwd_str,
                 tp,
-                payload.get("stepCount"),
-                payload.get("stopReason"),
-                payload.get("terminalStepType"),
-                transcript.extract_assistant_output(payload, client=client)[:256],
+                payload.get("executionNum", payload.get("stepCount")),
+                payload.get("terminationReason", payload.get("stopReason")),
+                payload.get("fullyIdle"),
+                payload.get("continuationActive"),
+                payload.get("terminalStepType") if "terminationReason" not in payload else None,
+                transcript.extract_assistant_output(payload, client=client)[:256] if "executionNum" not in payload else "",
             ],
             ensure_ascii=False,
             default=str,
@@ -273,21 +287,21 @@ def _trigger_history_stop(
             now = time.time()
             clean_meta = core.strip_win_extended_drive(meta_path).expanduser().absolute()
             if core.is_safe_local_path(clean_meta) and core.win_fs_path(clean_meta).is_file():
-                with contextlib.suppress(OSError, ValueError):
+                with contextlib.suppress(OSError, ValueError, RecursionError):
                     prev = json.loads(core.read_bounded_bytes(clean_meta, 4096).decode("utf-8-sig"))
-                    if isinstance(prev, dict):
+                    if isinstance(prev, dict) and type(prev.get("wall")) in (int, float):
                         prev_pid = prev.get("pid")
-                        prev_wall = float(prev.get("wall", 0.0))
+                        prev_wall = prev["wall"]
                         if (
                             type(prev_pid) is int
                             and prev_pid > 0
-                            and 0.0 <= (now - prev_wall) < _ON_STOP_ALIVE_GUARD_SEC
+                            and now - _ON_STOP_ALIVE_GUARD_SEC < prev_wall <= now
                             and recovery._is_pid_alive(prev_pid)
                         ):
                             return False
                         if (
                             prev.get("digest") == burst_digest
-                            and 0.0 <= (now - prev_wall) < _ON_STOP_DUPLICATE_THROTTLE_SEC
+                            and now - _ON_STOP_DUPLICATE_THROTTLE_SEC < prev_wall <= now
                         ):
                             return False
 
@@ -315,29 +329,71 @@ def _emit_json(response: dict[str, Any] | None = None) -> None:
         sys.stdout.flush()
 
 
-def _read_stdin_payload() -> dict[str, Any]:
+def _stop_prefix(raw: bytes) -> dict[str, Any]:
+    """只接纳截断前完整的顶层字段。输出正文、嵌套字段和残缺字符串不能提供归档标识。"""
+    text = raw.decode("utf-8-sig", errors="surrogateescape").lstrip()
+    if not text.startswith("{"):
+        return {}
+    keep = {
+        *transcript._SESSION_FIELDS, "trajectoryId", "workspacePaths", "workspace_paths",
+        "workspaceRoots", "workspace_roots", "cwd", "projectDir", "workspace",
+        "transcriptPath", "transcript_path", "transcript", "artifactDirectoryPath", "artifact_directory_path",
+        "executionNum", "terminationReason", "fullyIdle", "continuationActive", "stepCount",
+        "stopReason", "stop_reason", "terminalStepType", "terminal_step_type", "stepType",
+        "agent_id", "agentId", "rootConversationId", "parentConversationId", "workflowId", "swarmId",
+        "isSidechain", "source",
+    }
+    decoder = json.JSONDecoder()
+    result: dict[str, Any] = {}
+    pos = json.decoder.WHITESPACE.match(text, 1).end()
+    closed = False
+    if pos < len(text) and text[pos] == "}":
+        closed = not text[pos + 1:].strip()
+        pos = len(text)
+    while pos < len(text):
+        try:
+            key, pos = decoder.raw_decode(text, json.decoder.WHITESPACE.match(text, pos).end())
+            pos = json.decoder.WHITESPACE.match(text, pos).end()
+            if not isinstance(key, str) or text[pos:pos + 1] != ":" or key in result:
+                return {}
+            pos = json.decoder.WHITESPACE.match(text, pos + 1).end()
+            value, pos = decoder.raw_decode(text, pos)
+            pos = json.decoder.WHITESPACE.match(text, pos).end()
+        except (ValueError, RecursionError):
+            return {}
+        if text[pos:pos + 1] not in (",", "}"):
+            return {}
+        if key in keep:
+            result[key] = value
+        elif key in ("payload", "terminalStep", "stopInfo", "metadata") and isinstance(value, dict):
+            if _has_direct_injected_stop(value):
+                return {}
+        if text[pos] == "}":
+            closed = not text[pos + 1:].strip()
+            break
+        pos += 1
+    if not closed or not transcript.valid_session_id(transcript._declared_session(result)):
+        return {}
+    return result
+
+
+def _read_stdin_payload(*, stop: bool = False) -> dict[str, Any]:
     if sys.stdin is None or sys.stdin.isatty():
         return {}
     raw = sys.stdin.buffer.read(_MAX_HOOK_STDIN_BYTES + 1)
     if len(raw) > _MAX_HOOK_STDIN_BYTES:
-        with contextlib.suppress(OSError):
-            while sys.stdin.buffer.read(65536):
-                pass
+        if stop:
+            rem_cap = _MAX_STOP_STDIN_BYTES - len(raw)
+            extra = sys.stdin.buffer.read(rem_cap + 1) if rem_cap >= 0 else b"x"
+            if len(raw) + len(extra) <= _MAX_STOP_STDIN_BYTES:
+                prefix = _stop_prefix(raw + extra)
+                if prefix:
+                    return prefix
         raise ValueError("钩子标准输入超出 4 MiB 上限")
     if not raw.strip():
         return {}
     obj = json.loads(raw.decode("utf-8-sig", errors="replace"))
     return obj if isinstance(obj, dict) else {}
-
-
-def _parse_invocation_num(payload: dict[str, Any]) -> int:
-    raw = payload.get("invocationNum", 0)
-    if isinstance(raw, bool):
-        return 1
-    try:
-        return int(raw or 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) -> dict[str, Any]:
@@ -364,9 +420,6 @@ def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) 
             plugin_root=plugin_root,
         )
     if event in ("UserPromptSubmit", "PreInvocation"):
-        if client == "antigravity" and event == "PreInvocation" and _parse_invocation_num(payload) != 0:
-            if recovery.check_agy_followup_fast_path(payload, state_dir):
-                return {}
         return recovery.handle_prompt_submit(
             payload,
             client=client,
@@ -393,7 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         if _in_peer_subagent():
             _emit_json({})
             return 0
-        payload = _read_stdin_payload()
+        payload = _read_stdin_payload(stop=args.event == "Stop")
         state_dir = _default_state_dir(args.client, args.state_dir)
         response = dispatch(args.client, args.event, payload, state_dir)
         _emit_json(response)

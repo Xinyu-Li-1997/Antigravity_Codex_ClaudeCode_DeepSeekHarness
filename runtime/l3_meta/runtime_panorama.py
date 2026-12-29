@@ -76,7 +76,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
     title = f"多客户端研发配置、形式化前提核验与构造性计算验证流程（V{ver}）"
     subtitle = (
         f"Python {PYTHON_BASELINE} 纯标准库运行 · 形式化核验配套 Lean {PINNED_LEAN_VERSION} Init"
-        f" · 常驻规则不超过 {GLOBAL_RULES_MAX_UTF8_BYTES} 字节 · 升级卸载完整保留用户配置"
+        f" · 常驻规则不超过 {GLOBAL_RULES_MAX_UTF8_BYTES} 字节 · 替换现役受管文件前先备份"
     )
     ratio_pct = int(round(float(meta["slice_token_budget_ratio"]) * 100))
     raw_kib = int(meta["slice_max_raw_utf8_bytes"]) // 1024
@@ -103,7 +103,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
                 "受管区段非破坏合并",
                 f"受管规则与 {skill_cnt} 项技能",
                 "4 张只读沙箱子代理",
-                "3 事件非阻塞恢复钩子",
+                "4 事件非阻塞恢复钩子",
                 "继承父模型不固定型号",
             ),
         ),
@@ -114,7 +114,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
                 "跨平台命令转义兼容",
                 f"受管规则与 {skill_cnt} 项技能",
                 "4 张禁写禁网只读角色",
-                "3 事件非阻塞恢复钩子",
+                "4 事件非阻塞恢复钩子",
                 "保留供应商与个人钩子",
             ),
         ),
@@ -166,7 +166,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
                 "先构造最小失败反例再改源码",
                 f"窗口<={ratio_pct}%，限 {raw_kib} 或 {aud_kib} KiB",
                 "跨端调用实时核对本机可用模型",
-                "越界写入自动回滚并清未跟踪项",
+                "隔离候选越界回滚，共享工作树保留已有改动",
                 "逐处核对源码原文件行号后采纳",
             ),
         ),
@@ -182,7 +182,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
                 "原坐标独立终验与证据独立性定界",
                 "全周期资源计量与按需附加结构检验",
                 "写作：唯一批次核定与按证据签发",
-                "形式核验仅依赖安全底座、零互导",
+                "形式核验仅依赖 L0 共用模块",
             ),
         ),
         (
@@ -193,7 +193,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
             "4. 会话归档检索与压缩恢复",
             "非阻塞钩子与 cae-history",
             (
-                "三端钩子或手动触发异步脱敏归档",
+                "停止钩子异步归档，手动命令同步归档",
                 "采集、索引与可选云盘独立状态",
                 "按时间窗与课题目录倒序游标查询",
                 "上下文压缩自动恢复原话与回执",
@@ -312,15 +312,15 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
         '<path d="M 1038 534 L 1038 562 L 160 562 L 160 537" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arr-slate)"/>',
         '<rect class="pill" x="360" y="551" width="480" height="22"/>',
         '<text class="muted-sm" x="600" y="566" text-anchor="middle">阶段节点按需检索历史记录与审查回执，更新课题基准文件进入下一批次</text>',
-        # 第二分区向下指向共用安全底座的单向依赖双箭头
+        # 第二分区指向 L0 共用模块的单向依赖箭头
         '<line x1="320" y1="580" x2="320" y2="599" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arr-slate)"/>',
         '<line x1="880" y1="580" x2="880" y2="599" stroke="#a855f7" stroke-width="1.8" stroke-dasharray="4 2" marker-end="url(#arr-purple)"/>',
-        '<text class="muted-sm" x="600" y="595" text-anchor="middle">运行期模块与形式核验模块单向向下依赖共用安全底座（零反向导入）</text>',
-        # 第三分区：共用安全底座与单向依赖边界
+        '<text class="muted-sm" x="600" y="595" text-anchor="middle">运行期模块与形式核验模块均依赖 L0 共用模块，两者禁止交叉导入</text>',
+        # 第三分区：L0 共用模块与单向依赖
         '<rect class="card-l0" x="24" y="602" width="1152" height="84"/>',
-        f'<text class="sec-slate" x="40" y="624">{_xml_esc(f"三、共用安全底座与单向依赖边界（Python {PYTHON_BASELINE} 纯标准库，运行期模块与形式核验模块单向向下依赖共用安全底座）")}</text>',
-        '<text class="body" x="40" y="648">路径与并发安全：拦截重解析点与尾点越界路径 · 同目录临时文件原子替换 · 文件锁二次身份复核 · 只读临时快照读取外部 SQLite</text>',
-        '<text class="muted" x="40" y="670">结构与自动校验：六包平铺无环单向导入、运行期与形式核验模块零交叉导入 · 总纲核验自动执行沙盒部署、抽象语法树（AST）检查与回归测试</text>',
+        f'<text class="sec-slate" x="40" y="624">{_xml_esc(f"三、L0 共用模块与单向依赖（仅依赖 Python {PYTHON_BASELINE} 标准库）")}</text>',
+        '<text class="body" x="40" y="648">拦截不安全重解析点与尾点越界路径 · 用同目录临时文件原子替换 · 加锁后复核文件身份 · 提供 SQLite 只读快照</text>',
+        '<text class="muted" x="40" y="670">六个平铺子包按层单向导入 · 总纲核验包括沙盒部署、抽象语法树（AST）检查与回归测试</text>',
         # 底栏验证命令条
         '<rect class="pill" x="24" y="698" width="1152" height="28"/>',
         '<text class="mono" x="600" y="716" text-anchor="middle">图件核对: python3.14 -B -X utf8 install.py --export-panorama --check   |   总纲核验: python3.14 -B -X utf8 install.py --verify-charter</text>',

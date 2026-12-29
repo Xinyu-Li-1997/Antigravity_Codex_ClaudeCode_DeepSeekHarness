@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -20,11 +21,20 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+_SCRIPTS = Path(__file__).resolve().parent
+if not __package__ and (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file():
+    if str(_SCRIPTS.parent.parent) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS.parent.parent))
+
 try:
     from runtime.l0_core import core
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
+    if _exc.__traceback__.tb_next is not None:
+        raise
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
     import core  # type: ignore[no-redef]
 
 
@@ -245,7 +255,11 @@ def _managed_history_script_paths() -> set[Path]:
 _HISTORY_SCRIPT_BUNDLE = (
     "cae_history.py",
     "history_core.py",
+    "history_sanitize.py",
+    "history_sources.py",
+    "history_collect.py",
     "history_store.py",
+    "history_query.py",
     "history_schedule.py",
     "transcript_events.py",
     "core.py",
@@ -363,16 +377,33 @@ def _is_equivalent_systemd_service(data: bytes, *, cur_bin: str, script: Path) -
     return _scripts_equivalent(tokens[4], script)
 
 
-def _is_managed_history_command(binary: str, arguments: str) -> bool:
-    """识别当前或旧版受管历史同步命令（含旧 cae_harness.py history sync 与旧 Python 路径），便于平滑迁址。"""
-    exe_name = binary.strip('"').replace("\\", "/").rsplit("/", 1)[-1].casefold()
-    if not (exe_name.startswith("python") or exe_name in ("py.exe", "py")):
+def _managed_sync_tokens(binary: str, tokens: list[str] | None, script: Path | None) -> bool:
+    """迁址时只接受受管脚本路径、Python 解释器和完整的同步参数。"""
+    exe = Path(binary)
+    if not exe.is_absolute() or not re.fullmatch(r"(?:pythonw?(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?", exe.name, re.I):
         return False
-    args_cf = arguments.casefold()
-    return (
-        ("cae_history.py" in args_cf and "sync" in args_cf)
-        or ("cae_harness.py" in args_cf and "history" in args_cf and "sync" in args_cf)
-    )
+    if not tokens:
+        return False
+    args = tokens[3:] if tokens[:3] == ["-B", "-X", "utf8"] else tokens
+    if len(args) < 2:
+        return False
+    candidate = core.strip_win_extended_drive(Path(args[0]))
+    if not candidate.is_absolute() or not core.is_safe_local_path(candidate):
+        return False
+    managed = _managed_history_script_paths()
+    if script is not None:
+        managed.add(script.resolve())
+    if candidate.name == "cae_history.py":
+        return candidate in managed and _is_valid_sync_tail(args[1:])
+    if candidate.name != "cae_harness.py" or args[1:2] != ["history"] or not _is_valid_sync_tail(args[2:]):
+        return False
+    legacy = {p.with_name("cae_harness.py") for p in managed}
+    legacy.update(p.parents[2] / "cae-harness" / "scripts" / "cae_harness.py" for p in managed if len(p.parents) > 2)
+    return candidate in legacy
+
+
+def _is_managed_history_command(binary: str, arguments: str, script: Path | None = None) -> bool:
+    return _managed_sync_tokens(binary, _split_windows_cmdline(arguments), script)
 
 
 def _windows_timing_with_state(root: ET.Element) -> tuple[dict[str, int | str | None], bool]:
@@ -521,9 +552,24 @@ def build_windows_task_xml(
     )
 
 
-def build_windows_create_command(schtasks_tool: str, task_name: str, xml_path: Path) -> list[str]:
-    """构造基于 XML 定义文件的 schtasks 注册命令。"""
-    return [schtasks_tool, "/Create", "/XML", str(xml_path), "/TN", task_name, "/F"]
+def build_windows_create_command(schtasks_tool: str, task_name: str, xml_path: Path, *, replace=True) -> list[str]:
+    """首次注册不强制覆盖同名任务。"""
+    cmd = [schtasks_tool, "/Create", "/XML", str(xml_path), "/TN", task_name]
+    return [*cmd, "/F"] if replace else cmd
+
+
+def _task_xml(query: list[str]) -> str | None:
+    try:
+        return _invoke(query)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode & 0xFFFFFFFF != 0x80070002:
+            raise
+        return None
+
+
+def _require_task(query: list[str], expected: str | None) -> None:
+    if _task_xml(query) != expected:
+        raise ValueError("计划任务已被其他进程更改")
 
 
 def _windows(
@@ -542,18 +588,13 @@ def _windows(
     directory = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     tool = str(directory / "schtasks.exe")
     query = [tool, "/Query", "/TN", name, "/XML", "/HRESULT"]
-    old_xml = None
     windowless = Path(argv[0]).with_name("pythonw.exe")
     executable = str(windowless) if os.name == "nt" and windowless.is_file() else argv[0]
     expected_args = subprocess.list2cmdline(argv[1:])
 
-    try:
-        old_xml = _invoke(query)
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode & 0xFFFFFFFF != 0x80070002:
-            raise
-        if operation != "install":
-            return {**result, **_EMPTY, "state": "not_registered"}
+    old_xml = _task_xml(query)
+    if old_xml is None and operation != "install":
+        return {**result, **_EMPTY, "state": "not_registered"}
 
     needs_command_upgrade = False
     scheduled_entry = False
@@ -580,7 +621,7 @@ def _windows(
         )
         current, trig_enabled = _windows_timing_with_state(root)
         if not equivalent_match:
-            if not _is_managed_history_command(binary, arguments):
+            if working_dir or not _is_managed_history_command(binary, arguments, script):
                 raise ValueError("现有任务的命令不属于受管历史补扫任务")
             needs_command_upgrade = True
         else:
@@ -592,6 +633,7 @@ def _windows(
         if operation == "remove":
             if dry_run:
                 return {**result, **current, "state": "preview"}
+            _require_task(query, old_xml)
             _invoke([tool, "/Delete", "/TN", name, "/F"])
             removed = _windows("status", script, False)
             if removed["state"] != "not_registered":
@@ -617,6 +659,9 @@ def _windows(
         raise ValueError("生成的计划任务命令校验未通过")
     user_sid = _query_windows_user_sid(directory)
     task_xml_text = build_windows_task_xml(executable, gen_args_str, desired, user_id=user_sid)
+    marker = "cae-history-" + secrets.token_hex(16)
+    registration = f"<RegistrationInfo><Description>{marker}</Description></RegistrationInfo>"
+    task_xml_text = task_xml_text.replace("<Triggers>", registration + "<Triggers>", 1)
     ET.fromstring(task_xml_text)
     with tempfile.TemporaryDirectory(prefix="history-task-") as temp:
         temp_dir = Path(temp)
@@ -625,24 +670,35 @@ def _windows(
             core.write_new_bytes(backup, old_xml.encode("utf-16"), dir_mode=0o700)
         task_xml_path = temp_dir / "task.xml"
         core.write_new_bytes(task_xml_path, task_xml_text.encode("utf-16"), dir_mode=0o700)
-        create = build_windows_create_command(tool, name, task_xml_path)
-        _invoke(create)
+        create = build_windows_create_command(tool, name, task_xml_path, replace=old_xml is not None)
+        _require_task(query, old_xml)
         try:
+            _invoke(create)
             actual = _windows("status", script, False, require_owner=True)
             if (actual["state"] != "registered" or not actual.get("scheduled_entry") or actual.get("needs_upgrade")
                     or any(actual[k] != v for k, v in desired.items())):
                 raise ValueError("计划任务回读的命令或触发时间与请求不一致")
             return actual
-        except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError) as exc:
-            if old_xml is None:
-                raise
+        except BaseException:
             try:
-                _invoke(build_windows_create_command(tool, name, backup))
-                if _windows("status", script, False, require_owner=True) != existing:
-                    raise ValueError("原计划任务回读不符")
+                current_xml = _task_xml(query)
+                if current_xml != old_xml:
+                    if current_xml is not None:
+                        root = ET.fromstring(current_xml)
+                        if root.findtext("./{*}RegistrationInfo/{*}Description") != marker:
+                            raise ValueError("无法确认失败任务的归属")
+                        _windows_account(root, directory)
+                    _require_task(query, current_xml)
+                    if old_xml is None:
+                        _invoke([tool, "/Delete", "/TN", name, "/F"])
+                        _require_task(query, None)
+                    else:
+                        _invoke(build_windows_create_command(tool, name, backup, replace=current_xml is not None))
+                        if _windows("status", script, False, require_owner=True) != existing:
+                            raise ValueError("原计划任务回读不符")
             except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError) as restore_error:
-                raise RuntimeError("计划任务升级失败，且无法确认恢复结果") from restore_error
-            raise ValueError("计划任务回读失败，已恢复原计划") from exc
+                raise RuntimeError("计划任务注册失败，且无法确认恢复结果") from restore_error
+            raise
 
 
 def _unit_arg(arg: str) -> str:
@@ -693,12 +749,15 @@ def _timer_timing(data: bytes) -> dict[str, int | str | None]:
 _MAX_UNIT_BYTES = 64 * 1024
 
 
-def _unit_bytes(path: Path) -> bytes | None:
+def _unit_snapshot(path: Path) -> tuple[bytes | None, tuple[int, ...] | None]:
+    if not core.is_safe_local_path(path):
+        raise ValueError("计划任务目录或文件不安全")
     if os.path.lexists(path.with_name(path.name + ".d")):
         raise ValueError("计划任务另有覆盖设置")
-    if not os.path.lexists(path):
-        return None
-    info = path.lstat()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, None
     if (
         stat.S_ISLNK(info.st_mode)
         or not stat.S_ISREG(info.st_mode)
@@ -715,8 +774,8 @@ def _unit_bytes(path: Path) -> bytes | None:
         if exc.errno == getattr(errno, "ELOOP", -1):
             raise ValueError("现有计划任务归属不符") from exc
         raise
-    with os.fdopen(fd, "rb") as fp:
-        opened = os.fstat(fp.fileno())
+    try:
+        opened = os.fstat(fd)
         if (
             not os.path.samestat(info, opened)
             or not stat.S_ISREG(opened.st_mode)
@@ -724,33 +783,87 @@ def _unit_bytes(path: Path) -> bytes | None:
             or (hasattr(os, "getuid") and opened.st_uid != os.getuid())
         ):
             raise ValueError("现有计划任务归属不符")
-        data = fp.read(_MAX_UNIT_BYTES + 1)
+        with os.fdopen(fd, "rb", closefd=False) as fp:
+            data = fp.read(_MAX_UNIT_BYTES + 1)
+    finally:
+        os.close(fd)
     if len(data) > _MAX_UNIT_BYTES:
         raise ValueError("计划任务文件体积超限")
-    return data
+    after = path.lstat()
+    if (not os.path.samestat(opened, after) or after.st_nlink != 1 or len(data) != after.st_size
+            or opened.st_mtime_ns != after.st_mtime_ns):
+        raise ValueError("读取期间计划任务发生改变")
+    return data, (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns)
 
 
-def _is_managed_service_bytes(data: bytes) -> bool:
-    text = data.decode("utf-8", errors="replace")
-    m = re.search(r"(?m)^ExecStart=(.+)$", text)
-    if not m:
+def _unit_bytes(path: Path) -> bytes | None:
+    return _unit_snapshot(path)[0]
+
+
+def _is_managed_service_bytes(data: bytes, script: Path | None = None) -> bool:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
         return False
-    line = m.group(1).casefold()
-    return ("cae_history.py" in line and "sync" in line) or ("cae_harness.py" in line and "history" in line and "sync" in line)
+    if not text.startswith(_SERVICE_UNIT_PREFIX) or not text.endswith("\n"):
+        return False
+    command = text[len(_SERVICE_UNIT_PREFIX):-1]
+    if "\n" in command or "\r" in command:
+        return False
+    tokens = _split_systemd_exec(command)
+    return bool(tokens and _managed_sync_tokens(tokens[0], tokens[1:], script))
 
 
-def _query_systemd_timer_state(ctl: list[str], timer_name: str) -> str:
+def _systemd_flags(ctl, timer_name):
+    flags = []
     for probe, code, state in (("is-enabled", 1, "disabled"), ("is-active", 3, "inactive")):
         try:
             _invoke([*ctl, probe, timer_name])
+            flags.append(True)
         except subprocess.CalledProcessError as exc:
             out_token = (exc.stdout or b"").strip().decode("ascii", errors="replace")
             if exc.returncode == code and out_token == state:
-                return state
-            if probe == "is-enabled" and out_token == "masked":
+                flags.append(False)
+            elif probe == "is-enabled" and out_token == "masked":
                 raise ValueError("定时器已被系统屏蔽（masked），拒绝自动修改") from exc
-            raise
-    return "active"
+            else:
+                raise
+    return tuple(flags)
+
+
+def _query_systemd_timer_state(ctl: list[str], timer_name: str) -> str:
+    enabled, active = _systemd_flags(ctl, timer_name)
+    return "disabled" if not enabled else ("active" if active else "inactive")
+
+
+def _check_units(expected):
+    for path, snapshot in expected.items():
+        if _unit_snapshot(path) != snapshot:
+            raise ValueError("计划任务单元已被其他进程更改")
+
+
+def _change_unit(path, before, data):
+    _check_units({path: before})
+    if data is None:
+        if os.name == "posix":
+            fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            try:
+                if (not core.is_safe_local_path(path) or not os.path.samestat(path.parent.lstat(), os.fstat(fd))
+                        or _unit_snapshot(path) != before):
+                    raise ValueError("计划任务单元已被其他进程更改")
+                os.unlink(path.name, dir_fd=fd)
+            finally:
+                os.close(fd)
+        else:
+            path.unlink()
+    elif before[0] is None:
+        core.write_new_bytes(path, data)
+    else:
+        core.atomic_write_bytes(path, data, reject_hardlink=True)
+    after = _unit_snapshot(path)
+    if after[0] != data:
+        raise ValueError("计划任务单元回读不符")
+    return after
 
 
 def _systemd(
@@ -768,7 +881,8 @@ def _systemd(
     service, timer = (base / (name + suffix) for suffix in (".service", ".timer"))
     result: dict = {"provider": "systemd-user", "task": name}
 
-    existing, old_timer = _unit_bytes(service), _unit_bytes(timer)
+    original = {path: _unit_snapshot(path) for path in (service, timer)}
+    existing, old_timer = original[service][0], original[timer][0]
     current = _timer_timing(old_timer) if old_timer is not None else None
     desired = requested or current or _timing(300)
     command = " ".join(
@@ -785,7 +899,7 @@ def _systemd(
     scheduled_entry = False
     if existing is not None:
         if not _is_equivalent_systemd_service(existing, cur_bin=argv[0], script=script):
-            if not _is_managed_service_bytes(existing):
+            if not _is_managed_service_bytes(existing, script):
                 raise ValueError("现有任务的命令不属于受管历史补扫任务")
             needs_upgrade = True
         else:
@@ -804,44 +918,78 @@ def _systemd(
         return {**result, **desired, "state": "preview", "keep_existing": requested is None}
 
     ctl = ["systemctl", "--user"]
-    if operation == "remove":
-        if old_timer is not None:
-            _invoke([*ctl, "disable", "--now", timer.name])
-        for path, saved in ((timer, old_timer), (service, existing)):
-            if saved is not None:
-                path.unlink(missing_ok=True)
-        if existing is not None or old_timer is not None:
-            _invoke([*ctl, "daemon-reload"])
-        return {**result, **_EMPTY, "state": "removed"}
-
-    if operation == "install":
+    if operation in ("install", "remove"):
+        if operation == "remove" and existing is None:
+            return {**result, **_EMPTY, "state": "not_registered"}
+        old_flags = _systemd_flags(ctl, timer.name) if old_timer is not None else (False, False)
         data = _timer(desired)
-        if existing is not None and old_timer is not None and current is not None:
-            cur_state = _query_systemd_timer_state(ctl, timer.name)
-            if (cur_state in ("disabled", "inactive") and not resume) or (
-                cur_state == "active"
-                and not needs_upgrade
-                and old_timer == data
-                and (requested is None or scheduled_entry)
+        if operation == "install" and old_timer is not None:
+            if (not all(old_flags) and not resume) or (
+                all(old_flags) and not needs_upgrade and old_timer == data and (requested is None or scheduled_entry)
             ):
                 return {
-                    **result,
-                    **current,
-                    "state": cur_state,
-                    "needs_upgrade": needs_upgrade,
-                    "scheduled_entry": scheduled_entry,
+                    **result, **current, "state": "active" if all(old_flags) else ("inactive" if old_flags[0] else "disabled"),
+                    "needs_upgrade": needs_upgrade, "scheduled_entry": scheduled_entry,
                 }
-        base.mkdir(parents=True, exist_ok=True)
-        if existing != content:
-            core.atomic_write_bytes(service, content, reject_hardlink=True)
-        if old_timer != data:
-            core.atomic_write_bytes(timer, data, reject_hardlink=True)
-        _invoke([*ctl, "daemon-reload"])
-        _invoke([*ctl, "enable", "--now", timer.name])
-        actual = _systemd("status", script, False)
-        if actual["state"] != "active" or not actual.get("scheduled_entry") or any(actual[k] != v for k, v in desired.items()):
-            raise ValueError("任务启用状态或时间回读不符")
-        return actual
+        if operation == "install":
+            base.mkdir(parents=True, exist_ok=True)
+        changes = ((service, content), (timer, data)) if operation == "install" else ((timer, None), (service, None))
+        expected = original.copy()
+        changed = []
+        control_attempted = False
+        try:
+            _check_units(expected)
+            if operation == "remove" and old_timer is not None:
+                control_attempted = True
+                _invoke([*ctl, "disable", "--now", timer.name])
+            for path, new_data in changes:
+                _check_units(expected)
+                if expected[path][0] != new_data:
+                    expected[path] = _change_unit(path, expected[path], new_data)
+                    changed.append(path)
+            _check_units(expected)
+            _invoke([*ctl, "daemon-reload"])
+            _check_units(expected)
+            if operation == "remove":
+                return {**result, **_EMPTY, "state": "removed"}
+            control_attempted = True
+            _invoke([*ctl, "enable", "--now", timer.name])
+            _check_units(expected)
+            actual = _systemd("status", script, False)
+            if actual["state"] != "active" or not actual.get("scheduled_entry") or any(actual[k] != v for k, v in desired.items()):
+                raise ValueError("任务启用状态或时间回读不符")
+            return actual
+        except BaseException:
+            errors = []
+            if control_attempted and old_timer is None:
+                try:
+                    _check_units(expected)
+                    _invoke([*ctl, "disable", "--now", timer.name])
+                except (OSError, ValueError, subprocess.SubprocessError) as err:
+                    errors.append(err)
+            for path in reversed(changed):
+                try:
+                    expected[path] = _change_unit(path, expected[path], original[path][0])
+                except (OSError, ValueError, subprocess.SubprocessError) as err:
+                    errors.append(err)
+            if changed:
+                try:
+                    _invoke([*ctl, "daemon-reload"])
+                except (OSError, subprocess.SubprocessError) as err:
+                    errors.append(err)
+            if control_attempted and old_timer is not None:
+                try:
+                    _check_units(expected)
+                    _invoke([*ctl, "enable" if old_flags[0] else "disable", timer.name])
+                    _check_units(expected)
+                    _invoke([*ctl, "start" if old_flags[1] else "stop", timer.name])
+                    if _systemd_flags(ctl, timer.name) != old_flags:
+                        raise ValueError("定时器恢复状态不符")
+                except (OSError, ValueError, subprocess.SubprocessError) as err:
+                    errors.append(err)
+            if errors:
+                raise RuntimeError("计划任务修改失败，且无法确认恢复结果") from errors[0]
+            raise
 
     if existing is None or current is None:
         absent = existing is None and current is None

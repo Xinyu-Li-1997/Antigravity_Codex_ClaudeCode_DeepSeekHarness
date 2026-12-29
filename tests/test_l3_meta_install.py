@@ -8,10 +8,12 @@ import tempfile, tomllib, unittest
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 from unittest import mock
+from urllib.parse import unquote
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 import install as install_mod
+from runtime.l2_interop import catalog
 from runtime.l3_meta import charter_check, deploy, evolve, probe, render
 L3_ATTACKS_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "l3" / "deploy_and_render_attacks.json"
 PLATFORM_SKIP_ALLOWLIST: frozenset[str] = frozenset({"test_windows_powershell51_ast_helpers_and_long_paths"})
@@ -79,6 +81,149 @@ class TestL3MetaInstall(unittest.TestCase):
             if any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "skipTest" for n in ast.walk(fn)):
                 self.fail(f"{fn.name} 必须通过 _platform_skip 并在 PLATFORM_SKIP_ALLOWLIST 登记")
 
+    def test_codex_hook_state_and_zotero_ownership(self):
+        merged, own = render.build_codex_config_ownership('model = "local"\n', zotero_exe="zotero-mcp")
+        for edit in ('command = "custom-zotero"', 'command = "zotero-mcp"\nargs = ["--user"]'):
+            custom = merged.replace('command = "zotero-mcp"', edit)
+            _, refreshed = render.build_codex_config_ownership(custom, zotero_exe="custom-zotero", prev_ownership=own)
+            restored, delete = render.strip_codex_config_toml_with_ownership(custom, refreshed)
+            self.assertFalse(delete)
+            self.assertEqual(tomllib.loads(restored)["mcp_servers"], tomllib.loads(custom)["mcp_servers"])
+            self.assertNotIn("features", tomllib.loads(restored))
+        restored, _ = render.strip_codex_config_toml_with_ownership(merged, own)
+        self.assertEqual(tomllib.loads(restored), {"model": "local"})
+        for with_manifest in (True, False):
+            with self.subTest(manifest=with_manifest), tempfile.TemporaryDirectory() as tmp:
+                targets = _targets(Path(tmp).resolve())
+                root = targets.codex
+                cfg = _seed(root / "config.toml", '# keep\nmodel = "local"\n')
+                if with_manifest:
+                    with mock.patch.object(deploy.probe, "detect_zotero_mcp", return_value="zotero-mcp"):
+                        deploy.apply_plan(_plan(targets, "codex", no_zotero=False), sandbox=True)
+                other = "other/hooks.json:session_start:0:0"
+                managed = str(root / "hooks.json") + ":session_start:0:0"
+                with cfg.open("a", encoding="utf-8") as handle:
+                    for key in (managed, other):
+                        handle.write(f"\n[hooks.state.{json.dumps(key, ensure_ascii=False)}]\nenabled = true\n")
+                deploy.uninstall_clients(REPO_ROOT, targets, clients=["codex"])
+                text = cfg.read_text("utf-8")
+                self.assertIn("# keep", text)
+                self.assertEqual(tomllib.loads(text), {"model": "local", "hooks": {"state": {other: {"enabled": True}}}})
+
+    def test_dynamic_layer_payloads_and_orphan_bytecode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            for layer in ("l1_continuity", "l2_interop", "l0_core"):
+                for src in deploy.iter_flat_layer_scripts(REPO_ROOT, f"runtime/{layer}"):
+                    _seed(repo / "runtime" / layer / src.name, src.read_bytes())
+                for extra in ("new_module.py", "user.local.py", "__init__.py"):
+                    _seed(repo / "runtime" / layer / extra, b"# extra\n")
+            for name in ("SKILL.md", "fleet_profile.json"):
+                _seed(repo / "template/skills/cae-interop" / name, b"{}")
+            hooks = deploy._hook_payloads(repo)
+            self.assertEqual(hooks["_lib/new_module.py"], b"# extra\n")
+            self.assertEqual(hooks["_lib/__init__.py"], b"")
+            self.assertIn("uguard_hook.py", hooks)
+            self.assertNotIn("_lib/uguard_hook.py", hooks)
+            self.assertNotIn("_lib/user.local.py", hooks)
+            scripts = deploy._skill_payloads(repo, ("cae-interop",))["cae-interop"]
+            self.assertEqual(scripts["scripts/new_module.py"], b"# extra\n")
+            self.assertNotIn("scripts/user.local.py", scripts)
+            (repo / "runtime/l2_interop/catalog.py").unlink()
+            with self.assertRaisesRegex(ValueError, "catalog.py"):
+                deploy._skill_payloads(repo, ("cae-interop",))
+        for upgrade in (True, False):
+            with self.subTest(upgrade=upgrade), tempfile.TemporaryDirectory() as tmp:
+                targets = _targets(Path(tmp).resolve())
+                cache = targets.codex / "hooks/_lib/__pycache__"
+                orphan = _seed(cache / "handoff.cpython-314.pyc", b"orphan")
+                foreign = _seed(cache / "my_mod.cpython-314.pyc", b"user")
+                local = _seed(cache / "handoff.local.cpython-314.pyc", b"user")
+                if upgrade:
+                    deploy.apply_plan(_plan(targets, "codex"), sandbox=True)
+                else:
+                    deploy.uninstall_clients(REPO_ROOT, targets, clients=["codex"])
+                self.assertFalse(orphan.exists())
+                self.assertTrue(foreign.exists() and local.exists())
+
+    def test_live_codex_and_client_specific_model_audit(self):
+        profile = _read_json(REPO_ROOT / "template/skills/cae-interop/fleet_profile.json")
+        rows = [
+            {"slug": "gpt-6-luna", "display_name": "Luna"},
+            {"slug": "GPT-6-LUNA"}, {"slug": "hidden", "visibility": "hide"},
+            {"slug": "invalid name"}, {"slug": 42}, None,
+        ]
+        with (mock.patch.object(catalog.subprocess, "run") as run,
+              mock.patch.object(catalog, "_codex_models_cache", return_value=("", {})),
+              mock.patch.object(catalog, "read_codex_config_readonly", return_value={"model": ""})):
+            for payload in (rows, {"models": rows}):
+                run.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(payload))
+                cat = catalog._build_client_catalog(
+                    "codex", profile, binary_info={"installed": True, "path": "codex"}, probe_live_cli=True,
+                )
+                self.assertEqual(run.call_args.args[0], ["codex", "debug", "models"])
+                self.assertEqual(cat["discovery_completeness"], "complete")
+                self.assertEqual(cat["live_cli_models"], ["gpt-6-luna"])
+                self.assertEqual(cat["missing_live_models"], [])
+                luna = next(m for m in cat["models"] if m["slug"] == "gpt-6-luna")
+                self.assertEqual((luna["source"], luna["display"]), ("live_cli", "Luna"))
+            for rc, output in ((0, "invalid"), (0, "[]"), (0, '{"models": null}'), (1, json.dumps(rows))):
+                run.return_value = subprocess.CompletedProcess([], rc, stdout=output)
+                self.assertEqual(catalog.probe_live_cli_models("codex", "codex"), (False, []))
+            run.return_value = subprocess.CompletedProcess([], 1, stdout="codex 9.9.9", stderr="")
+            self.assertEqual(catalog._probe_binary_version("codex"), "")
+
+        luna.update(context_window=272000, max_context_window=872000)
+        clients = {"codex": {"models": [luna]}, "agy": {"live_cli_models": ["gpt-6-luna"]}}
+        rec = evolve.build_llm_recommendations({"clients": clients}, profile, offline=True)
+        self.assertEqual(rec["context_window_drifts"], [])
+        self.assertEqual(rec["unregistered_local_models"], [{"client": "agy", "slug": "gpt-6-luna", "source": "live_cli"}])
+        luna["max_context_window"] = 900000
+        drift = evolve.build_llm_recommendations({"clients": clients}, profile, offline=True)["context_window_drifts"]
+        self.assertEqual([(d["slug"], d["profile_max_window"]) for d in drift], [("gpt-6-luna", 872000)])
+
+    def test_auth_windows_and_empty_cli_help(self):
+        self.assertTrue(catalog._is_gui_wrapper_path(Path("Antigravity IDE/bin/agy.cmd"), is_windows=True))
+        self.assertFalse(catalog._is_gui_wrapper_path(Path("cli/bin/agy.cmd"), is_windows=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            _seed(home / ".gemini/oauth_creds.json", b"")
+            self.assertFalse(catalog.probe_agy_auth_dual_state_readonly(home=home, cc_snapshot={})["account_oauth_present"])
+            _seed(home / ".gemini/antigravity-unified-session", b"")
+            self.assertTrue(catalog.probe_agy_auth_dual_state_readonly(home=home, cc_snapshot={})["account_oauth_present"])
+        for provider, other in (("google", "google-ai-plan"), ("google-ai-plan", "google")):
+            auth = {"ready_providers": [provider]}
+            self.assertTrue(catalog.is_opencode_provider_ready(provider, auth))
+            self.assertFalse(catalog.is_opencode_provider_ready(other, auth))
+        slug = "claude-opus-5-5-high"
+        self.assertEqual(catalog.resolve_effective_net_window("agy", slug, profile={}), 200000)
+        profile = {"model_families": {slug: {"clients": ["agy"], "effective_net_window_tokens": 320000}}}
+        self.assertEqual(catalog.resolve_effective_net_window("agy", slug, profile=profile), 320000)
+        fleet = {"clients": {"codex": {"installed": True, "cli_path": "codex"}}}
+        with mock.patch.object(evolve, "_run_help_text", return_value=""):
+            result = evolve.audit_client_adaptation(REPO_ROOT, fleet, {})
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["clients"]["codex"]["missing_required_flags"])
+        self.assertFalse(result["clients"]["codex"]["cli_inspected"])
+        self.assertEqual([x["client"] for x in result["breaking_flag_changes"]], ["codex"])
+
+    def test_managed_source_size_in_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            exact = "测".encode("utf-8") * 40960
+            _seed(root / "CHANGELOG.md", exact + b"\n")
+            for ext in (".py", ".lean", ".tmpl", ".ps1", ".sh", ".md"):
+                _seed(root / f"at_limit{ext}", exact)
+                _seed(root / f"over_limit{ext}", exact + b"\n")
+            issues = charter_check._check_terminology_and_retired_residue(root)["issues"]
+            self.assertEqual(len(issues), 6, issues)
+            self.assertTrue(all("over_limit" in issue and "122881" in issue for issue in issues))
+
+    def test_import_fallback_requires_a_deployed_import(self):
+        code = "try:\n    from runtime.l0_core import core\nexcept ImportError:\n    "
+        self.assertFalse(charter_check._has_deployed_dual_import_fallback(ast.parse(code + "pass")))
+        self.assertTrue(charter_check._has_deployed_dual_import_fallback(ast.parse(code + "import core")))
+
     def test_fixture_group1_shell_quoting_cwd_probe_and_hook_wire_schema(self) -> None:
         sq = self.attacks["shell_quoting_attacks"]
         def start_cmd(cli, hooks):
@@ -123,7 +268,14 @@ class TestL3MetaInstall(unittest.TestCase):
         codex_h = render.render_hooks_json("codex", "/opt/py/bin/python3.14", Path("/opt/codex_home"), platform_name="posix")
         self.assertTrue(set(codex_h) <= {"hooks"})
         events = codex_h["hooks"]
-        self.assertEqual(set(events), {"SessionStart", "UserPromptSubmit", "Stop"})
+        for client, matcher in (("codex", "request_user_input"), ("claude", "AskUserQuestion")):
+            groups = render.render_hooks_json(client, "/opt/py/bin/python3.14", Path("/opt/home"), platform_name="posix")["hooks"]
+            self.assertEqual(set(groups), {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"})
+            self.assertEqual(groups["PostToolUse"][0]["matcher"], matcher)
+            self.assertIn("PostToolUse", groups["PostToolUse"][0]["hooks"][0]["command"])
+        agy = render.render_hooks_json("antigravity", "/usr/bin/python3.14", platform_name="posix")
+        self.assertIs(agy["hooks"], agy["user-guard-lifecycle"])
+        self.assertNotIn("PostToolUse", agy["user-guard-lifecycle"])
         self.assertTrue(set(events) <= {"PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "Stop"})
         self.assertNotIn("matcher", events["SessionStart"][0])
         for group in itertools.chain.from_iterable(events.values()):
@@ -167,9 +319,9 @@ class TestL3MetaInstall(unittest.TestCase):
             path = ";".join([*cwd_case["polluted_path_prefixes"], str(cwd), str(trusted)])
             self.assertEqual(probe.sanitize_windows_search_dirs(path, cwd=cwd, is_windows=True), [str(trusted)])
             for stem in ("agy", "codex", "python", "zotero-mcp"):
-                self.assertIsNone(probe.safe_which(stem, path=path, cwd=cwd, is_windows=True), f"CWD 诱饵不得被命中: {stem}")
+                self.assertIsNone(probe.safe_which(stem, path=path, pathext=".EXE;.CMD;.BAT;.COM", cwd=cwd, is_windows=True), f"CWD 诱饵不得被命中: {stem}")
             for name in ("agy.exe", "zotero-mcp.exe"): (trusted / name).write_bytes(b"MZ-TRUSTED")
-            self.assertEqual(probe.safe_which("agy", path=path, cwd=cwd, is_windows=True), str(trusted / "agy.exe"))
+            self.assertEqual(probe.safe_which("agy", path=path, pathext=".EXE;.CMD;.BAT;.COM", cwd=cwd, is_windows=True), str(trusted / "agy.exe"))
             self.assertFalse(probe.is_resolved_in_cwd(trusted / "agy.exe", cwd=cwd, is_windows=True))
             self.assertTrue(probe.is_resolved_in_cwd(cwd / "agy.exe", cwd=cwd, is_windows=True))
 
@@ -181,6 +333,10 @@ class TestL3MetaInstall(unittest.TestCase):
             result = scrub(fake, cwd=cwd, is_windows=True)
             self.assertFalse(result["installed"])
             self.assertFalse(result["cli_installed"])
+            self.assertEqual(result["cli_version"], "")
+            no_path = scrub({**fake, "cli_path": None}, cwd=cwd, is_windows=True)
+            self.assertFalse(no_path["installed"])
+            self.assertEqual(no_path["cli_version"], "")
             self.assertIsNone(result["cli_path"])
             self.assertTrue(scrub(fake, cwd=cwd, is_windows=False)["installed"])
             bad, good, win_cwd = (r"C:\bad\codex.exe", "9.9.9"), (r"C:\bin\codex.exe", "1.2.3"), Path(r"C:\bad")
@@ -208,6 +364,7 @@ class TestL3MetaInstall(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="t-l3-v7-mock-ledger-") as tmp:
             t = _targets(Path(tmp).resolve())
             retired, custom, edited = (_seed(t.codex / f["relpath"], f["content"]) for f in (old, note, changed))
+            original_bytes = {p: p.read_bytes() for p in (custom, edited)}
             def check_preserved(report):
                 for path in (custom, edited): self.assertIn(str(path), report["preserved_user_files"])
             self.assertFalse((t.codex / v7_case["missing_manifest_filename"]).exists())
@@ -228,6 +385,7 @@ class TestL3MetaInstall(unittest.TestCase):
             for path, data in ((custom, note), (edited, changed)):
                 self.assertTrue(path.is_file())
                 self.assertEqual(path.read_text(encoding="utf-8"), data["content"])
+                self.assertEqual(path.read_bytes(), original_bytes[path])
             self.assertTrue((t.codex / render.USER_GUARD_MANIFEST_FILE).is_file())
             after = deploy.audit_upgrade(REPO_ROOT, t, clients=["codex"], no_zotero=True)
             self.assertTrue(after["summary"]["all_aligned"], after)
@@ -246,6 +404,7 @@ class TestL3MetaInstall(unittest.TestCase):
             retired = _seed(t.codex / licenses[0], license_bytes)
             edited = _seed(t.codex / licenses[1], modified)
             custom = _seed(t.codex / note["relpath"], note["content"])
+            original_custom = custom.read_bytes()
             plan = _plan(t, "codex", runtime_only=True)
             self.assertIn(retired, plan.planned_deletions)
             for path in (edited, custom): self.assertIn(path, plan.preserved_user_files)
@@ -254,6 +413,7 @@ class TestL3MetaInstall(unittest.TestCase):
             self.assertFalse(retired.parent.exists())
             self.assertEqual(edited.read_bytes(), modified)
             self.assertEqual(custom.read_text(encoding="utf-8"), note["content"])
+            self.assertEqual(custom.read_bytes(), original_custom)
             audit = deploy.audit_upgrade(REPO_ROOT, t, clients=["codex"], runtime_only=True, no_zotero=True)
             self.assertEqual(audit["summary"]["all_aligned"], True, audit)
 
@@ -331,12 +491,17 @@ class TestL3MetaInstall(unittest.TestCase):
                 plan = _plan(targets, *hyg["clients"], python_exe=f"{home}/{exe}", runtime_only=ro, target_platform=plat)
                 if plat == "windows":
                     ext_plan = deploy.DeployPlan(writes={Path(r"\\?\C:\Users\demo\codex\AGENTS.md"): b"# test\n"})
+                    if os.name != "nt":
+                        drive = Path.cwd() / "C:"
+                        before = (drive.exists(), set(drive.rglob("*")))
                     with mock.patch.object(deploy.os, "name", "posix") if os.name == "nt" else contextlib.nullcontext():
                         for invalid in (plan, ext_plan):
                             with self.assertRaises(ValueError):
                                 deploy.apply_plan(invalid, dry_run=False, sandbox=True)
                     if os.name != "nt":
-                        self.assertFalse((Path.cwd() / "C:").exists())
+                        self.assertEqual((drive.exists(), set(drive.rglob("*"))), before)
+                        if not before[0]:
+                            self.assertFalse((Path.cwd() / "C:").exists())
                 for cli in hyg["clients"]:
                     combo_count += 1
                     root, label = getattr(targets, cli), f"{cli}/{plat}/ro={ro}"
@@ -374,12 +539,15 @@ class TestL3MetaInstall(unittest.TestCase):
             rendered[cli] = render.render_agent_cards(spec_path, cli)
             for stem in fx["cards"]:
                 txt = rendered[cli][f"{stem}.{ext}"]
+                self.assertIn("宿主文件读取工具无每行行号前缀时须结合 StartLine 或只读脚本精确计行", txt)
                 if cli == "antigravity":
                     self.assertIn("\ninheritMcp: false\n", txt, stem)
                     self._assert_absent(txt, fx["forbidden_tools"], stem)
                 elif cli == "codex":
                     parsed = tomllib.loads(txt)
                     self.assertEqual(parsed["sandbox_mode"], fx["expected_sandbox_mode"])
+                    for tool in ("shell_tool", "browser_use", "computer_use"):
+                        self.assertIs(parsed["features"][tool], False, stem)
                     self.assertNotIn("model", parsed, stem)
                     self._assert_absent(txt, fx["forbidden_hardcoded_models"], stem)
                 elif cli == "claude":
@@ -412,7 +580,7 @@ class TestL3MetaInstall(unittest.TestCase):
         pj_fx = self.attacks["evolve_wsl_and_plugin_manifest_checks"]["plugin_json_allowed_keys_only"]
         pj_obj = _read_json(REPO_ROOT / pj_fx["target_path"])
         repo_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(repo_ver, "8.0.1")
+        self.assertEqual(repo_ver, "8.1.0")
         self.assertEqual(pj_obj["version"], repo_ver)
         self.assertTrue(set(pj_obj.keys()).issubset(set(pj_fx["allowed_official_top_level_keys"])))
         self._assert_absent(pj_obj, (*pj_fx["forbidden_unofficial_keys"], *pj_fx["additional_forbidden_leak_keys"]))
@@ -431,7 +599,7 @@ class TestL3MetaInstall(unittest.TestCase):
                         if not tgt or tgt.startswith(("http://", "https://", "mailto:", "file://", "conversation://", "#")):
                             continue
                         parts = list(Path(rel).parent.parts)
-                        for seg in tgt.split("#", 1)[0].split("/"):
+                        for seg in unquote(tgt.split("#", 1)[0]).split("/"):
                             if seg == "..":
                                 self.assertTrue(parts, f"越界链接: {cli}/{rel} -> {tgt}")
                                 parts.pop()
@@ -467,6 +635,11 @@ class TestL3MetaInstall(unittest.TestCase):
                 res = deploy.apply_plan(_plan(t, *clients, no_zotero=False), sandbox=True)
             self.assertTrue(res["ok"])
             self.assertEqual(res["migrated"], 1)
+            installed_agy = _read_json(t.antigravity / "hooks.json")
+            self.assertEqual(set(installed_agy), {"user-guard-lifecycle"})
+            self.assertEqual(set(installed_agy["user-guard-lifecycle"]), {"SessionStart", "PreInvocation", "Stop"})
+            self.assertEqual(_read_json(settings)["hooks"]["PostToolUse"][0]["matcher"], "AskUserQuestion")
+            self.assertEqual(_read_json(t.codex / "hooks.json")["hooks"]["PostToolUse"][0]["matcher"], "request_user_input")
             skills = t.codex / "skills"
             self.assertTrue((skills / "cae-interop/fleet_profile.local.json").is_file())
             self.assertFalse((t.codex / "hooks/_lib/handoff.py").exists())
@@ -521,10 +694,13 @@ class TestL3MetaInstall(unittest.TestCase):
             orig_write = deploy.core.atomic_write_bytes
             def _fail_on_third(path: Path, data: bytes, **kw: object) -> None:
                 if path == fail_f:
+                    self.assertEqual(existing_f.read_bytes(), b"mutated")
+                    self.assertEqual(new_f.read_bytes(), b"created")
                     raise OSError("simulated disk write failure")
                 orig_write(path, data, **kw)  # type: ignore[arg-type]
-            with mock.patch.object(deploy.core, "atomic_write_bytes", side_effect=_fail_on_third), self.assertRaises(OSError):
+            with mock.patch.object(deploy.core, "atomic_write_bytes", side_effect=_fail_on_third), self.assertRaises(OSError) as fault:
                 deploy.apply_plan(rb_plan, sandbox=True)
+            self.assertEqual(str(fault.exception), "simulated disk write failure")
             self.assertEqual(existing_f.read_bytes(), b"original-bytes")
             self.assertFalse(new_f.parent.exists())
             # CC Switch 只读归属判定与 install.py WSL 错误令牌脱敏
@@ -626,7 +802,7 @@ class TestL3MetaInstall(unittest.TestCase):
         if os.name != "nt":
             self._platform_skip("仅在 Windows 宿主实跑 PowerShell 5.1 原生 AST 解析器与超长扩展路径测试")
         ps_exe = shutil.which("powershell.exe") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-        ps1_file = str(REPO_ROOT / "install.ps1")
+        ps1_file = str(REPO_ROOT / "install.ps1").replace("'", "''")
         def uv_dirs(*versions):
             return [f"cpython-3.14.{v}-windows-x86_64-none" for v in versions]
         dirs = uv_dirs("0rc2", "0", "1b1", "1rc2", "1rc10", "1", "11")
@@ -646,7 +822,9 @@ class TestL3MetaInstall(unittest.TestCase):
         self.assertEqual(ps_res["sorted_uv"], uv_dirs("11", "1", "1rc10", "1rc2", "1b1", "0", "0rc2"))
         # 实测 >= 260 字符深层中文路径部署、对齐审计与精确卸载
         with tempfile.TemporaryDirectory(prefix="t-win-long-") as tmp:
-            pad_base = Path(tmp).resolve() / ("深层中文超长路径边界验证_" * 14)
+            pad_base = Path(tmp).resolve()
+            while len(str(pad_base)) < 260:
+                pad_base /= "深层中文超长路径边界验证_" * 3
             long_t = _targets(pad_base)
             long_plan = _plan(long_t, "dsh", runtime_only=True)
             self.assertGreaterEqual(max(len(str(p)) for p in long_plan.writes), 260)
@@ -760,6 +938,110 @@ class TestL3MetaInstall(unittest.TestCase):
                 self.assertTrue(charter_check._check_readonly_cards_contracts("claude", "posix", "full", {**cl_map, "agents/readonly-clean.md": cl_mut.encode("utf-8")}), f"cl_mut[{idx}]")
             self.assertEqual([charter_check._check_readonly_cards_contracts("claude", "posix", "full", {**cl_map, "agents/readonly-clean.md": m.encode("utf-8")}) for m in (cl_clean.replace("tools: Read, Grep, Glob", r'tools: ["\x52ead", "Grep", "Glob"]'), cl_clean.replace("tools: Read, Grep, Glob", "tools: ['Read', 'Grep', 'Glob']"), re.sub(r"(?m)^description: .+$", "description: Readonly agent don't ask # note", cl_clean), re.sub(r"(?m)^description: .+$", "description: Readonly C# agent don't#1 # note", cl_clean), re.sub(r"(?m)^description: .+$", "description: 'Readonly don''t # literal'", cl_clean), re.sub(r"(?m)^description: .+$", "description: Release:'24 # note", cl_clean), re.sub(r"(?m)^description: .+$", "description: Readonly don't 'unclosed", cl_clean), re.sub(r"(?m)^description: .+$", "description: -v:'24 # note", cl_clean), re.sub(r"(?m)^description: .+$", "description: ~note # note", cl_clean))], [[], [], [], [], [], [], [], [], []])
             self.assertTrue(charter_check._is_invalid_yaml_scalar("#lead") and charter_check._is_invalid_yaml_scalar("~") and charter_check._is_invalid_yaml_scalar("-") and charter_check._is_invalid_yaml_scalar("- x") and not charter_check._is_invalid_yaml_scalar("Readonly C# agent don't#1") and not charter_check._is_invalid_yaml_scalar("-v:'24") and not charter_check._is_invalid_yaml_scalar("~note"))
+
+    def test_install_preflight_and_audit_protocol(self):
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(deploy, "apply_plan") as apply:
+            for args in ([], ["--uninstall"]):
+                self.assertEqual(install_mod.main(["--app", "codex", "--codex-home=", "--dry-run", *args]), 1)
+            apply.assert_not_called()
+            with mock.patch.object(deploy.core, "atomic_write_text") as write:
+                install_mod.main(["--export-panorama", "--dry-run", "--panorama-output=preview.svg"])
+                write.assert_not_called()
+        with mock.patch.object(install_mod, "_resolve_safe_wsl", return_value="wsl"), mock.patch.object(
+            subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"summary":{"all_aligned":true}}')
+        ):
+            self.assertTrue(install_mod._run_wsl_cascade(["--audit-upgrade"])["ok"])
+            self.assertFalse(install_mod._run_wsl_cascade(["--dry-run"])["ok"])
+
+    def test_plan_ownership_and_profile_races(self):
+        targets = _targets(REPO_ROOT / "absent")
+        root = targets.codex
+        script = root / "skills/cae-interop/scripts/r6_verify.py"
+        files = {script: b"user"}
+        with mock.patch.object(deploy, "_read_file", side_effect=files.get):
+            for manifest in (None, b'{"schema":1,"files":{}}'):
+                files[root / render.USER_GUARD_MANIFEST_FILE] = manifest
+                with self.assertRaisesRegex(ValueError, "r6_verify.py"):
+                    _plan(targets, "codex")
+            files.clear()
+            skill = root / "skills/cae-interop/SKILL.md"
+            for forged_skill in (b"---\nname: cae-history\n---\n", b"---\r\nname: cae-interop\r\n---\r\nuser-edited"):
+                files[skill] = forged_skill
+                with self.assertRaisesRegex(ValueError, "SKILL.md"):
+                    _plan(targets, "codex")
+        with tempfile.TemporaryDirectory() as tmp:
+            targets = _targets(Path(tmp).resolve())
+            old, new = (_seed(targets.codex / "skills" / name / "fleet_profile.local.json", b"{}")
+                        for name in ("cae-harness", "cae-interop"))
+            plan = _plan(targets, "codex")
+            self.assertIn(old, plan.retire_files)
+            old.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                deploy._changes(plan)
+            old.write_bytes(b"{}")
+            new.unlink()
+            with self.assertRaises(ValueError):
+                deploy._changes(plan)
+
+    def test_preserve_unowned_files_and_rollback_cleanup_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            targets = _targets(Path(tmp).resolve(), "config/plugins/user-guard")
+            agy = targets.antigravity
+            _seed(agy / "hooks.json", "{}")
+            with self.assertRaises(ValueError):
+                deploy._verify_antigravity_target_ownership(agy)
+            _seed(agy / render.AGY_OWNERSHIP_FILE, '{"schema":1,"added_enabled":false}')
+            cfg = _seed(agy.parents[1] / "config.json", '{"plugins":{"user-guard":{"enabled":false,"other":1}}}')
+            plan = deploy.DeployPlan()
+            deploy._cleanup_agy_legacy_host_keys_on_uninstall(plan, agy)
+            self.assertNotIn(cfg, plan.writes)
+            self.assertNotIn(cfg, plan.retire_files)
+            root = targets.codex
+            notes = root / "skills/cae-unrelated/notes"
+            notes.mkdir(parents=True)
+            cache = _seed(root / "hooks/_lib/__pycache__/core.user.cpython-314.pyc", b"user")
+            _seed(root / "hooks.json", '{"hooks":{"Stop":[{"command":"run --script=hooks/./uguard_hook.py"}]}}')
+            self.assertIn("hooks/uguard_hook.py", deploy._custom_referenced_hook_relpaths(plan, root, "codex"))
+            with mock.patch.object(deploy, "apply_plan", return_value={"retired": 0}) as apply:
+                deploy.uninstall_clients(REPO_ROOT, targets, clients=["codex"])
+            removal = apply.call_args.args[0]
+            self.assertNotIn(notes, removal.retire_dirs)
+            self.assertNotIn(cache, removal.retire_files)
+            backup = Path(tmp) / "backup"
+            with mock.patch.object(deploy, "_backup_root", return_value=backup), mock.patch.object(
+                deploy, "_remove_sandbox_backup", side_effect=OSError("busy")
+            ), self.assertRaisesRegex(OSError, "busy"):
+                deploy.apply_plan(deploy.DeployPlan(writes={cache: b"changed"}), sandbox=True)
+            self.assertEqual(cache.read_bytes(), b"user")
+
+    def test_hook_paths_and_toml_source_preservation(self):
+        for client, exe, home, plat in (("codex", "/bin/python", "/srv/a'b", "posix"),
+                                         ("claude", "D:/Bin/python.exe", "D:/Work$A/One", "windows")):
+            desired = render.render_hooks_json(client, exe, Path(home), platform_name=plat)
+            hooks_dir = Path(home) / "hooks"
+            raw = render.merge_settings_hooks(None, desired, hooks_dir=hooks_dir)
+            self.assertEqual(render.merge_settings_hooks(raw, desired, hooks_dir=hooks_dir), raw)
+            self.assertEqual(json.loads(render.merge_settings_hooks(raw, {}, remove_only=True, hooks_dir=hooks_dir)), {})
+        self.assertFalse(render._managed_command("python /srv/Team/hooks/uguard_hook.py", Path("/srv/team/hooks")))
+        for fn in (render.merge_opencode_config, lambda s: render.merge_settings_hooks(s, {})):
+            with self.assertRaises(ValueError):
+                fn('{"user":1e400}')
+        strip = render.strip_codex_config_toml_with_ownership
+        merged, own = render.build_codex_config_ownership(None)
+        self.assertEqual(strip(merged, {"added_features_hooks": "false"}), (merged, False))
+        self.assertEqual(strip(merged + "# hooks = true\n", own), ("# hooks = true\n", False))
+        for original in ("features = { other = true }\n", 'mcp_servers = { mine={command="user"} }\n', "other={  }\n"):
+            merged, own = render.build_codex_config_ownership(original, zotero_exe="example")
+            self.assertEqual(strip(merged, own), (original, False))
+        legacy = '[features]\n"codex\\u005fhooks" = true\n'
+        self.assertIs(tomllib.loads(render.merge_codex_config_toml(legacy))["features"]["hooks"], True)
+        text = ('day=2000-01-01 # keep\nnote="""\n[hooks.state.fake\n"""\n'
+                'hooks={state={"/srv/me/hooks.json"={a=1},\'/srv\\me/hooks.json\'={b=2}}}\n'
+                '[[items]]\nkey = 3\n')
+        kept, delete = strip(text, None, hooks_path=PurePosixPath("/srv/me/hooks.json"))
+        self.assertFalse(delete)
+        self.assertEqual(kept, text.replace('"/srv/me/hooks.json"={a=1},', ""))
+
 
 if __name__ == "__main__":
     unittest.main()

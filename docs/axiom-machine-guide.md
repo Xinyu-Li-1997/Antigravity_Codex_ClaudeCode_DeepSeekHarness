@@ -6,7 +6,7 @@
 
 ## 一、输入公理、证明草稿与适用边界（对应流程图第一区，`I1, I13`）
 
-`cae-axioms` 仅依赖固定版本 **Lean 4.36.0** 标准库 `Init`、内置核验程序 [KernelMetaAudit.lean](../template/skills/cae-axioms/lean/KernelMetaAudit.lean) 与仓库 `runtime/l0_core` 基础模块，同运行期调度模块保持零交叉导入。核验器不预置绑定特定学科的静态概念词表；研究者在课题的 `ProjectAxioms.lean`（仅允许 `import Init`）中声明上下文结构体 `Ctx`、显式前提 `Gamma` 与目标命题 `phi`，在 `Claim.lean`（仅允许导入 `Init` 与 `ProjectAxioms`）中提交推导证明、非退化模型见证或候选补充前提 `Claim.delta`。
+`cae-axioms` 仅依赖固定版本 **Lean 4.36.0** 标准库 `Init`、内置核验程序 [KernelMetaAudit.lean](../template/skills/cae-axioms/lean/KernelMetaAudit.lean) 与仓库 `runtime/l0_core` 基础模块，禁止与运行期调度模块交叉导入。核验器不预置绑定特定学科的静态概念词表；研究者在课题的 `ProjectAxioms.lean`（仅允许 `import Init`）中声明上下文结构体 `Ctx`、显式前提 `Gamma` 与目标命题 `phi`，在 `Claim.lean`（仅允许导入 `Init` 与 `ProjectAxioms`）中提交推导证明、非退化模型见证或候选补充前提 `Claim.delta`。
 
 核验器主要用于客观排查以下四类推导问题：
 
@@ -20,15 +20,20 @@
 
 ## 二、沙盒源码重编与三道核心核验（对应流程图第二区，`I2–I6, I8–I9`）
 
-为防止本地陈旧编译缓存干扰、元编程绕过检查或单元素退化模型空真满足，`audit-claim` 依次执行三道检查：
+`audit-claim` 将两份源码复制到独立临时目录，按以下顺序核验。
 
-1. **第一道：原生解析器与语法白名单（`I8, I9`）**：调用 Lean 4.36.0 原生解析器扫描完整 `Syntax` 语法树，拒绝 `#eval`、`#check`、`macro`、`elab`、`syntax`、`run_cmd`、`run_tac`、`by elab`、`@[...]` 编译器属性修饰、项级 `set_option` 以及任何自定义 `axiom`、`opaque`、`partial` 或 `unsafe` 声明。
-2. **第二道：上下文结构体 `Ctx` 字段限制与非退化约束 `ND(c)`（`I2, I3, I4`）**：要求 `Ctx` 为单构造子非递归结构体，禁止新声明自定义归纳类型，禁止在 `Ctx` 字段中使用 `Subtype`、`PSigma`、`Sigma`、`PLift`、`ULift`、隐式类型类实例或 `Sort 0` 证明项字段夹带预设假设；对每个未显式豁免的类型载体字段自动生成至少含两个相异元素的约束（$\exists a, b : c.X,\, a \neq b$），对非零元关系谓词字段自动生成正负双向可满足约束。
-3. **第三道：独立沙盒重编与内核签名复核（`I5, I6`）**：忽略工作区既有 `.olean` 缓存，将 `ProjectAxioms.lean` 与 `Claim.lean` 复制至全新独立临时目录从纯源码重编，随后加载编译环境以 `trustLevel = 0` 执行 `Kernel.Environment.replay`，由 `Lean.collectAxioms` 校验传递公理闭包仅含三项标准经典公理，并由核验器独立构造期望定理类型签名提交内核 `addDeclCore` 复核。
+1. **语法扫描（`I8, I9`）**。核验器调用 Lean 4.36.0 原生解析器逐条解析命令并扫描完整 `Syntax` 语法树：先拦截 `#eval`、`#check`、`macro`、`elab`、`syntax`、`run_cmd`、`run_tac`、`by elab`、`@[...]` 编译器属性修饰、项级 `set_option` 以及任何自定义 `axiom`、`opaque`、`partial` 或 `unsafe` 声明；未命中禁用语法且导入头之后超过 4,096 条命令时返回 `COMMAND_BUDGET_EXCEEDED`，解析必须到达文件末尾。
+2. **隔离编译**。核验器忽略工作区已有的 `.olean` 缓存，依次从 `ProjectAxioms.lean` 和 `Claim.lean` 编译出新的 `.olean` 文件。编译失败时停止核验。
+3. **内核重放与约束核验（`I2` 至 `I6`）**。核验器以 `trustLevel = 0` 加载环境，用 `Lean.collectAxioms` 检查新增声明的传递公理依赖。仅允许 `propext`、`Classical.choice` 和 `Quot.sound`，禁止依赖 `Lean.ofReduceBool` 或 `Lean.trustCompiler`。随后执行 `Kernel.Environment.replay`。
+   - 重放通过后核查 `Ctx`。它必须是非递归、单构造子的结构体。禁止新增自定义归纳类型，字段不得使用 `Subtype`、`PSigma`、`Sigma`、`PLift`、`ULift`、隐式类型类实例或 `Sort 0` 证明项。
+   - 生成非退化约束 `ND(c)` 时，每个未豁免的载体须含两个相异元素（$\exists a\, b : c.X,\ a \ne b$）。每个未豁免的非零元关系须分别有使其成立和不成立的参数组。核验器独立构造槽位的期望类型，提交内核 `addDeclCore` 复核。
 
 ## 三、命题诊断结论 `claim_status`（对应流程图第三区，`I7` 矛盾阻断优先序）
 
-`audit-claim` 按矛盾阻断优先序从 `0a` 至 `6` 裁定命题诊断结论 `claim_status`（在采信任何推导证明前先行阻断环境失配与矛盾前提，防止由矛盾前提推出任意结论）：
+`audit-claim` 按下表的优先级裁定 `claim_status`。正模型 $M^+$ 满足 $\mathrm{ND}(c) \land \Gamma(c) \land \phi(c)$，反模型 $M^-$ 满足 $\mathrm{ND}(c) \land \Gamma(c) \land \neg\phi(c)$。除显式声明外，核验器还从通过验证的证明和见证导出模型。
+
+- `model_pos` 直接给出正模型。`delta_t2` 给出联合满足原前提和补充前提的非退化模型，结合 `cond_proof` 即可导出正模型。
+- `model_neg` 或任一有效的 `delta_t1_i` 给出反模型。`delta_t3` 计入相容性和矛盾检查，单独提交它不会使正模型标志成立。
 
 | 优先级 | `claim_status` | 判定条件与含义 |
 | --- | --- | --- |
@@ -37,8 +42,8 @@
 | `1` | `PREMISES_INCONSISTENT` | 证出 `Claim.inconsistent`（$\forall c,\, \neg \Gamma(c)$），或同时证出 `proved` 与 `refuted`（且无存在性模型） |
 | `2a` | `PROVED` 或 `REFUTED` | 证出目标蕴涵 `proved`（判 `PROVED`）或证出目标否定 `refuted`（判 `REFUTED`），且具备满足 `ND(c)` $\wedge$ `Gamma(c)` 的非退化前提相容模型见证 |
 | `2b` | `PROVED_RELATIVE` 或 `REFUTED_RELATIVE` | 证出蕴涵（判 `PROVED_RELATIVE`）或否证（判 `REFUTED_RELATIVE`）但未附显式非退化模型，课题处于 `LOCKED_VERIFIED` 且显式声明 `assume_consistent: true` |
-| `3` | `INDEPENDENT` | 同时具备满足 `ND(c)` 的正向模型 `model_pos`（$\Gamma \wedge \phi$）与反例模型 `model_neg`（$\Gamma \wedge \neg\phi$），证明原前提不足以推出亦不足以否证目标命题 |
-| `4` | `NOT_ENTAILED` 或 `NOT_REFUTED` | 仅具备非退化反例模型 `model_neg`（判 `NOT_ENTAILED`，排除蕴涵），或仅具备非退化正向模型 `model_pos`（判 `NOT_REFUTED`，排除否证） |
+| `3` | `INDEPENDENT` | 正模型和反模型均成立，即原前提既不能推出目标命题，也不能推出其否定 |
+| `4` | `NOT_ENTAILED` 或 `NOT_REFUTED` | 只有反模型时判为 `NOT_ENTAILED`，只有正模型时判为 `NOT_REFUTED` |
 | `6` | `OPEN` | 已通过语法与结构体类型校验，但尚未提供足以判定上述状态的证明或模型槽位；仅提交蕴涵 `proved` 或否证 `refuted` 而缺少满足 `ND(c)` $\wedge$ `Gamma(c)` 的相容模型见证、且未处于启用 `assume_consistent: true` 的 `LOCKED_VERIFIED` 状态时，为防止矛盾前提空真满足亦保持 `OPEN`（优先级 5 历史预留未启用） |
 
 ## 四、标识符一对一匿名化与回执定义人工复核（对应流程图第四区，`I12`）
@@ -56,7 +61,9 @@
    python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-claim --project-root . --claim proofs/ClaimMain.lean --require-lock
    ```
 
-3. **语法树级标识符一对一匿名化（`anonymize, I12`）**：基于编译期修饰信息树（`InfoTree`）与内核表达式语法树，将全部非 `Init` 用户常量、结构体名与字段名一对一重命名为 `Z_001`、`Z_002` 等中性标识符，并在全新临时沙盒内重编译与双向重新执行核验，确认匿名化前后逻辑语义与诊断状态完全一致：
+3. **标识符匿名化（`anonymize`，`I12`）**。核验器依据 Lean 的 `InfoTree` 与语法绑定位置，将 `Ctx` 字段和可重命名的用户声明一一改为 `Z_001`、`Z_002` 等。它保留 `Ctx`、`Gamma`（或 `Γ`）、目标命题名和 `Claim` 的保留槽位名称。
+
+   重编译后，核验器按常量映射比较受检定义的类型与定义体，以及定理的类型。`roundtrip_verified: true` 表示这些比较通过。常规匿名化不逐项比较两份源码的诊断状态。
 
    ```powershell
    python3.14 -B -X utf8 runtime/axioms/cae_axioms.py anonymize --axioms ProjectAxioms.lean --claim Claim.lean --output-dir anon_packet
@@ -64,18 +71,26 @@
 
 ## 五、补充前提分类流向 `delta_status`（对应流程图第五区，`I10 → I11`）
 
-在非 `0a`、`0b`、`1` 状态下，若 `Claim.lean` 提交了候选补充前提 `Claim.delta : Ctx → Prop`（顶层合取拆分为 $m$ 个子句 $\delta_1 \land \dots \land \delta_m$），核验器先执行 **`T0` 有界展开语法防卫预筛（`I10`）**——最多 64 轮定义展开（语法树节点上限 `10,000`），要求展开过程与终点均不直接或间接引用 `Gamma`（或 `Γ`）与目标命题符号、仅含 `Init` 标准库常量与 `Ctx` 投影、且不与 `fun _ => False` 定义恒假等价——再核验以下补充前提槽位（`I11`）：`Claim.cond_proof`（条件推导 $\forall c,\, \Gamma(c) \to \delta(c) \to \phi(c)$）、`Claim.delta_t1_1`..`Claim.delta_t1_m`（删去第 $i$ 个子句 $\delta_i$ 时使 $\Gamma$ 与其余子句成立而 $\neg\phi$ 成立的非退化极小性反例）、`Claim.delta_t2`（满足 `ND(c)`、$\Gamma$ 与 $\delta$ 的联合相容正例）、`Claim.delta_t3`（满足 `ND(c)`、$\Gamma$ 与 $\phi$ 但不满足 $\delta$ 的严格性反例）或 `Claim.delta_nec`（前提下必要性证明 $\forall c,\, \Gamma(c) \to \phi(c) \to \delta(c)$），据此分流为四类 `delta_status`：
+提交 `Claim.delta : Ctx → Prop` 时，核验器先执行 **`T0` 有界展开语法预检（`I10`）**。传递依赖检查最多访问 512 个辅助定义，表达式最多展开 64 轮，节点数上限为 10,000。禁止直接或间接引用 `Gamma`、`Γ` 或目标命题，也不得与 `fun _ => False` 定义等价。展开后只允许 `Init` 常量、`Ctx` 及其构造子、指定消去器和字段投影，详见[形式核验规范](../template/skills/cae-axioms/references/formal-audit-spec.md)。
+
+核验器逐层用 `whnf` 求弱头范式，按从左至右的顺序拆分顶层合取，得到 $m$ 个子句。补充前提槽位（`I11`）的作用如下。
+
+- `cond_proof` 证明 $\forall c,\ \Gamma(c) \to \delta(c) \to \phi(c)$。
+- 每个 `delta_t1_i` 给出满足原前提和其余子句、但使目标命题为假的非退化反模型。`delta_t2` 给出原前提与全部补充子句的非退化联合相容模型。
+- `delta_t3` 给出满足原前提与目标但不满足补充前提的非退化模型。`delta_nec` 则证明 $\forall c,\ \Gamma(c) \to \phi(c) \to \delta(c)$。
+
+未提交补充前提，或命题诊断在优先级 `0a`、`0b`、`1` 已终止时，`delta_status` 为 `null`。其他情况下按以下四类报告。
 
 - `STRICT_SUFFICIENT`：通过 `T0`、`cond_proof`、全部合取子句逐项不可删减反例 `delta_t1_1..m`、联合相容正例 `delta_t2` 以及严格性反例 `delta_t3`（证明在 `Gamma` 下 `Claim.delta` 严格强于 `phi`）；
 - `EQUIVALENT_MOD_GAMMA`：通过 `T0`、`cond_proof`、全部 `delta_t1_1..m`、`delta_t2` 以及前提下必要性证明 `delta_nec`（证明在 `Gamma` 下 `Claim.delta` 与 `phi` 互推等价）；
 - `UNWITNESSED`：通过 `T0` 与 `cond_proof`，但未齐备极小性（`delta_t1_1..m`）、联合相容（`delta_t2`）以及严格性（`delta_t3`）或必要性（`delta_nec`）见证，尚未由模型见证排除语义内联改写，必须在回执 `echoed_definitions.delta_expanded` 中人工核查展开式；
-- `REJECTED`：`T0` 语法预筛未通过（引用 `Gamma` 或目标符号、含外部常量、展开超过 `10,000` 节点或定义恒假），或缺少有效的条件推导 `cond_proof`。
+- `REJECTED`：`T0` 语法预检未通过（引用 `Gamma` 或目标符号、含未获允许的常量、超过检查或展开上限或定义恒假），或缺少有效的条件推导 `cond_proof`。
 
 ## 六、自检、课题基准文件检查与流程图导出
 
 | 核查任务 | 命令示例 |
 | --- | --- |
 | 核验 `KernelMetaAudit.lean` 在 Lean 4.36.0 下无错误编译自检及规范状态枚举一致性 | `python3.14 -B -X utf8 runtime/axioms/cae_axioms.py verify` |
-| 运行正反向测试夹具套件、标识符匿名化往返重编与伪造 `.olean` 隔离重编拦截校验 | `python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean` |
+| 运行 23 组正反向测试夹具、标识符匿名化往返重编与伪造 `.olean` 隔离重编拦截校验 | `python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean` |
 | 核验课题 `.cae/project_anchors.md` 两键头部、四节标题结构（默认新标题并整组兼容旧标题）与相对文件索引 | `python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-anchors --file .cae/project_anchors.md --repo-root .` |
 | 确定性导出或核对零外链静态核验流程可缩放矢量图形（Scalable Vector Graphics，简称 SVG）图件 | `python3.14 -B -X utf8 runtime/axioms/cae_axioms.py export-panorama --check` |

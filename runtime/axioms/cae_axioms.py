@@ -88,12 +88,14 @@ def default_skill_root() -> Path:
     return SCRIPT_DIR.parent
 
 
-def _fallback_panorama_temp_dir() -> Path:
+def _fallback_panorama_temp_dir(*, create: bool = True) -> Path:
     subdir_name = f"cae-axioms-{os.getuid()}" if hasattr(os, "getuid") else "cae-axioms"
     tdir = Path(tempfile.gettempdir()) / subdir_name
     if core.is_reparse_or_link(tdir):
         raise ValueError(f"临时全貌输出目录不可为符号链接或重解析点: {tdir}")
     if not tdir.exists():
+        if not create:
+            return tdir
         tdir.mkdir(parents=True, mode=0o700, exist_ok=True)
         if os.name != "nt":
             os.chmod(tdir, 0o700)
@@ -106,11 +108,11 @@ def _fallback_panorama_temp_dir() -> Path:
     return tdir
 
 
-def default_panorama_svg_output() -> Path:
+def default_panorama_svg_output(*, create: bool = True) -> Path:
     upstream = detect_upstream_repo_root()
     if upstream is not None:
         return upstream / "docs" / "assets" / "axiom-machine-panorama.svg"
-    return _fallback_panorama_temp_dir() / "axiom-machine-panorama.svg"
+    return _fallback_panorama_temp_dir(create=create) / "axiom-machine-panorama.svg"
 
 
 def _extract_skill_description(skill_text: str) -> str:
@@ -170,19 +172,20 @@ def verify_skill_bundle(skill_root: Path, *, lean_cmd: str = "") -> dict[str, An
             errors.append({"code": "MISSING_NEGATIVE_TRIGGER_BOUNDARY"})
 
         for doc_name, txt in (("formal-audit-spec.md", spec_text), ("SKILL.md", skill_text)):
+            identifiers = set(re.findall(r"[A-Za-z0-9_]+", txt))
+            if doc_name == "formal-audit-spec.md":
+                for inv_code, _inv_title, _inv_desc in meta_audit.INVARIANTS_I1_I13:
+                    if inv_code not in identifiers:
+                        errors.append({"code": "MISSING_INVARIANT_IN_SPEC", "invariant": inv_code})
             for retired in _RETIRED_DOC_TOKENS:
                 if retired in txt:
                     errors.append({"code": "RETIRED_TOKEN_RESIDUE", "doc": doc_name, "token": retired})
             for _prio, st_name, _sum in meta_audit.CLAIM_STATUS_LATTICE:
-                if st_name not in txt:
+                if st_name not in identifiers:
                     errors.append({"code": "MISSING_CLAIM_STATUS_IN_DOC", "doc": doc_name, "status": st_name})
             for d_name, _d_desc in meta_audit.DELTA_STATUS_CATALOG:
-                if d_name not in txt:
+                if d_name not in identifiers:
                     errors.append({"code": "MISSING_DELTA_STATUS_IN_DOC", "doc": doc_name, "status": d_name})
-
-        for inv_code, _inv_title, _inv_desc in meta_audit.INVARIANTS_I1_I13:
-            if inv_code not in spec_text:
-                errors.append({"code": "MISSING_INVARIANT_IN_SPEC", "invariant": inv_code})
 
     aud_res = meta_audit.ensure_compiled_auditor(kernel_lean, lean_cmd=lean_cmd)
     self_check_ok = False
@@ -194,7 +197,8 @@ def verify_skill_bundle(skill_root: Path, *, lean_cmd: str = "") -> dict[str, An
     else:
         tc = aud_res["toolchain"]
         env = meta_audit._lean_runtime_env(tc, [aud_res["cache_dir"]])
-        proc, err = meta_audit._run_subprocess([*aud_res["runner_cmd"], "--self-check"], env=env, timeout=60)
+        with meta_audit._auditor_use(aud_res):
+            proc, err = meta_audit._run_subprocess([*aud_res["runner_cmd"], "--self-check"], env=env, timeout=150)
         sc_json = core.extract_trailing_json_object(proc.stdout if proc else "")
         if proc is not None and proc.returncode == 0 and isinstance(sc_json, dict) and sc_json.get("ok") is True:
             self_check_ok = True
@@ -223,14 +227,22 @@ def _verify_static_fixtures_manifest(fixtures_dir: Path, kernel_lean: Path) -> d
         return {"ok": False, "error": f"缺少 KernelMetaAudit.lean: {kernel_lean}"}
     if not core.is_safe_local_path(manifest_path) or not core.win_fs_path(manifest_path).is_file():
         return {"ok": False, "error": f"缺少夹具清单: {manifest_path}"}
-    data = json.loads(core.read_bounded_bytes(manifest_path, 2 * 1024 * 1024).decode("utf-8-sig"))
+    try:
+        data = json.loads(core.read_bounded_bytes(manifest_path, 2 * 1024 * 1024).decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError) as exc:
+        return {"ok": False, "error": f"manifest.json 读取失败: {exc}"}
     cases = data.get("cases") if isinstance(data, dict) else None
     if not isinstance(cases, list) or not cases:
         return {"ok": False, "error": "manifest.json cases 非法"}
     missing: list[str] = []
-    for row in cases:
+    for index, row in enumerate(cases):
+        files = row.get("files") if isinstance(row, dict) else None
         for key in ("project_axioms", "claim"):
-            fp = fixtures_dir / row["files"][key]
+            rel = files.get(key) if isinstance(files, dict) else None
+            if (not isinstance(rel, str) or not rel.strip() or "\0" in rel or Path(rel).anchor
+                    or ".." in Path(rel).parts or not rel.isprintable()):
+                return {"ok": False, "error": f"manifest.json cases[{index}].files.{key} 非法"}
+            fp = fixtures_dir / rel
             if not core.is_safe_local_path(fp) or not core.win_fs_path(fp).is_file():
                 missing.append(str(fp))
     return {
@@ -351,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "export-panorama":
-        target_svg = Path(args.output) if args.output else default_panorama_svg_output()
+        target_svg = Path(args.output) if args.output else default_panorama_svg_output(create=not args.check)
         res = panorama.export_or_check_panorama_svg(target_svg, check=args.check)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1

@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import sys
+from compression import zstd
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -27,7 +28,7 @@ except ModuleNotFoundError as _exc:
 
 ANTIGRAVITY_PRODUCTS: tuple[str, ...] = ("antigravity", "antigravity-ide", "antigravity-cli")
 _AGY_PRODUCT_LOG_RE = re.compile(
-    r"(?:^|/)\.gemini/(?:antigravity|antigravity-cli|antigravity-ide)/(?:brain|sessions|logs|transcript)",
+    r"(?:^|/)\.gemini/(?:antigravity|antigravity-cli|antigravity-ide)/(?:brain|sessions|logs|transcript)(?:/|$)",
     re.I,
 )
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -84,7 +85,7 @@ _DELEGATED_AGY_MSG_RE = re.compile(
 )
 _REACTIVE_WAKEUP_RE = re.compile(r"\[Message\]\s+timestamp=\S+")
 _AGENT_RECEIPT_RE = re.compile(r"\A\s*\[Message\][^\n]*?\bsender=\S+[^\n]*?\bcontent=", re.I)
-_SQLITE_MAX_BYTES = 256 * 1024 * 1024
+_SQLITE_MAX_BYTES = 1024 * 1024 * 1024
 _ZSTD_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _CODEX_THREAD_SCOPED_TAGS = frozenset({
     "token_usage_record",
@@ -116,7 +117,7 @@ def safe_session_key(session_id: Any, transcript_path: Any = "") -> str:
     if valid_session_id(sid):
         return sid
     if sid:
-        return hashlib.sha256(sid.encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(sid.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     tp = str(transcript_path or "").strip()
     if tp:
         norm_tp = os.path.normcase(os.path.normpath(str(core.strip_win_extended_drive(Path(tp)))))
@@ -164,6 +165,16 @@ def condense_user_instruction(text: str, quote_threshold: int = 280) -> str:
     return out
 
 
+@contextlib.contextmanager
+def _open_binary(path: Path, flags: int, mode: str = "rb") -> Iterator[Any]:
+    fd = os.open(path, flags)
+    try:
+        with os.fdopen(fd, mode, closefd=False) as fp:
+            yield fp
+    finally:
+        os.close(fd)
+
+
 def is_delegated_agy_transcript(path: Path | None) -> bool:
     """以 4KB 有界首行读取判定 Antigravity 转录是否为系统委托子会话（如原生协作工作节点或工作流子代理）。"""
     if path is None:
@@ -180,9 +191,10 @@ def is_delegated_agy_transcript(path: Path | None) -> bool:
         if not stat.S_ISREG(st.st_mode):
             return False
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(fs_target, flags), "rb") as fp:
-            if not os.path.samestat(os.fstat(fp.fileno()), st):
+        with _open_binary(fs_target, flags) as raw, contextlib.ExitStack() as stack:
+            if not os.path.samestat(os.fstat(raw.fileno()), st):
                 return False
+            fp = stack.enter_context(zstd.open(raw, "rb")) if _is_zstd_transcript(target) else raw
             line = fp.readline(4097)
             if not line:
                 return False
@@ -193,7 +205,7 @@ def is_delegated_agy_transcript(path: Path | None) -> bool:
                 line += rest
                 if len(line) > core.CODEX_META_HEAD_BYTES:
                     return False
-    except OSError:
+    except (OSError, EOFError, zstd.ZstdError):
         return False
     try:
         row = json.loads(line.decode("utf-8", errors="replace"))
@@ -277,7 +289,7 @@ def _format_codex_question_reply(match: re.Match[str]) -> str:
         question = str(item.get("question") or item.get("header") or item.get("prompt") or "").strip()
         raw_ans = item.get("answer") if "answer" in item else item.get("answers")
         if isinstance(raw_ans, list):
-            answer = "；".join(str(x).strip() for x in raw_ans if str(x).strip())
+            answer = "；".join(str(x).strip() for x in raw_ans if x is not None and str(x).strip())
         else:
             answer = str(raw_ans if raw_ans is not None else "").strip()
         if not answer:
@@ -399,8 +411,9 @@ def _user_body(raw: Any, row: dict[str, Any], session_id: str | frozenset[str] =
             origins.append(entries)
         if "content_item_kinds" in obj:
             kinds = obj["content_item_kinds"]
-            if isinstance(raw, list) and isinstance(kinds, list) and len(raw) == len(kinds):
-                kind_lists.append(kinds)
+            if not isinstance(raw, list) or not isinstance(kinds, list) or len(raw) != len(kinds):
+                return ""
+            kind_lists.append(kinds)
     parts: list[str] = []
     for i, block in enumerate(raw if isinstance(raw, list) else [raw]):
         if isinstance(block, dict):
@@ -494,6 +507,8 @@ def is_antigravity_session_log_path(raw_path: Path | str) -> bool:
     if _AGY_PRODUCT_LOG_RE.search(norm):
         return True
     low = norm.casefold()
+    if "/.gemini/" in "/" + low:
+        return False
     return any(
         f"/{prod}/" in low and low.endswith(("/transcript.jsonl", "/transcript_full.jsonl"))
         for prod in ANTIGRAVITY_PRODUCTS
@@ -538,7 +553,7 @@ def resolve_workspace_cwd(payload: dict[str, Any], *, plugin_root: Path | None =
             continue
         if core.win_fs_path(cand).is_dir():
             return cand
-        if fallback_nonexistent is None:
+        if fallback_nonexistent is None and not os.path.lexists(core.win_fs_path(cand)):
             fallback_nonexistent = cand
     if fallback_nonexistent is not None:
         return fallback_nonexistent
@@ -675,7 +690,7 @@ def _card_row_failed(obj: dict[str, Any]) -> bool:
 
 
 def _card_call_id(*objs: dict[str, Any], allow_id: bool = False) -> str | None:
-    fields = ("tool_call_id", "toolCallId", "call_id", "callId")
+    fields = ("tool_call_id", "toolCallId", "call_id", "callId", "tool_use_id")
     vals = [obj[k] for obj in objs if isinstance(obj, dict) for k in fields if k in obj]
     if allow_id and objs and isinstance(objs[-1], dict) and "id" in objs[-1]:
         vals.append(objs[-1]["id"])
@@ -705,6 +720,9 @@ def _parse_text_card_items(raw_content: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_content, str):
         return []
     body = clean_user_text(raw_content)
+    for label in ("Created At:", "Completed At:", "Duration:"):
+        if body.startswith(label):
+            body = body.partition("\n")[2].lstrip()
     labels = list(_CARD_LABEL_RE.finditer(body))
     if not labels or labels[0].start() != 0:
         return []
@@ -714,16 +732,14 @@ def _parse_text_card_items(raw_content: Any) -> list[dict[str, Any]]:
     n_labels = len(labels)
     while idx < n_labels:
         kind = labels[idx].group(1).upper()
-        num = int(labels[idx].group(2), 10)
-        if num != expected_num:
+        if labels[idx].group(2) != str(expected_num):
             return []
         question = ""
         if kind == "Q":
             if idx + 1 >= n_labels:
                 return []
             next_kind = labels[idx + 1].group(1).upper()
-            next_num = int(labels[idx + 1].group(2), 10)
-            if next_kind != "A" or next_num != expected_num:
+            if next_kind != "A" or labels[idx + 1].group(2) != str(expected_num):
                 return []
             question = body[labels[idx].end() : labels[idx + 1].start()].strip()
             if not question:
@@ -801,7 +817,14 @@ def extract_question_card_answers(obj: dict[str, Any]) -> list[dict[str, Any]]:
         obj,
     ]
     for out_src in output_sources:
-        if isinstance(out_src, str) and out_src.strip():
+        if isinstance(out_src, str) and out_src.lstrip().startswith(("{", "[")):
+            try:
+                out_src = json.loads(out_src)
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(out_src, list):
+            out_src = {"answers": out_src}
+        if isinstance(out_src, str):
             parsed_txt = _parse_text_card_items(out_src)
             if parsed_txt:
                 return parsed_txt
@@ -818,8 +841,9 @@ def extract_question_card_answers(obj: dict[str, Any]) -> list[dict[str, Any]]:
                 if not isinstance(entry, dict) or _card_row_failed(entry):
                     continue
                 qid = str(entry.get("id") or "").strip()
-                meta = q_meta_by_id.get(qid) or (q_meta_by_idx[idx] if idx < len(q_meta_by_idx) else {})
+                meta = q_meta_by_id.get(qid, {})
                 if not qid:
+                    meta = q_meta_by_idx[idx] if idx < len(q_meta_by_idx) else {}
                     qid = str(meta.get("id") or f"q{idx + 1}")
                 question = str(entry.get("question") or meta.get("question") or entry.get("prompt") or "").strip()
                 header = str(entry.get("header") or meta.get("header") or "").strip()
@@ -849,42 +873,23 @@ def extract_question_card_answers(obj: dict[str, Any]) -> list[dict[str, Any]]:
         dict_map = raw_answers if isinstance(raw_answers, dict) else (ans_map if ans_map else None)
         if isinstance(dict_map, dict) and dict_map:
             extracted_map: list[dict[str, Any]] = []
-            consumed_keys: set[str] = set()
-            for idx, meta in enumerate(q_meta_by_idx):
-                match_key = next(
-                    (k for k in (meta["id"], meta["question"], meta["header"]) if k and k in dict_map),
-                    "",
-                )
-                if not match_key:
-                    continue
-                consumed_keys.add(match_key)
-                val = dict_map[match_key]
+            # 先按题目次序匹配。题干或标题作键的旧格式不得抢占其他问题的显式 ID。
+            ordered: dict[str, dict[str, str]] = {}
+            for meta in q_meta_by_idx:
+                for k in (meta["id"], meta["question"], meta["header"]):
+                    if k and k in dict_map and k not in ordered and q_meta_by_id.get(k, meta) is meta:
+                        ordered[k] = meta
+                        break
+            for k in dict_map:
+                if isinstance(k, str):
+                    ordered.setdefault(k, {})
+            for k, meta in ordered.items():
+                val = dict_map[k]
                 notes = ""
                 if isinstance(val, dict):
-                    selected = _normalize_selected_list(
-                        val.get("selected") if "selected" in val else val.get("answer")
-                    )
-                    notes = str(val.get("notes") or val.get("note") or "").strip()
-                else:
-                    selected = _normalize_selected_list(val)
-                if any(s.casefold() in _CARD_INCOMPLETE_TOKENS for s in selected) or (not selected and not notes):
-                    continue
-                extracted_map.append({
-                    "id": meta["id"] or f"q{idx + 1}",
-                    "header": meta["header"],
-                    "question": meta["question"],
-                    "selected": selected,
-                    "notes": notes,
-                })
-            for k, val in dict_map.items():
-                if not isinstance(k, str) or k in consumed_keys:
-                    continue
-                meta = q_meta_by_id.get(k, {})
-                notes = ""
-                if isinstance(val, dict):
-                    selected = _normalize_selected_list(
-                        val.get("selected") if "selected" in val else val.get("answer")
-                    )
+                    if _card_row_failed(val):
+                        continue
+                    selected = _normalize_selected_list(val.get("selected", val.get("answer", val.get("answers"))))
                     notes = str(val.get("notes") or val.get("note") or "").strip()
                 else:
                     selected = _normalize_selected_list(val)
@@ -893,7 +898,7 @@ def extract_question_card_answers(obj: dict[str, Any]) -> list[dict[str, Any]]:
                 extracted_map.append({
                     "id": meta.get("id") or k,
                     "header": meta.get("header", ""),
-                    "question": meta.get("question") or k,
+                    "question": meta.get("question", k),
                     "selected": selected,
                     "notes": notes,
                 })
@@ -947,85 +952,84 @@ def _card_fields(row: dict[str, Any]) -> tuple[str, str]:
 
 def _observe_question_card(
     row: dict[str, Any],
-    pending: tuple[str, str] | None,
-) -> tuple[str, tuple[str, str] | None]:
-    """追踪相邻提问卡调用与 CORTEX_STEP_TYPE_GENERIC 结构化用户答复，按 call_id 精确配对。"""
-    if _card_row_failed(row):
-        return "", None
-    if _is_auxiliary_row(row, include_host_steps=False):
-        return "", pending if pending and pending[1] else None
-    raw_kind = str(row.get("type") or "").strip().casefold()
-    tag = raw_kind.removeprefix("cortex_step_type_")
+    pending: list[tuple[str, str]],
+) -> tuple[str, str]:
+    """按调用顺序维护待答队列，仅消费本次回执匹配的卡，返回答复与调用标识。"""
+    if _is_auxiliary_row(row, include_host_steps=False) or _card_row_failed(row):
+        return "", ""
+    tag = str(row.get("type") or "").strip().casefold().removeprefix("cortex_step_type_")
     if tag == "system_message":
-        return "", pending if pending and pending[1] else None
-    entry_names = [n for n in _card_entry_names(row) if n]
+        return "", ""
+    entry_names = _card_entry_names(row)
     if (
         entry_names
         and all(n in _QUESTION_CARD_NAMES for n in entry_names)
         and any(k in row for k in ("toolOutput", "tool_output", "toolResponse", "tool_response", "toolResult", "tool_result"))
     ):
         direct_items = extract_question_card_answers(row)
-        if direct_items:
-            return format_question_card_answers(direct_items, include_single_question=True), None
-    prev_pending = pending
+        cid = _card_call_id(row)
+        if direct_items and cid is not None:
+            if (entry_names[0], cid) in pending:
+                pending.remove((entry_names[0], cid))
+            return format_question_card_answers(direct_items, include_single_question=True), cid
+        return "", ""
+
     if tag != "generic":
-        if (
-            prev_pending
-            and prev_pending[1]
-            and tag == "user_input"
-            and _AGENT_RECEIPT_RE.match(_agy_user_body(row))
-        ):
-            return "", prev_pending
-        if tag == "user_input" or "userInput" in row or str(row.get("role") or "").lower() in ("user", "human"):
-            return "", None
-        if any(
+        if tag == "user_input" and _AGENT_RECEIPT_RE.match(_agy_user_body(row)):
+            return "", ""
+        if tag == "user_input" or "userInput" in row or any(
             str(obj.get(k) or "").casefold() in ("user", "human", "agent", "subagent", "system", "developer")
             for obj in _session_records(row)
             for k in ("role", "source", "author")
         ):
-            return "", None
+            pending.clear()
+            return "", ""
         if tag in _QUESTION_CARD_NAMES or isinstance(row.get("askQuestion"), dict):
             nested = row.get("askQuestion")
             cname = tag if tag in _QUESTION_CARD_NAMES else "ask_question"
             parts = (row, nested) if isinstance(nested, dict) else (row,)
             if any(_card_row_failed(p) or _is_auxiliary_row(p) or any(n != cname for n in _card_entry_names(p)) for p in parts):
-                return "", None
+                return "", ""
             cid = _card_call_id(*parts, allow_id=True)
-            return "", ((cname, cid) if cid is not None else None)
+            if cid is not None and (not cid or (cname, cid) not in pending):
+                pending.append((cname, cid))
+            return "", ""
+
+        owners = [row]
+        if isinstance(row.get("plannerResponse"), dict):
+            owners.append(row["plannerResponse"])
         calls: list[Any] = []
-        for container in (row, row.get("plannerResponse")):
-            if isinstance(container, dict):
-                if _card_row_failed(container):
-                    return "", None
-                if "toolCall" in container:
-                    calls.append(container["toolCall"])
-                for key in ("tool_calls", "toolCalls"):
-                    if isinstance(container.get(key), list):
-                        calls.extend(container[key])
+        for container in owners:
+            if _card_row_failed(container) or _is_auxiliary_row(container):
+                return "", ""
+            if "toolCall" in container:
+                calls.append(container["toolCall"])
+            for key in ("tool_calls", "toolCalls"):
+                if isinstance(container.get(key), list):
+                    calls.extend(container[key])
         if tag == "tool_call" and not calls:
             calls.append(row)
-        if len(calls) == 1 and isinstance(calls[0], dict):
-            fn = calls[0].get("function")
-            if any(_is_auxiliary_row(p) or _card_row_failed(p) for p in (calls[0], fn) if isinstance(p, dict)):
-                return "", None
-            names = _card_entry_names(calls[0])
-            if names and names[0] in _QUESTION_CARD_NAMES and len(set(names)) == 1:
-                owners = [row]
-                if isinstance(row.get("plannerResponse"), dict):
-                    owners.append(row["plannerResponse"])
-                if any(n != names[0] for owner in owners for n in _card_entry_names(owner)):
-                    return "", None
-                cid = _card_call_id(*owners, calls[0], allow_id=True)
-                if cid is not None:
-                    return "", (names[0], cid)
-        return "", None
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            if any(_is_auxiliary_row(p) or _card_row_failed(p) for p in (call, call.get("function")) if isinstance(p, dict)):
+                continue
+            names = _card_entry_names(call)
+            if not names or names[0] not in _QUESTION_CARD_NAMES or len(set(names)) != 1:
+                continue
+            if any(n != names[0] for owner in owners for n in _card_entry_names(owner)):
+                continue
+            cid = _card_call_id(*owners, call, allow_id=True)
+            if cid is not None and (not cid or (names[0], cid) not in pending):
+                pending.append((names[0], cid))
+        return "", ""
 
-    if prev_pending is None or "userInput" in row or str(row.get("source") or "").casefold() not in ("", "model"):
-        return "", None
+    if not pending or "userInput" in row or str(row.get("source") or "").casefold() not in ("", "model"):
+        return "", ""
     parts_g = [row, *(row[k] for k in ("tool_result", "toolResult") if k in row)]
     for obj in parts_g:
-        if not isinstance(obj, dict) or _is_auxiliary_row(obj):
-            return "", None
+        if not isinstance(obj, dict) or _is_auxiliary_row(obj) or _card_row_failed(obj):
+            return "", ""
         if any(
             str(part.get("source") or "").casefold() not in ("", "model")
             or str(part.get("role") or "").casefold() not in ("", "model", "tool")
@@ -1033,18 +1037,21 @@ def _observe_question_card(
             or str(part.get("sender") or "").casefold() not in ("", "model", "tool")
             for part in _message_records(obj)
         ):
-            return "", None
-        if any(n != prev_pending[0] for n in _card_entry_names(obj)):
-            return "", None
-    if _card_call_id(*parts_g) != prev_pending[1]:
-        return "", None
+            return "", ""
+    cid = _card_call_id(*parts_g)
     states = {str(r[k]).casefold() for r in parts_g for k in ("status", "state") if k in r}
-    if states != {"done"} or any(_card_row_failed(r) for r in parts_g):
-        return "", None
-    items = extract_question_card_answers(row)
-    if not items:
-        return "", None
-    return format_question_card_answers(items, include_single_question=False), None
+    if cid is None or states != {"done"}:
+        return "", ""
+    names = [n for obj in parts_g for n in _card_entry_names(obj)]
+    for i, (name, expected_id) in enumerate(pending):
+        if cid != expected_id or any(n != name for n in names):
+            continue
+        items = extract_question_card_answers(row)
+        if items:
+            pending.pop(i)
+            return format_question_card_answers(items, include_single_question=False), cid
+        break
+    return "", ""
 
 
 def _agy_user_body(row: dict[str, Any], session_id: str | frozenset[str] = "") -> str:
@@ -1100,7 +1107,7 @@ def user_turn_key(row: dict[str, Any]) -> str:
 def _session_records(row: dict[str, Any]):
     for obj in _message_records(row):
         yield obj
-        for key in ("askQuestion", "toolCall", "toolResult", "tool_result"):
+        for key in ("askQuestion", "toolCall", "toolResult", "tool_result", "tool_response", "toolResponse"):
             if isinstance(obj.get(key), dict):
                 yield from _message_records(obj[key])
         for key in ("toolCalls", "tool_calls"):
@@ -1189,43 +1196,57 @@ class _UserFrames:
             if allowed_session_ids is not None
             else (frozenset({session_id}) if session_id else frozenset())
         )
-        self.pending: tuple[str, str] | None = None
+        self.pending: list[tuple[str, str]] = []
         self.pending_session = ""
+        self.card_id = ""
+        self.latest_user_step = -1
+        self.unindexed_user_input = False
         self.seen: dict[str, None] = {}
         self.last_digest = ""
 
     def consume(self, raw_line: bytes) -> tuple[dict[str, Any] | None, str, str]:
+        if not raw_line.strip():
+            return None, "", ""
         try:
-            row = json.loads(raw_line.decode("utf-8", errors="replace")) if raw_line.strip() else None
+            row = json.loads(raw_line.decode("utf-8", errors="replace"))
         except (ValueError, RecursionError):
             row = None
         sid = _declared_session(row) if isinstance(row, dict) else None
+        if isinstance(row, dict) and (_card_row_failed(row) or _is_auxiliary_row(row, include_host_steps=False)):
+            if sid is None or (sid and self.pending_session and sid != self.pending_session):
+                return None, "", ""
         if (
             sid is None
             or not isinstance(row, dict)
             or (sid and self.allowed_sessions and sid not in self.allowed_sessions)
         ):
-            self.pending, self.pending_session = None, ""
+            self.pending.clear()
+            self.pending_session = ""
             return None, "", ""
         if self.pending_session and sid and self.pending_session != sid and len(self.allowed_sessions) <= 1:
-            self.pending, self.pending_session = None, ""
+            self.pending.clear()
+            self.pending_session = ""
         scope: str | frozenset[str] = self.allowed_sessions if len(self.allowed_sessions) > 1 else self.session_id
         text = _record_user_text(row, scope)
         if text:
             digest = _turn_digest(row, text)
             if _repeated_step(row, digest, self.seen):
-                if self.pending and not self.pending[1]:
-                    self.pending, self.pending_session = None, ""
                 return None, "", ""
-            if _extract_row_step_index(row) is None and digest == self.last_digest:
-                self.pending, self.pending_session = None, ""
+            step = _extract_row_step_index(row)
+            if str(row.get("type") or "").casefold() in ("user_input", "cortex_step_type_user_input"):
+                if step is None:
+                    self.unindexed_user_input = True
+                elif step <= self.latest_user_step:
+                    return None, "", ""
+                else:
+                    self.latest_user_step = step
+            elif step is None and digest == self.last_digest:
                 return None, "", ""
             self.last_digest = digest
-        pending = self.pending
-        answer, self.pending = _observe_question_card(row, pending)
+        answer, self.card_id = _observe_question_card(row, self.pending)
         self.pending_session = (sid or self.pending_session or self.session_id) if self.pending else ""
-        if answer and pending and pending[1]:
-            token = json.dumps([*pending, answer], ensure_ascii=True).encode()
+        if answer and self.card_id:
+            token = json.dumps([self.card_id, answer], ensure_ascii=True).encode()
             if _seen_before("card:" + hashlib.sha256(token).hexdigest(), self.seen):
                 return None, "", ""
         if _is_auxiliary_row(row, include_host_steps=False):
@@ -1264,8 +1285,6 @@ def _iter_zstd_lf_lines(
     tail_bytes: int = 0,
 ) -> Iterator[tuple[int, int, bytes, bool]]:
     """流式有界解压读取 .jsonl.zst/.zstd，严格限制单行与总解压字节数以防压缩炸弹。"""
-    from compression import zstd
-
     fs_target = core.win_fs_path(target)
     st = fs_target.lstat()
     if not stat.S_ISREG(st.st_mode):
@@ -1277,7 +1296,7 @@ def _iter_zstd_lf_lines(
     window_bytes = 0
 
     try:
-        with os.fdopen(os.open(fs_target, flags), "rb") as raw_fp:
+        with _open_binary(fs_target, flags) as raw_fp:
             opened = os.fstat(raw_fp.fileno())
             if not os.path.samestat(st, opened) or not stat.S_ISREG(opened.st_mode):
                 return
@@ -1285,24 +1304,20 @@ def _iter_zstd_lf_lines(
                 offset = 0
                 while True:
                     line_start = offset
-                    chunk = stream.readline(max_line_bytes + 1)
+                    chunk = stream.readline(min(max_line_bytes, max_total - total_decompressed) + 1)
                     if not chunk:
                         break
                     total_decompressed += len(chunk)
                     if total_decompressed > max_total:
-                        break
+                        return
                     if len(chunk) > max_line_bytes:
                         skipped = len(chunk)
-                        aborted = False
                         while chunk and not chunk.endswith(b"\n"):
-                            chunk = stream.readline(max_line_bytes + 1)
+                            chunk = stream.readline(min(max_line_bytes, max_total - total_decompressed) + 1)
                             skipped += len(chunk)
                             total_decompressed += len(chunk)
                             if total_decompressed > max_total:
-                                aborted = True
-                                break
-                        if aborted:
-                            break
+                                return
                         offset = line_start + skipped
                         item = (line_start, offset, b"", bool(chunk.endswith(b"\n")))
                     else:
@@ -1323,6 +1338,14 @@ def _iter_zstd_lf_lines(
         yield from window
 
 
+def _transcript_sessions(target: Path, session_id: str) -> frozenset[str]:
+    shard = _parse_codex_rollout_shard(target.name, session_id) if session_id else None
+    if shard:
+        base, epoch = shard
+        return frozenset({base, epoch, f"{base}_{epoch}"})
+    return frozenset({session_id}) if session_id else frozenset()
+
+
 def extract_user_words_from_jsonl(
     path: Path,
     session_id: str = "",
@@ -1333,11 +1356,8 @@ def extract_user_words_from_jsonl(
     target = resolve_transcript_target(path)
     if target is None:
         return []
-    if allowed_session_ids is None and session_id:
-        shard_info = _parse_codex_rollout_shard(target.name, session_id)
-        if shard_info is not None:
-            b_sid, ep = shard_info
-            allowed_session_ids = frozenset({b_sid, ep, f"{b_sid}_{ep}"})
+    if allowed_session_ids is None:
+        allowed_session_ids = _transcript_sessions(target, session_id)
     records: list[dict[str, str]] = []
     frames = _UserFrames(session_id, allowed_session_ids=allowed_session_ids)
     try:
@@ -1606,7 +1626,7 @@ def extract_codex_rollout_user_words(session_id: str, codex_home: Path | None = 
 
 @contextlib.contextmanager
 def _open_codex_sqlite_readonly(db_path: Path) -> Iterator[tuple[Any, bool]]:
-    """在主库+旁文件 <= 256 MiB 时走私有快照副本，超限时在校验无非空 -journal 后走只读 URI 受限连接。"""
+    """主库及旁文件合计不超过 1024 MiB 时走私有快照，超限后校验回滚日志并限制只读查询。"""
     import sqlite3
 
     clean = core.strip_win_extended_drive(db_path).expanduser().absolute()
@@ -1705,22 +1725,25 @@ def _discover_codex_db_files(home: Path, prefix: str) -> list[Path]:
 
 
 def _table_indexed_lead_cols(conn: Any, q_table: str, info: list[Any]) -> set[str]:
-    indexed: set[str] = {r[1] for r in info if r[5] == 1}
-    for idx_row in conn.execute(f"PRAGMA index_list({q_table})"):
+    indexes = list(conn.execute(f"PRAGMA index_list({q_table})"))
+    indexed: set[str] = set()
+    if not any(idx[3] == "pk" for idx in indexes):
+        indexed.update(r[1] for r in info if r[5] == 1 and r[2].upper() == "INTEGER")
+    for idx_row in indexes:
         if len(idx_row) >= 5 and idx_row[4]:
             continue
         idx_name = idx_row[1]
         if not isinstance(idx_name, str) or not idx_name:
             continue
         q_idx = core.quote_sqlite_ident(idx_name)
-        idx_cols = list(conn.execute(f"PRAGMA index_info({q_idx})"))
-        if idx_cols and isinstance(idx_cols[0][2], str):
+        idx_cols = list(conn.execute(f"PRAGMA index_xinfo({q_idx})"))
+        if idx_cols and isinstance(idx_cols[0][2], str) and str(idx_cols[0][4]).upper() == "BINARY":
             indexed.add(idx_cols[0][2])
     return indexed
 
 
 def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = None) -> list[dict[str, str]]:
-    """从 Codex thread_history_*.sqlite / state_*.sqlite 只读恢复用户原话（兼容 userMessage、<epoch_id> 分片与 >256MiB 只读索引查询）。"""
+    """从 Codex SQLite 库只读恢复用户原话，兼容 userMessage、分片与超限库索引查询。"""
     if not valid_session_id(session_id):
         return []
     import sqlite3
@@ -1732,12 +1755,10 @@ def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = N
         return []
 
     base_sid = session_id
-    cand_ep = ""
     if "_" in session_id:
         cand_base, tail_ep = session_id.split("_", 1)
         if valid_session_id(cand_base) and valid_session_id(tail_ep):
             base_sid = cand_base
-            cand_ep = tail_ep
 
     _rollouts, fs_epochs = _find_codex_rollout_files(base_sid, home)
     extra_epochs: list[str] = list(fs_epochs)
@@ -1750,7 +1771,10 @@ def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = N
                     r[1] for r in sconn.execute("PRAGMA table_list") if r[0] == "main" and r[2] == "table"
                 }
                 if "threads" in st_tables:
-                    tcols = {r[1] for r in sconn.execute('PRAGMA table_info("threads")')}
+                    info = list(sconn.execute('PRAGMA table_info("threads")'))
+                    tcols = {r[1] for r in info}
+                    if _oversize and "id" not in _table_indexed_lead_cols(sconn, '"threads"', info):
+                        continue
                     if {"id", "rollout_path"}.issubset(tcols):
                         for (rpath,) in sconn.execute(
                             'SELECT "rollout_path" FROM "threads" WHERE "id" COLLATE BINARY = ? LIMIT 8',
@@ -1764,18 +1788,8 @@ def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = N
         except (FileNotFoundError, OSError, sqlite3.Error, ValueError):
             continue
 
-    if cand_ep and cand_ep not in extra_epochs:
-        extra_epochs.append(cand_ep)
-
-    target_tids: list[str] = []
-    if base_sid:
-        target_tids.append(base_sid)
-    for ep in extra_epochs:
-        for cand_tid in (ep, f"{base_sid}_{ep}"):
-            if cand_tid not in target_tids:
-                target_tids.append(cand_tid)
-    if session_id and session_id not in target_tids:
-        target_tids.append(session_id)
+    # 分片路径只证明带父前缀的标识，不能证明裸 epoch 属于此会话。
+    target_tids = list(dict.fromkeys([base_sid, *(f"{base_sid}_{ep}" for ep in extra_epochs), session_id]))
     allowed_tid_set = set(target_tids)
 
     history_dbs = _discover_codex_db_files(home, "thread_history")
@@ -1812,7 +1826,7 @@ def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = N
                     want = [
                         c
                         for c in (
-                            *sids, "item_json", "role", "sender", "source", "author", "type", "item_type",
+                            *_SESSION_FIELDS, "item_json", "role", "sender", "source", "author", "type", "item_type",
                             "agent_id", "agentId", "hidden", "isHidden", "isSidechain", "isMeta",
                             "isCompactSummary", "thought", "parentConversationId", "workflowId", "swarmId",
                             "visible", "visibility", "channel", "turn_id", "turnId", "message_id",
@@ -1824,13 +1838,25 @@ def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = N
                     q_want = ",".join(core.quote_sqlite_ident(c) for c in want)
                     q_order = ",".join(f"{core.quote_sqlite_ident(c)} COLLATE BINARY" for c in order)
                     q_sid_exact = " OR ".join(f"{core.quote_sqlite_ident(c)} COLLATE BINARY = ?" for c in sids)
+                    filter_items = table == "thread_items" and "item_type" in cols
+
+                    def fetch(where: str, sorting: str, args: tuple[str, ...]) -> list[tuple[Any, ...]]:
+                        source = f"FROM {q_table} WHERE ({where})"
+                        if filter_items:
+                            # 先标记用户消息之间的非用户步骤，再对用户消息单独限量。
+                            sql = (
+                                f"SELECT {q_want}, prev_kind FROM (SELECT {q_want}, "
+                                f"LAG(item_type) OVER w AS prev_kind, ROW_NUMBER() OVER w AS seq "
+                                f"{source} WINDOW w AS (ORDER BY {sorting})) "
+                                "WHERE item_type = 'userMessage' ORDER BY seq LIMIT 4096"
+                            )
+                        else:
+                            sql = f"SELECT {q_want} {source} ORDER BY {sorting} LIMIT 4096"
+                        return conn.execute(sql, args).fetchall()
 
                     fetched_batches: list[tuple[str | None, list[tuple[Any, ...]]]] = []
                     for tid in target_tids:
-                        part_rows = conn.execute(
-                            f"SELECT {q_want} FROM {q_table} WHERE {q_sid_exact} ORDER BY {q_order} LIMIT 4096",
-                            (tid,) * len(sids),
-                        ).fetchall()
+                        part_rows = fetch(q_sid_exact, q_order, (tid,) * len(sids))
                         if part_rows:
                             fetched_batches.append((tid, part_rows))
 
@@ -1838,12 +1864,11 @@ def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = N
                         q_sc = core.quote_sqlite_ident(sids[0])
                         prefix_lo = f"{base_sid}_"
                         prefix_hi = f"{base_sid}\x60"
-                        range_rows = conn.execute(
-                            f"SELECT {q_want} FROM {q_table} "
-                            f"WHERE {q_sc} COLLATE BINARY >= ? AND {q_sc} COLLATE BINARY < ? "
-                            f"ORDER BY {q_sc} COLLATE BINARY, {q_order} LIMIT 4096",
+                        range_rows = fetch(
+                            f"{q_sc} COLLATE BINARY >= ? AND {q_sc} COLLATE BINARY < ?",
+                            f"{q_sc} COLLATE BINARY, {q_order}",
                             (prefix_lo, prefix_hi),
-                        ).fetchall()
+                        )
                         if range_rows:
                             fetched_batches.append((None, range_rows))
 
@@ -1872,6 +1897,8 @@ def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = N
                                 active_tid = row_sid
 
                             tid_seen = seen_by_tid.setdefault(active_tid, {})
+                            if filter_items and tup[-1] != "userMessage":
+                                last_digests[active_tid] = ""
                             if not _user_origin({k: v for k, v in rec.items() if k != "item_type"}):
                                 if not _is_auxiliary_row(rec) and any(
                                     str(rec.get(k)).casefold()
@@ -2042,7 +2069,7 @@ def _row_dispatches_tool(row: dict[str, Any]) -> bool:
     return False
 
 
-def _tool_call_entry_args(tc: Any) -> Any:
+def _tool_call_entry_args(tc: Any) -> dict[str, Any] | None:
     """提取工具调用条目的参数负载（兼容 dict 与 JSON 字符串）。"""
     if not isinstance(tc, dict):
         return None
@@ -2056,9 +2083,9 @@ def _tool_call_entry_args(tc: Any) -> Any:
     if isinstance(raw_args, str):
         try:
             raw_args = json.loads(raw_args)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
-    return raw_args
+    return raw_args if isinstance(raw_args, dict) else None
 
 
 def _boundary_digest(fp: Any, end: int) -> str:
@@ -2109,14 +2136,25 @@ def _extract_row_context_tokens(row: dict[str, Any]) -> int | None:
     return None
 
 
+def _valid_cursor_counts(cursor: dict[str, Any]) -> bool:
+    for key in ("scan_offset", "user_turn_count", "substantive_user_turns", "turn_tool_steps", "total_tool_steps",
+                "checkpoint_count", "latest_context_tokens", "latest_checkpoint_step", "latest_user_step"):
+        minimum = -1 if key.endswith("_step") else 0
+        value = cursor.get(key, minimum)
+        if type(value) is not int or value < minimum:
+            return False
+    return True
+
+
 def inspect_turn_activity(
     path: Path,
     session_id: str = "",
     prev_cursor: dict[str, Any] | None = None,
     *,
     _path_verified: bool = False,
+    new_user_events: list[tuple[str, str, bool]] | None = None,
 ) -> dict[str, Any]:
-    """单遍增量统计本会话用户轮次、工具步数、单步上下文 token 与最新 CHECKPOINT 压缩步号。"""
+    """增量统计轮次及压缩步号。可选输出新增原话、轮次键和是否答卡，原文不进入游标。"""
     empty: dict[str, Any] = {
         "user_turn_count": 0,
         "substantive_user_turns": 0,
@@ -2125,6 +2163,9 @@ def inspect_turn_activity(
         "checkpoint_count": 0,
         "latest_context_tokens": 0,
         "latest_checkpoint_step": -1,
+        "latest_user_step": -1,
+        "unindexed_user_input": False,
+        "pending_cards": [],
         "file_size": 0,
         "scan_offset": 0,
         "last_user_digest": "",
@@ -2151,10 +2192,10 @@ def inspect_turn_activity(
     checkpoint_count = 0
     latest_context_tokens = 0
     latest_checkpoint_step = -1
-    frames = _UserFrames(session_id)
+    frames = _UserFrames(session_id, _transcript_sessions(target, session_id))
     file_id = hashlib.sha256(
         os.fsencode(os.path.normcase(str(target)))
-        + f":{st_info.st_dev}:{st_info.st_ino}:{session_id}".encode()
+        + f":{st_info.st_dev}:{st_info.st_ino}:{session_id}".encode("utf-8", "surrogatepass")
     ).hexdigest()
     identity = {"file_id": file_id, "mtime_ns": st_info.st_mtime_ns, "ctime_ns": st_info.st_ctime_ns}
     reset = False
@@ -2190,10 +2231,12 @@ def inspect_turn_activity(
                     return empty
             reset = bool(prev_off and not valid)
         if valid and (
-            not has_cursor_keys
-            or (prev_cursor.get("pending_card") and not isinstance(prev_cursor.get("pending_card_session"), str))
+            not has_cursor_keys or not _valid_cursor_counts(prev_cursor)
+            or ((prev_cursor.get("pending_cards") or prev_cursor.get("pending_card"))
+                and not isinstance(prev_cursor.get("pending_card_session"), str))
         ):
             valid = False
+            reset = True
         if valid:
             start_offset = prev_off
             user_turn_count = int(prev_cursor.get("user_turn_count", 0))
@@ -2203,22 +2246,25 @@ def inspect_turn_activity(
             checkpoint_count = int(prev_cursor.get("checkpoint_count", 0))
             latest_context_tokens = int(prev_cursor.get("latest_context_tokens", 0))
             latest_checkpoint_step = int(prev_cursor.get("latest_checkpoint_step", -1))
+            frames.latest_user_step = int(prev_cursor.get("latest_user_step", -1))
+            frames.unindexed_user_input = prev_cursor.get("unindexed_user_input") is True
             frames.last_digest = str(prev_cursor.get("last_user_digest") or "")
             raw_seen = prev_cursor.get("seen_user_step_keys")
             if isinstance(raw_seen, list):
                 frames.seen = dict.fromkeys(s for s in raw_seen[-4096:] if isinstance(s, str) and s)
-            raw_pcard = prev_cursor.get("pending_card")
+            raw_cards = prev_cursor.get("pending_cards", [prev_cursor.get("pending_card")])
             card_session = prev_cursor.get("pending_card_session")
             if (
-                isinstance(raw_pcard, list)
-                and len(raw_pcard) == 2
-                and all(isinstance(x, str) for x in raw_pcard)
-                and raw_pcard[0] in _QUESTION_CARD_NAMES
+                isinstance(raw_cards, list)
                 and isinstance(card_session, str)
-                and (not session_id or card_session == session_id)
+                and (not frames.allowed_sessions or card_session in frames.allowed_sessions)
             ):
-                frames.pending = (raw_pcard[0], raw_pcard[1])
-                frames.pending_session = card_session
+                frames.pending = [
+                    (c[0], c[1]) for c in raw_cards
+                    if isinstance(c, list) and len(c) == 2 and all(isinstance(x, str) for x in c)
+                    and c[0] in _QUESTION_CARD_NAMES
+                ]
+                frames.pending_session = card_session if frames.pending else ""
             if is_zst or start_offset == file_size:
                 return {
                     "user_turn_count": user_turn_count,
@@ -2232,7 +2278,9 @@ def inspect_turn_activity(
                     "scan_offset": start_offset,
                     "last_user_digest": frames.last_digest,
                     "seen_user_step_keys": list(frames.seen),
-                    "pending_card": list(frames.pending) if frames.pending else None,
+                    "latest_user_step": frames.latest_user_step,
+                    "unindexed_user_input": frames.unindexed_user_input,
+                    "pending_cards": [list(c) for c in frames.pending],
                     "pending_card_session": frames.pending_session,
                     "boundary_digest": prev_cursor.get("boundary_digest", ""),
                     "cursor_reset": False,
@@ -2259,9 +2307,10 @@ def inspect_turn_activity(
                     continue
                 kind_u = str(row.get("type") or "").strip().upper()
                 if kind_u in ("CHECKPOINT", "CORTEX_STEP_TYPE_CHECKPOINT"):
-                    try:
-                        cp_step = int(row.get("step_index", -1))
-                    except (TypeError, ValueError):
+                    cp_step = _extract_row_step_index(row)
+                    if cp_step is None:
+                        if "step_index" in row:
+                            continue
                         cp_step = -1
                     if cp_step < 0 or cp_step > latest_checkpoint_step:
                         checkpoint_count += 1
@@ -2273,6 +2322,15 @@ def inspect_turn_activity(
                     latest_context_tokens = ctx_tok
                 utext = card_ans or raw_utext
                 if utext:
+                    step = _extract_row_step_index(row)
+                    is_input = kind_u in ("USER_INPUT", "CORTEX_STEP_TYPE_USER_INPUT")
+                    if new_user_events is not None and (card_ans or (is_input and step is not None)):
+                        if card_ans and frames.card_id:
+                            key = hashlib.sha256(f"card:{frames.card_id}".encode("utf-8")).hexdigest()
+                        else:
+                            index = step if step is not None else f"offset:{line_end}"
+                            key = user_turn_key(row) or hashlib.sha256(f"{kind_u}:{index}".encode()).hexdigest()
+                        new_user_events.append((utext, key, bool(card_ans)))
                     user_turn_count += 1
                     if card_ans or not is_low_signal_ping(utext):
                         substantive_user_turns += 1
@@ -2299,7 +2357,9 @@ def inspect_turn_activity(
         "scan_offset": scan_offset,
         "last_user_digest": frames.last_digest,
         "seen_user_step_keys": list(frames.seen),
-        "pending_card": list(frames.pending) if frames.pending else None,
+        "latest_user_step": frames.latest_user_step,
+        "unindexed_user_input": frames.unindexed_user_input,
+        "pending_cards": [list(c) for c in frames.pending],
         "pending_card_session": frames.pending_session,
         "boundary_digest": boundary,
         "cursor_reset": reset,
@@ -2313,6 +2373,7 @@ def inspect_last_assistant_turn(path: Path, session_id: str = "", *, _path_verif
     if target is None:
         return "", False, False, False
     fs_target = core.win_fs_path(target)
+    sessions = _transcript_sessions(target, session_id)
     visible_parts: list[str] = []
     seen: dict[str, None] = {}
     has_thought = False
@@ -2346,11 +2407,11 @@ def inspect_last_assistant_turn(path: Path, session_id: str = "", *, _path_verif
                     row = json.loads(raw_line.decode("utf-8", errors="replace"))
                 except (ValueError, RecursionError):
                     continue
-                if not isinstance(row, dict) or not _same_session(row, session_id):
+                if not isinstance(row, dict) or not _same_session(row, sessions):
                     continue
                 if _is_auxiliary_row(row, include_host_steps=False):
                     continue
-                text = _record_user_text(row, session_id)
+                text = _record_user_text(row, sessions)
                 if text and _repeated_step(row, _turn_digest(row, text), seen):
                     continue
                 if text or _is_reactive_wakeup_row(row):
@@ -2360,7 +2421,7 @@ def inspect_last_assistant_turn(path: Path, session_id: str = "", *, _path_verif
                 if _is_auxiliary_row(row, include_host_steps=True):
                     continue
                 kind = str(row.get("type") or "").casefold()
-                row_intr = _row_interrupted(row)
+                row_intr = any(_row_interrupted(obj) for obj in _message_records(row))
                 if row_intr:
                     interrupted = True
                 if _is_tool_response_row(row):

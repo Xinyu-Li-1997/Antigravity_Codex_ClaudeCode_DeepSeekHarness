@@ -11,28 +11,35 @@ import re
 import sys
 import tempfile
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 sys.dont_write_bytecode = True
 
 _SCRIPTS = Path(__file__).resolve().parent
-if str(_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS))
-if (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file() and str(_SCRIPTS.parent.parent) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS.parent.parent))
+if not __package__ and (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file():
+    if str(_SCRIPTS.parent.parent) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS.parent.parent))
 
 try:
     from runtime.l0_core import core
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
+    if _exc.__traceback__.tb_next is not None:
+        raise
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
     import core  # type: ignore[no-redef]
 
+# 先跳过完整外链，避免裸路径分支把括号或查询参数后的尾段识别为本地文件。
+_EXTERNAL_CITATION_RE = re.compile(
+    r"""(?:\[[^\]\n]*\]\()?(?:https?://|mailto:)(?:[^\s#()<>"\x60、，。；：！？]|\([^()\s#]*\))*#L\d+(?:-L?\d+)?""",
+    re.I,
+)
 _CITATION_TOKEN_RE = re.compile(
     r"""\[[^\]]*\]\((?P<md_path>[^)\s#]+)#L(?P<md_s>\d+)(?:-L?(?P<md_e>\d+))?\)"""
-    r"""|(?<![^\s(\[{"'‘“、，。；：！？<>|`])(?P<uni_path>(?:file:///[^\s#)\]"'<>`]+|[^\s#)\]"'<>`、，。；：！？]+?\.[A-Za-z0-9_]+))#L(?P<uni_s>\d+)(?:-L?(?P<uni_e>\d+))?"""
-    r"""|(?P<bare_path>(?:file:///[^\s#)\]"'<>`]+|[A-Za-z0-9_./\\-]+?\.[A-Za-z0-9_]+))#L(?P<bare_s>\d+)(?:-L?(?P<bare_e>\d+))?"""
+    r"""|(?<![^\s(\[{"'‘“,;:、，。；：！？<>|`])(?:详见(?=[A-Za-z0-9_.]))?(?P<uni_path>(?:file:///[^\s#)\]"'<>`,;]+|[^\s#)\]"'<>`,;:、，。；：！？]+?\.[A-Za-z0-9_]+))#L(?P<uni_s>\d+)(?:-L?(?P<uni_e>\d+))?(?P<incomplete>-[Ll]?)?"""
 )
 
 _HOST_USER_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -69,31 +76,30 @@ _PRIOR_BIAS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def extract_line_citations(text: str) -> list[dict[str, Any]]:
-    """提取文本中全部 Markdown 链接与裸路径的 #L<start>-L<end> / #L<line> 行号引用。"""
+    """仅提取本地 Markdown 链接和裸路径的行号引用。"""
     if not isinstance(text, str) or not text:
         return []
     citations: list[dict[str, Any]] = []
-    for match in _CITATION_TOKEN_RE.finditer(text):
+    for match in _CITATION_TOKEN_RE.finditer(_EXTERNAL_CITATION_RE.sub(" ", text)):
         if match.group("md_path") is not None:
             raw_path = match.group("md_path")
             s_str = match.group("md_s")
             raw_e = match.group("md_e")
-        elif match.group("uni_path") is not None:
+        else:
             raw_path = match.group("uni_path")
             s_str = match.group("uni_s")
             raw_e = match.group("uni_e")
-        else:
-            raw_path = match.group("bare_path")
-            s_str = match.group("bare_s")
-            raw_e = match.group("bare_e")
         e_str = raw_e or s_str
         start_line = int(s_str, 10)
         end_line = int(e_str, 10)
         suffix = f"#L{s_str}-L{raw_e}" if raw_e else f"#L{s_str}"
+        incomplete = match.group("incomplete")
+        if incomplete:
+            suffix += incomplete
         citations.append({
             "path": raw_path.strip(),
             "start_line": start_line,
-            "end_line": end_line,
+            "end_line": None if incomplete else end_line,
             "raw": f"{raw_path.strip()}{suffix}",
         })
     return citations
@@ -106,7 +112,10 @@ def verify_cleanroom_prompt(prompt_text: str) -> dict[str, Any]:
     for kind, pat in _PRIOR_BIAS_PATTERNS:
         m = pat.search(text)
         if m:
-            violations.append({"kind": kind, "snippet": m.group(0)[:80]})
+            snippet = m.group(0)
+            for _, host_path in _HOST_USER_PATH_PATTERNS:
+                snippet = host_path.sub("<HOST_USER_PATH>", snippet)
+            violations.append({"kind": kind, "snippet": snippet[:80]})
     for kind, pat in _HOST_USER_PATH_PATTERNS:
         m = pat.search(text)
         if m:
@@ -143,12 +152,6 @@ def _resolve_citation_file(repo_root: Path, raw_target: str) -> Path | None:
         if ".." in unquoted.split("/"):
             return None
         cand = root_clean / unquoted
-        if (not core.is_safe_path_string(cand) or not core.win_fs_path(cand).is_file()) and not unquoted.isascii():
-            m_tail = re.search(r"([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9_]+)$", unquoted)
-            if m_tail and "/" not in unquoted[: m_tail.start()]:
-                alt_cand = root_clean / m_tail.group(1)
-                if core.is_safe_path_string(alt_cand) and core.is_safe_local_path(alt_cand) and core.win_fs_path(alt_cand).is_file():
-                    cand = alt_cand
 
     if not core.is_safe_path_string(cand) or not core.is_safe_local_path(cand):
         return None
@@ -230,6 +233,8 @@ def verify_r6(
     checked: list[dict[str, Any]] = []
 
     for cite in citations:
+        if cite["end_line"] is None:
+            return {"ok": False, "reason": "invalid_line_range", "failed_citation": cite, "citations": checked}
         start_ln = int(cite["start_line"])
         end_ln = int(cite["end_line"])
         if end_ln < start_ln:
@@ -291,9 +296,14 @@ def run_self_test(fixture_path: Path | None = None) -> dict[str, Any]:
                 lines = list(fspec.get("lines") or [])
                 if "line_count" in fspec and len(lines) != int(fspec["line_count"]):
                     raise AssertionError(f"{vid}: mock_files[{rel_path}] 行数不匹配")
+                rel = PureWindowsPath(rel_path)
+                if not rel.parts or rel.anchor or ".." in rel.parts or ":" in rel_path:
+                    raise ValueError(f"{vid}: mock_files 路径越界")
                 dest = troot / rel_path
+                if not dest.resolve().is_relative_to(troot) or not core.is_safe_local_path(dest):
+                    raise ValueError(f"{vid}: mock_files 路径不安全")
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                core.atomic_write_text(dest, "\n".join(lines) + "\n")
+                core.atomic_write_text(dest, "".join(line + "\n" for line in lines))
 
             res = verify_r6(
                 troot,
@@ -302,7 +312,7 @@ def run_self_test(fixture_path: Path | None = None) -> dict[str, Any]:
                 require_citations=True,
             )
             exp = vec["expected"]
-            sub_ok = (res["ok"] is bool(exp["ok"])) and (res["reason"] == exp["reason"])
+            sub_ok = (res["ok"] is exp["ok"]) and (res["reason"] == exp["reason"])
 
             for p_prompt in vec.get("polluted_prompts") or []:
                 p_chk = verify_cleanroom_prompt(str(p_prompt))

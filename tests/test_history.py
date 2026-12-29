@@ -25,9 +25,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from runtime.l0_core import core
-from runtime.history import cae_history, history_core, history_schedule, history_store
+from runtime.history import cae_history, history_core, history_query, history_schedule, history_store
 STATE_ATTACKS_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "history" / "state_attacks.json"
 PLATFORM_SKIP_ALLOWLIST: frozenset[str] = frozenset()
+
+def _files(root):
+    for entry in root.iterdir():
+        if entry.is_dir():
+            yield from _files(entry)
+        elif entry.is_file():
+            yield entry
+        else:
+            raise OSError("无法核验状态文件")
 
 class HistorySandboxTestCase(unittest.TestCase):
     """全隔离临时目录沙盒基类：重定向全部客户端与历史状态环境变量，严禁触碰宿主机真实目录或计划任务。"""
@@ -37,9 +46,9 @@ class HistorySandboxTestCase(unittest.TestCase):
         self.skipTest(reason)
 
     def setUp(self) -> None:
-        super().setUp()
         self._tmp = tempfile.TemporaryDirectory(prefix="cae-hist-ut-")
         self.addCleanup(self._tmp.cleanup)
+        super().setUp()
         self.root = Path(self._tmp.name).resolve()
         self.home_dir = self.root / "home"
         self.state_dir = self.root / "history_state"
@@ -49,26 +58,16 @@ class HistorySandboxTestCase(unittest.TestCase):
         self.dsh_dir = self.home_dir / ".dsh"
         self.opencode_dir = self.home_dir / ".local" / "share" / "opencode"
         self.local_appdata = self.home_dir / "AppData" / "Local"
-        for folder in (
-            self.home_dir,
-            self.cloud_dir,
-            self.codex_dir / "sessions",
-            self.claude_dir / "projects",
-            self.dsh_dir / "sessions",
-            self.opencode_dir,
-            self.local_appdata,
-        ):
+        for folder in (self.home_dir, self.cloud_dir, self.codex_dir / "sessions", self.claude_dir / "projects",
+                       self.dsh_dir / "sessions", self.opencode_dir, self.local_appdata):
             folder.mkdir(parents=True, exist_ok=True)
         env_overrides = {
-            "HOME": str(self.home_dir),
-            "USERPROFILE": str(self.home_dir),
+            "UGUARD_RECEIPT_STATE_DIR": str(self.root / "receipts"),
+            "HOME": str(self.home_dir), "USERPROFILE": str(self.home_dir),
             "LOCALAPPDATA": str(self.local_appdata),
             "XDG_DATA_HOME": str(self.home_dir / ".local" / "share"),
-            "CAE_HISTORY_HOME": str(self.state_dir),
-            "UGUARD_HISTORY_STATE_DIR": str(self.state_dir),
-            "CODEX_HOME": str(self.codex_dir),
-            "CLAUDE_CONFIG_DIR": str(self.claude_dir),
-            "DSH_HOME": str(self.dsh_dir),
+            "CAE_HISTORY_HOME": str(self.state_dir), "UGUARD_HISTORY_STATE_DIR": str(self.state_dir),
+            "CODEX_HOME": str(self.codex_dir), "CLAUDE_CONFIG_DIR": str(self.claude_dir), "DSH_HOME": str(self.dsh_dir),
             "OPENCODE_DATA_DIR": str(self.opencode_dir),
         }
         self._env_patch = mock.patch.dict(os.environ, env_overrides, clear=False)
@@ -90,13 +89,8 @@ class HistorySandboxTestCase(unittest.TestCase):
         return full_argv[6:]
 
     def write_codex_jsonl(self, rel_name: str, sid: str, cwd: str | Path, turns: list[tuple[str, str, str]], *, compress_zst: bool=False) -> Path:
-        rows: list[dict] = [
-            {
-                "type": "session_meta",
-                "timestamp": turns[0][2] if turns else "2026-04-10T08:00:00Z",
-                "payload": {"id": sid, "cwd": str(cwd), "timestamp": turns[0][2] if turns else "2026-04-10T08:00:00Z"},
-            }
-        ]
+        stamp = turns[0][2] if turns else "2026-04-10T08:00:00Z"
+        rows = [{"type": "session_meta", "timestamp": stamp, "payload": {"id": sid, "cwd": str(cwd), "timestamp": stamp}}]
         for role, text, stamp in turns:
             ev_type = "user_message" if role == "user" else "agent_message"
             rows.append({"type": "event_msg", "timestamp": stamp, "payload": {"type": ev_type, "message": text}})
@@ -157,12 +151,8 @@ class TestHistoryHygieneAndFixtures(HistorySandboxTestCase):
                         self.assertFalse(redacted.endswith(vec["forbidden_trailing_suffix"]), f"{vid} 残留了禁止后缀: {redacted}")
                 # 同步验证端到端 on-stop 采集归档与 SQLite FTS5 落库后的正文脱敏一致性
                 sid = f"sid-vec-{idx:02d}"
-                tfile = self.write_codex_jsonl(
-                    f"rollout-2026-04-11T10-00-{idx:02d}-{sid}.jsonl",
-                    sid,
-                    proj_dir,
-                    [("user", raw_in, f"2026-04-11T10:00:{idx:02d}Z")],
-                )
+                tfile = self.write_codex_jsonl(f"rollout-2026-04-11T10-00-{idx:02d}-{sid}.jsonl", sid, proj_dir,
+                                              [("user", raw_in, f"2026-04-11T10:00:{idx:02d}Z")])
                 argv = self.build_stop_cli_args(client="codex", session_id=sid, cwd=str(proj_dir), transcript_path=str(tfile))
                 stop_rc, stop_res, _ = self.run_cli(argv)
                 self.assertEqual(stop_rc, 0)
@@ -171,7 +161,19 @@ class TestHistoryHygieneAndFixtures(HistorySandboxTestCase):
         # 扫描落库后的全部归档与 SQLite 数据库文件，确认全部 8 条攻击向量的禁止词零残留、2 条科学术语完整可搜
         index_db = self.state_dir / "index" / "history.db"
         with contextlib.closing(sqlite3.connect(index_db.as_uri() + "?mode=ro", uri=True)) as con:
-            all_bodies = "\n".join(r[0] for r in con.execute("SELECT body FROM docs"))
+            bodies = dict(con.execute("SELECT path,body FROM docs"))
+            self.assertEqual(len(bodies), len(vectors))
+            self.assertEqual(bodies, dict(con.execute("SELECT d.path,w.body FROM docs d JOIN words w ON w.rowid=d.rowid")))
+        archive = self.state_dir / "archive"
+        self.assertEqual(bodies, {p.relative_to(archive).as_posix(): p.read_text("utf8") for p in _files(archive)})
+        by_key = {Path(path).stem.rsplit("-", 1)[-1]: body for path, body in bodies.items()}
+        for idx, vec in enumerate(vectors):
+            with self.subTest(persisted=vec["id"]):
+                body = by_key[history_store.digest("session", "codex", f"sid-vec-{idx:02d}", "")]
+                self.assertEqual([t["text"] for t in history_store._parse_session_turns(body)], [history_store.redact(vec["input"])])
+                if "forbidden_trailing_suffix" in vec:
+                    self.assertNotIn(vec["forbidden_trailing_suffix"], body)
+        all_bodies = "\n".join(bodies.values())
         for vec in vectors:
             if vec["should_redact"]:
                 for forbid in vec.get("forbidden_substrings", ()):
@@ -227,12 +229,8 @@ class TestHistoryHygieneAndFixtures(HistorySandboxTestCase):
         incoming = scenario["incoming_session"]
         src_file = self.codex_dir / "sessions" / f"{incoming['session_id']}.json"
         src_file.write_text(json.dumps(incoming, ensure_ascii=False), encoding="utf-8")
-        stop_argv = self.build_stop_cli_args(
-            client="codex",
-            session_id=incoming["session_id"],
-            cwd=incoming["workspace_path"],
-            transcript_path=str(src_file),
-        )
+        stop_argv = self.build_stop_cli_args(client="codex", session_id=incoming["session_id"],
+                                             cwd=incoming["workspace_path"], transcript_path=str(src_file))
         rc_stop, stop_res, _ = self.run_cli(stop_argv)
         self.assertEqual(rc_stop, 0)
         self.assertEqual(stop_res["is_excluded"], expected["is_excluded"])
@@ -248,8 +246,8 @@ class TestHistoryHygieneAndFixtures(HistorySandboxTestCase):
         for rel_audit in expected["audited_state_files"]:
             audit_target = self.state_dir / rel_audit.rstrip("/")
             self.assertTrue(audit_target.exists(), f"缺少受审状态路径: {rel_audit}")
-        pending_files = list((self.state_dir / "pending").rglob("*"))
-        archive_files = [p for p in (self.state_dir / "archive").rglob("*") if p.is_file()]
+        pending_files = list(_files(self.state_dir / "pending"))
+        archive_files = list(_files(self.state_dir / "archive"))
         self.assertEqual(len(pending_files), expected["pending_file_count"])
         self.assertEqual(len(archive_files), expected["archive_file_count"])
         with contextlib.closing(sqlite3.connect((self.state_dir / "index" / "history.db").as_uri() + "?mode=ro", uri=True)) as con:
@@ -267,11 +265,10 @@ class TestHistoryHygieneAndFixtures(HistorySandboxTestCase):
         # 全状态目录原始字节级扫描（含 SQLite 二进制页与全部 JSON 状态文件），严禁出现半个字节的机密正文
         forbidden_bytes = forbidden_secret.encode("utf-8")
         scanned_files = 0
-        for fpath in self.state_dir.rglob("*"):
-            if fpath.is_file():
-                scanned_files += 1
-                raw = fpath.read_bytes()
-                self.assertNotIn(forbidden_bytes, raw, f"机密排除正文泄漏至状态文件: {fpath.relative_to(self.state_dir).as_posix()}")
+        for fpath in _files(self.state_dir):
+            scanned_files += 1
+            raw = fpath.read_bytes()
+            self.assertNotIn(forbidden_bytes, raw, f"机密排除正文泄漏至状态文件: {fpath.relative_to(self.state_dir).as_posix()}")
         self.assertGreaterEqual(scanned_files, 3)
 
     def test_fixture_scenario_2_sqlite_busy_honest_false_watermark(self) -> None:
@@ -292,16 +289,8 @@ class TestHistoryHygieneAndFixtures(HistorySandboxTestCase):
         self.assertEqual(st0["watermarks"]["index_gen"], 3)
         # Step 1: 采集成功写入本机 archive/，但单文档 SQLite UPSERT 遭遇 SQLITE_BUSY
         doc_id = step1["doc_id"]
-        doc_item = {
-            "kind": "独立对话",
-            "project": "unassigned",
-            "device": cfg["device"],
-            "side": cfg["side"],
-            "client": "codex",
-            "stamp": "2026-04-12T09:00:00+00:00",
-            "month": "2026-04",
-            "key": doc_id,
-        }
+        doc_item = {"kind": "独立对话", "project": "unassigned", "device": cfg["device"], "side": cfg["side"],
+                    "client": "codex", "stamp": "2026-04-12T09:00:00+00:00", "month": "2026-04", "key": doc_id}
         doc_body = (
             f"# codex 会话 {doc_id}\n\n项目 `unassigned`　设备 `{cfg['device']}`　环境 `{cfg['side']}`\n\n"
             "## 2026-04-12T09:00:00+00:00　用户\n\n验证 SQLITE_BUSY 代数水位翻转\n"
@@ -407,6 +396,19 @@ class TestThreePlaneOnStopAndCloudStates(HistorySandboxTestCase):
         rc_s4, s4_res, _ = self.run_cli(["search", "ROUND_MARKER_OMEGA_4"])
         self.assertEqual(rc_s4, 0)
         self.assertEqual(s4_res["count"], 1)
+        cfg = history_core._config(self.state_dir)
+        for force in (False, True):
+            with self.subTest(force=force):
+                token = f"LOCAL_PENDING_{int(force)}"
+                updated_turns = [*turns, ("user", token, f"2026-04-15T10:0{5 + int(force)}:00Z")]
+                self.write_codex_jsonl(tpath.name, sid, proj_dir, updated_turns)
+                with mock.patch.object(history_store, "check_destination", return_value=False), mock.patch.object(
+                        history_store, "upsert_index_single_or_batch", side_effect=busy_err):
+                    self.assertTrue(self.run_cli(argv)[1]["watermarks"]["dirty_doc_ids"])
+                issues = []
+                history_query.reindex(self.state_dir, cfg, issues, force=force)
+                self.assertEqual(issues, [])
+                self.assertEqual(self.run_cli(["search", token])[1]["count"], 1)
 
     def test_orthogonal_cloud_sync_planes_offline_and_error(self) -> None:
         proj_dir = self.root / "turbine_stage"
@@ -416,15 +418,10 @@ class TestThreePlaneOnStopAndCloudStates(HistorySandboxTestCase):
         # 模拟云盘离线：本机采集与本机 FTS5 索引依然 100% 为 True，cloud_sync_status 为 "pending"
         offline_backup = self.root / "cloud_unmounted_bak"
         self.cloud_dir.rename(offline_backup)
-        tpath = self.write_codex_jsonl(
-            "rollout-2026-04-16T08-00-00-off1.jsonl",
-            "sid-offline-01",
-            proj_dir,
-            [("user", "云盘离线期间的叶栅通道总压损失算例 OFFLINE_LOCAL_INDEX_OK", "2026-04-16T08:00:00Z")],
-        )
-        rc_stop, stop_res, _ = self.run_cli(
-            self.build_stop_cli_args(client="codex", session_id="sid-offline-01", cwd=str(proj_dir), transcript_path=str(tpath))
-        )
+        tpath = self.write_codex_jsonl("rollout-2026-04-16T08-00-00-off1.jsonl", "sid-offline-01", proj_dir,
+            [("user", "云盘离线期间的叶栅通道总压损失算例 OFFLINE_LOCAL_INDEX_OK", "2026-04-16T08:00:00Z")])
+        rc_stop, stop_res, _ = self.run_cli(self.build_stop_cli_args(
+            client="codex", session_id="sid-offline-01", cwd=str(proj_dir), transcript_path=str(tpath)))
         self.assertEqual(rc_stop, 0)
         self.assertTrue(stop_res["local_capture_ok"])
         self.assertTrue(stop_res["local_index_ok"])
@@ -469,26 +466,19 @@ class TestSinceNewestFirstAndCursorPagination(HistorySandboxTestCase):
             target_cwd = unreg_sub if idx % 2 == 0 else unreg_root
             sid = f"sid-unreg-{idx:02d}"
             stamp = f"2026-05-0{idx}T12:00:00Z"
-            tfile = self.write_codex_jsonl(
-                f"rollout-2026-05-0{idx}T12-00-00-{sid}.jsonl",
-                sid,
-                target_cwd,
-                [("user", f"未登记喷管课题第 {idx} 阶段化学非平衡收敛记录 SESSION_TAG_{idx}", stamp)],
-            )
+            tfile = self.write_codex_jsonl(f"rollout-2026-05-0{idx}T12-00-00-{sid}.jsonl", sid, target_cwd,
+                [("user", f"未登记喷管课题第 {idx} 阶段化学非平衡收敛记录 SESSION_TAG_{idx}", stamp)])
             rc_s, _, _ = self.run_cli(self.build_stop_cli_args(client="codex", session_id=sid, cwd=str(target_cwd), transcript_path=str(tfile)))
             self.assertEqual(rc_s, 0)
-        other_file = self.write_codex_jsonl(
-            "rollout-2026-05-06T12-00-00-other.jsonl",
-            "sid-other-99",
-            other_root,
-            [("user", "无关结构有限元算例 OTHER_TOPIC_99", "2026-05-06T12:00:00Z")],
-        )
-        self.run_cli(self.build_stop_cli_args(client="codex", session_id="sid-other-99", cwd=str(other_root), transcript_path=str(other_file)))
+        other_file = self.write_codex_jsonl("rollout-2026-05-06T12-00-00-other.jsonl", "sid-other-99", other_root,
+            [("user", "无关结构有限元算例 OTHER_TOPIC_99", "2026-05-06T12:00:00Z")])
+        rc_other, _, _ = self.run_cli(self.build_stop_cli_args(
+            client="codex", session_id="sid-other-99", cwd=str(other_root), transcript_path=str(other_file)))
+        self.assertEqual(rc_other, 0)
+        self.assertEqual(self.run_cli(["search", "OTHER_TOPIC_99"])[1]["count"], 1)
         # 使用 limit=2 + --cursor 连续翻页，核验零 cwd_unmatched、最新会话优先（T5->T4->T3->T2->T1）及完整遍历
-        collected_times: list[str] = []
-        collected_excerpts: list[str] = []
-        cursor: str | None = None
-        pages = 0
+        collected_times, collected_excerpts = [], []
+        cursor, pages = None, 0
         while True:
             argv = ["since", "--after", "2026-05-01", "--cwd", str(unreg_root), "--limit", "2", "--with-user-turns"]
             if cursor is not None:
@@ -515,10 +505,9 @@ class TestSinceNewestFirstAndCursorPagination(HistorySandboxTestCase):
             [True, True, True, True, True],
         )
         # 跨侧路径（Windows 盘符 <-> WSL /mnt/<drive>）前缀同样零阻断匹配同一未登记课题
-        if os.name == "nt" and unreg_root.drive:
-            drv = unreg_root.drive[0].lower()
-            tail = unreg_root.as_posix().split(":/", 1)[1]
-            wsl_cwd = f"/mnt/{drv}/{tail}"
+        win_root = core.strip_win_extended_drive(unreg_root)
+        if os.name == "nt" and len(win_root.drive) == 2 and win_root.drive[1] == ":":
+            wsl_cwd = f"/mnt/{win_root.drive[0].lower()}/{win_root.relative_to(win_root.anchor).as_posix()}"
             rc_x, x_res, _ = self.run_cli(["since", "--after", "2026-05-01", "--cwd", wsl_cwd])
             self.assertEqual(rc_x, 0)
             self.assertEqual(x_res["count"], 5)
@@ -547,12 +536,8 @@ class TestStatCacheScheduleXmlAndMultiClient(HistorySandboxTestCase):
             proj_dir.mkdir(parents=True, exist_ok=True)
             bad_log = self.codex_dir / "sessions" / "rollout-2026-06-01T00-00-00-corrupt.jsonl"
             bad_log.write_text("{not-json-at-all\n", encoding="utf-8")
-            self.write_codex_jsonl(
-                "rollout-2026-06-01T01-00-00-good.jsonl",
-                "sid-good-les",
-                proj_dir,
-                [("user", "大涡模拟火焰面收敛历史 LES_GOOD_SESSION", "2026-06-01T01:00:00Z")],
-            )
+            self.write_codex_jsonl("rollout-2026-06-01T01-00-00-good.jsonl", "sid-good-les", proj_dir,
+                [("user", "大涡模拟火焰面收敛历史 LES_GOOD_SESSION", "2026-06-01T01:00:00Z")])
             # 首次同步解析并登记损坏源文件的负向 stat 缓存，同时不影响健康会话入库
             rc1, res1, _ = self.run_cli(["sync"])
             self.assertEqual(rc1, 0)
@@ -594,12 +579,8 @@ class TestStatCacheScheduleXmlAndMultiClient(HistorySandboxTestCase):
         exe_str = r"C:\Program Files\Python314\python.exe"
         script_path = Path(r"D:\Data\科研 配置\skills\cae-history\scripts\cae_history.py")
         args_str = subprocess.list2cmdline(["-B", "-X", "utf8", str(script_path), "sync", "--scheduled", "--interval-minutes", "180"])
-        xml_interval = history_schedule.build_windows_task_xml(
-            exe_str,
-            args_str,
-            {"interval_minutes": 180, "daily": None},
-            user_id="S-1-5-21-100-200-300-1001",
-        )
+        xml_interval = history_schedule.build_windows_task_xml(exe_str, args_str,
+            {"interval_minutes": 180, "daily": None}, user_id="S-1-5-21-100-200-300-1001")
         root_iv = ET.fromstring(xml_interval)
         ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
         self.assertEqual(root_iv.findtext(".//t:Exec/t:Command", namespaces=ns), exe_str)
@@ -654,6 +635,19 @@ class TestStatCacheScheduleXmlAndMultiClient(HistorySandboxTestCase):
         self.assertEqual(len(create_calls), 1)
         self.assertIn("/XML", create_calls[0])
         self.assertNotIn("/TR", create_calls[0])
+        for failure in (subprocess.TimeoutExpired("create", 1), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure)), mock.patch.object(history_schedule, "_windows_account"), mock.patch.object(
+                    history_schedule, "_query_windows_user_sid", return_value="S-1-5-21-100-200-300-1001"):
+                previous = captured_xml_texts[-1]
+                def interrupted(argv):
+                    result = _fake_invoke(argv)
+                    if "/Create" in argv and captured_xml_texts[-1] != previous:
+                        raise failure
+                    return result
+                with mock.patch.object(history_schedule, "_invoke", side_effect=interrupted), self.assertRaises(type(failure)):
+                    history_schedule._windows("install", real_script, False, history_schedule._timing(20))
+                self.assertEqual(captured_xml_texts[-1], previous)
+        self.assertNotIn("/F", create_calls[0])
 
     def test_zstd_opencode_sqlite_and_flat_isolated_deployment(self) -> None:
         rc, _, _ = self.run_cli(["init", "--device", "multibox"])
@@ -661,50 +655,24 @@ class TestStatCacheScheduleXmlAndMultiClient(HistorySandboxTestCase):
         proj_dir = self.root / "multiclient_fvm"
         proj_dir.mkdir(parents=True, exist_ok=True)
         # 1. Python 3.14 标准库 compression.zstd 压缩的 Codex 转录流式解压与采集
-        self.write_codex_jsonl(
-            "rollout-2026-06-10T09-00-00-zstdsess.jsonl.zst",
-            "sid-zstd-001",
-            proj_dir,
-            [("user", "压缩转录测试：高阶有限体积重构 ZSTD_STREAM_TOKEN", "2026-06-10T09:00:00Z")],
-            compress_zst=True,
-        )
+        self.write_codex_jsonl("rollout-2026-06-10T09-00-00-zstdsess.jsonl.zst", "sid-zstd-001", proj_dir,
+            [("user", "压缩转录测试：高阶有限体积重构 ZSTD_STREAM_TOKEN", "2026-06-10T09:00:00Z")], compress_zst=True)
         # 2. OpenCode v2.6.5 SQLite 会话库经 L0 只读快照采集（过滤思考/隐藏分块）
         oc_db = self.opencode_dir / "opencode.db"
         with contextlib.closing(sqlite3.connect(oc_db)) as con:
-            con.execute(
-                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, "
-                "directory TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
-            )
-            con.execute(
-                "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, "
-                "seq INTEGER, synthetic INTEGER, ignored INTEGER, hidden INTEGER, time_created INTEGER, data TEXT)"
-            )
-            con.execute(
-                "CREATE TABLE session_part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, "
-                "ordinal INTEGER, type TEXT, synthetic INTEGER, ignored INTEGER, hidden INTEGER, "
-                "time_created INTEGER, data TEXT)"
-            )
+            con.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, "
+                        "directory TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)")
+            con.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, "
+                        "seq INTEGER, synthetic INTEGER, ignored INTEGER, hidden INTEGER, time_created INTEGER, data TEXT)")
+            con.execute("CREATE TABLE session_part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, "
+                        "ordinal INTEGER, type TEXT, synthetic INTEGER, ignored INTEGER, hidden INTEGER, time_created INTEGER, data TEXT)")
             ts_ms = 1781082000000
             con.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)", ("oc-sess-1", "proj-fvm", "", str(proj_dir), ts_ms, ts_ms, 0))
-            con.execute(
-                "INSERT INTO session_message VALUES (?,?,?,?,?,?,?,?,?)",
-                ("m1", "oc-sess-1", "user", 1, 0, 0, 0, ts_ms, json.dumps({"role": "user"})),
-            )
-            con.execute(
-                "INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (
-                    "p1",
-                    "m1",
-                    "oc-sess-1",
-                    1,
-                    "text",
-                    0,
-                    0,
-                    0,
-                    ts_ms,
-                    json.dumps({"type": "text", "text": "OpenCode 边界层网格正交性检查 OPENCODE_SQL_TOKEN"}),
-                ),
-            )
+            con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?,?,?)",
+                        ("m1", "oc-sess-1", "user", 1, 0, 0, 0, ts_ms, json.dumps({"role": "user"})))
+            con.execute("INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        ("p1", "m1", "oc-sess-1", 1, "text", 0, 0, 0, ts_ms,
+                         json.dumps({"type": "text", "text": "OpenCode 边界层网格正交性检查 OPENCODE_SQL_TOKEN"})))
             con.commit()
         rc_sync, sync_res, _ = self.run_cli(["sync"])
         self.assertEqual(rc_sync, 0)
@@ -714,21 +682,24 @@ class TestStatCacheScheduleXmlAndMultiClient(HistorySandboxTestCase):
             rc_q, q_res, _ = self.run_cli(["search", kw])
             self.assertEqual(rc_q, 0)
             self.assertEqual(q_res["count"], 1)
-        # 3. 平铺独立目录部署验证（模拟安装到 ~/.gemini/.../skills/cae-history/scripts 后以 -I -B -X utf8 直接运行）
-        flat_dir = self.root / "flat_deployed_scripts"
+        flat_dir = self.root / "deploy" / "scripts"
         flat_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / "runtime" / "l0_core" / "core.py", flat_dir / "core.py")
-        for fname in ("cae_history.py", "history_core.py", "history_store.py", "history_schedule.py", "transcript_events.py"):
-            shutil.copy2(REPO_ROOT / "runtime" / "history" / fname, flat_dir / fname)
-        proc = subprocess.run(
-            [sys.executable, "-I", "-B", "-X", "utf8", str(flat_dir / "cae_history.py"), "--state-dir", str(self.state_dir), "status"],
-            cwd=str(self.root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=15,
-            check=False,
-        )
+        for source in (REPO_ROOT / "runtime/history").glob("*.py"):
+            if source.name != "__init__.py":
+                shutil.copy2(source, flat_dir / source.name)
+        probe = """import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+sys.path.insert(0, str(base))
+import cae_history
+for mod in (cae_history.core, cae_history.history_core, cae_history.history_schedule, cae_history.history_store):
+    assert Path(mod.__file__).resolve().parent == base, mod.__name__
+raise SystemExit(cae_history.main(sys.argv[2:]))
+"""
+        proc = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", probe, str(flat_dir), "--state-dir",
+                               str(self.state_dir), "status"], cwd=str(self.root), capture_output=True, text=True,
+                              encoding="utf-8", timeout=15, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         flat_status = json.loads(proc.stdout)
         self.assertTrue(flat_status["local_capture_ok"])
@@ -887,6 +858,243 @@ class TestStatCacheScheduleXmlAndMultiClient(HistorySandboxTestCase):
                 self.assertEqual((rc_bl, isinstance(bl_res, dict)), (2, True))
             for bad_run_kw in ({"args": cae_history._build_parser().parse_args(["schedule", "status"])}, {"args": cae_history._build_parser().parse_args(["--state-dir", "   ", "status", "--state-dir", str(self.state_dir)])}, {"args": argparse.Namespace(action="status", state_dir="   ", _sub_state_dir=str(self.state_dir))}, {"args": argparse.Namespace(action="status", state_dir=None, _sub_state_dir=None), "state_dir": "   "}, {"args": argparse.Namespace(action="status", state_dir="   ", _sub_state_dir=None), "state_dir": str(self.state_dir)}, {"args": argparse.Namespace(action="status", state_dir=Path("   "), _sub_state_dir=None)}, {"args": argparse.Namespace(action="status", state_dir=None, _sub_state_dir=None), "state_dir": Path("   ")}): self.assertRaisesRegex(ValueError, "^invalid_state_dir$", lambda kw=bad_run_kw: history_core.run(kw["args"], "win", cae_history.decompress_zstd_lines, state_dir=kw.get("state_dir")))
             self.assertEqual((self.run_cli(["init", "--device", "t1b12"])[0], history_core.run(cae_history._build_parser().parse_args(["--state-dir", str(tmp_state), "status", "--state-dir", f"  {self.state_dir}  "]), "win", cae_history.decompress_zstd_lines)["local_capture_ok"], history_core.run(argparse.Namespace(action="status", state_dir=None, _sub_state_dir=None), "win", cae_history.decompress_zstd_lines, state_dir=Path(f"  {self.state_dir}  "))["local_capture_ok"]), (0, True, True))
+
+class TestHistoryArchiveBoundaries(HistorySandboxTestCase):
+    def config(self):
+        return {"device": "histcheck", "side": "win", "projects": {}, "exclude": [],
+                "_source_stat_cache": {}, "_stop_cwds": {}, "_stop_masks": {}}
+
+    def test_archive_failures_and_rebuild(self):
+        state, cfg = self.state_dir, self.config()
+        item = dict(cfg, kind="独立对话", project="unassigned", month="2026-05", client="codex", key="sample")
+        did = history_store.make_path(item)
+        history_store.record_capture_and_upsert(state, cfg, did, item, "first")
+        archive, db = state / "archive" / did, history_store.index_db_path(state)
+        write = core.atomic_write_bytes
+        for error in (PermissionError, OSError):
+            def fail_revision(path, *args, **kwargs):
+                if "历史修订" in path.parts:
+                    raise error
+                return write(path, *args, **kwargs)
+            with self.subTest(error=error), mock.patch.object(core, "atomic_write_bytes", side_effect=fail_revision):
+                self.assertRaises(error, history_store.store_local_archive_doc, state, cfg, did, item, "rewrite")
+                self.assertEqual(archive.read_text(), "first")
+        for force in (False, True):
+            with self.subTest(force=force):
+                archive.write_text("wrong")
+                history_store.save_watermarks(state, 2, 1, [did])
+                self.assertFalse(history_store.drain_dirty_index_docs(state)["local_index_ok"])
+                self.assertRaises(ValueError, history_query.reindex, state, cfg, [], force=force)
+                self.assertEqual(history_store.load_watermarks(state)["dirty_doc_ids"], [did])
+                self.assertTrue(history_store.record_capture_and_upsert(state, cfg, did, item, "first")["changed"])
+                db.unlink()
+                self.assertTrue(history_store.drain_dirty_index_docs(state)["local_index_ok"])
+                self.assertEqual(history_query.reindex(state, cfg, [], force=force)[0], 1)
+                with contextlib.closing(history_store._open_readonly(db)) as con:
+                    self.assertEqual(con.execute("SELECT body FROM docs").fetchall(), [("first",)])
+        before = db.read_bytes()
+        for bad in ("{", "{}", '{"schema":1,"docs":{"a":[]}}'):
+            with self.subTest(bad=bad):
+                (state / history_store._LOCAL_DOCS_REL).write_text(bad)
+                self.assertRaises(ValueError, history_query.reindex, state, cfg, [], force=True)
+                self.assertEqual(db.read_bytes(), before)
+
+    def test_cloud_index_boundaries(self):
+        state = self.state_dir
+        self.assertEqual(self.run_cli(["init", "--dest", str(self.cloud_dir), "--device", "local"])[0], 0)
+        cfg = history_core._config(state)
+        item = dict(kind="独立对话", project="unassigned", month="2026-05", device="remote", side="linux",
+                    client="codex", key="sample", stamp="", sha256=history_store.fingerprint(b"first"))
+        rel = history_store.make_path(item)
+        root = self.cloud_dir / history_store.LIBRARY
+        core.atomic_write_bytes(root / rel, b"first")
+        history_store.save(root / "同步状态/remote-linux.json", dict(schema=1, library=cfg["library"],
+                           docs={rel: dict(item, path=rel)}, readback={}))
+        history_query.mark_index_current(state, generations={"remote-linux": "old"}, document_counts={"remote-linux": 1},
+                                         document_bytes={"remote-linux": 12})
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                issues = []
+                self.assertEqual(history_query.reindex(state, cfg, issues)[0], 0)
+                self.assertIn("remote_manifest_regressed", issues)
+
+    def test_sqlite_layout_and_schedule_ownership(self):
+        for collate, accepted in (("BINARY", True), ("NOCASE", False)):
+            with self.subTest(collate=collate), contextlib.closing(sqlite3.connect(":memory:")) as db:
+                db.execute(f"CREATE TABLE messages(thread_id TEXT COLLATE {collate} PRIMARY KEY,role,body) WITHOUT ROWID")
+                db.execute("INSERT INTO messages VALUES('a','user','text')")
+                order = next(history_query._sql_layouts(db, None, []))[-1]
+                self.assertEqual(db.execute(f"SELECT body FROM messages ORDER BY {order}").fetchall(), [("text",)])
+                self.assertEqual(bool(list(history_query._sql_layouts(db, None, [], is_oversize=True))), accepted)
+        for args in ("other.py cae_history.py async", "cae_history.py async", "cae_history.py sync extra"):
+            with self.subTest(args=args):
+                self.assertFalse(history_schedule._is_managed_history_command(sys.executable, args))
+                self.assertFalse(history_schedule._is_managed_service_bytes(f"ExecStart=/usr/bin/echo {args}\n".encode()))
+        self.assertRaises(ValueError, history_query._resolve_cwd_project, "D:", {"D:/": "root"})
+
+    def test_agy_paths_and_uri(self):
+        private = self.root / "excluded"
+        for tool, key in (("read_file", "Path"), ("edit_file", "Path"), ("write_file", "Path"),
+                          ("run_workflow", "ScriptPath")):
+            with self.subTest(tool=tool):
+                call = {"name": tool, "arguments": json.dumps({key: (private / "a b.txt").as_uri()})}
+                meta = {}
+                list(history_core.parse([{"type": "PLANNER_RESPONSE", "toolCalls": [call]}],
+                                        meta, [], exclusions=[str(private)]))
+                self.assertTrue(meta.get("_denied"))
+        for raw, expected in (("file://server/share/a%20b", "//server/share/a b"),
+                              ("file:///tmp/a%00b", ""), ("file://server/share/%00", "")):
+            with self.subTest(uri=raw):
+                self.assertEqual(history_core._decode_file_uri_path(raw), expected)
+
+    def test_agy_ordered_answers(self):
+        def request(*names):
+            return {"type": "PLANNER_RESPONSE", "toolCalls": [{"name": n} for n in names]}
+        def result(body, **extra):
+            timing = "Created At: 12:00\nCompleted At: 12:01\nDuration: 1m\n\n"
+            return {"type": "GENERIC", "status": "DONE", "content": timing + body, **extra}
+        ask = request("ask_question")
+        parallel = request("update_focus", "ask_question")
+        answers = "Q1: 网格？\nA1: 一阶\nQ2: 时间步？\nA2: 两秒"
+        output = result("A1: 普通工具输出")
+        for rows, wanted in (([parallel, output, result(answers)], answers), ([ask, result(answers)], answers),
+                             ([ask, {"type": "SYSTEM_MESSAGE"}, output], ""),
+                             ([parallel, output], ""), ([request("read_file"), output], ""),
+                             ([ask, result("A1: 甲\nA1: 乙")], ""),
+                             ([ask, result("A1: 甲", toolName="read_file")], "")):
+            with self.subTest(rows=rows):
+                users = [body for role, body, *_ in history_core.parse(rows, {}, []) if role == "user"]
+                self.assertEqual(users, ["【提问卡选择】\n" + wanted] if wanted else [])
+
+    def test_swarm_plans_and_receipt_roots(self):
+        cfg = self.config()
+        project = self.root / "work"
+        project.mkdir()
+        cfg["projects"][str(project)] = "lab"
+        generated = self.home_dir / ".gemini/antigravity/brain/agytest/.system_generated"
+        (generated / "logs").mkdir(parents=True)
+        transcript = generated / "logs/transcript.jsonl"
+        transcript.write_text('{"type":"USER_INPUT","content":"hello"}\n', encoding="utf-8")
+        paths = [(generated / "swarm/board.jsonl", '{"message":"BOARD_TEXT"}'),
+                 (generated / "swarm/plan.json", '{"title":"SWARM_TEXT"}'),
+                 (self.codex_dir / "plans/plan.md", "CODEX_PLAN_TEXT"),
+                 (self.codex_dir / "plans/no.txt", "IGNORE_TEXT")]
+        for path, body in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
+        for idx, folder in enumerate((core.local_state_receipt_dir(project, create=True),
+                                      project / ".agents/subagent_receipts", project / "state/receipts")):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "job.json").write_text(json.dumps({"summary": f"RECEIPT_{idx}"}), encoding="utf-8")
+        def collect():
+            docs = history_core._documents(cfg, [], cae_history.decompress_zstd_lines, cache={}, available={})
+            return "\n".join(text for _, text in docs)
+        bodies = collect()
+        for marker in ("BOARD_TEXT", "SWARM_TEXT", "CODEX_PLAN_TEXT", "RECEIPT_0", "RECEIPT_1", "RECEIPT_2"):
+            with self.subTest(marker=marker):
+                self.assertEqual(bodies.count(marker), 1)
+        self.assertNotIn("IGNORE_TEXT", bodies)
+        cfg["exclude"] = [str(paths[0][0]), str(paths[2][0])]
+        self.assertNotRegex(collect(), "BOARD_TEXT|CODEX_PLAN_TEXT")
+        cfg["exclude"] = []
+        before = history_core._agy_brain_plan_stat_sig(transcript, cfg, "antigravity")
+        paths[0][0].write_text('{"text":"CHANGE","token":"NEVER_EXPORT"}\n', encoding="utf-8")
+        self.assertNotEqual(before, history_core._agy_brain_plan_stat_sig(transcript, cfg, "antigravity"))
+        updated = collect()
+        self.assertIn("CHANGE", updated)
+        self.assertNotIn("NEVER_EXPORT", updated)
+
+    def test_codex_db_and_origins(self):
+        nested = self.codex_dir / "sqlite/codex.db"
+        nested.parent.mkdir()
+        con = sqlite3.connect(nested)
+        try:
+            con.execute("CREATE TABLE threads(id TEXT, source TEXT)")
+            con.executemany("INSERT INTO threads VALUES (?,?)", [
+                ("worker", json.dumps({"subagent": "guardian_review"})), ("normal", "cli")])
+            con.execute("CREATE TABLE messages(thread_id TEXT, role TEXT, source TEXT, content TEXT, images TEXT)")
+            con.executemany("INSERT INTO messages VALUES (?, 'user', 'cli', ?, 'PRIVATE_IMAGE')",
+                            [("worker", "INTERNAL_REVIEW"), ("normal", "VISIBLE_BODY")])
+            con.commit()
+        finally:
+            con.close()
+        self.assertIn(nested, history_core._discover_codex_sqlite_files(self.codex_dir))
+        threads, _, _ = history_core._load_codex_threads_index(self.codex_dir, self.config())
+        self.assertTrue(threads["worker"]["subagent"])
+        self.assertFalse(threads["normal"].get("subagent"))
+        self.assertEqual(history_store.SQL_MAX_SNAPSHOT, 1024 * 1024 * 1024)
+        issues = []
+        bodies = [body for _, body in history_core._sql_sessions(self.codex_dir, self.config(), issues)]
+        self.assertEqual(issues, [])
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("VISIBLE_BODY", bodies[0])
+        self.assertNotRegex(bodies[0], "INTERNAL_REVIEW|PRIVATE_IMAGE")
+        for fields, valid in (({"source": "cli"}, True), ({"images": ["img"]}, True),
+                              ({"attachments": ["file"]}, True), ({"source": "guardian_review"}, False),
+                              ({"author": "cli"}, False), ({"source": "tool", "images": ["img"]}, False)):
+            with self.subTest(fields=fields):
+                self.assertEqual(history_core._sql_message_fields({"role": "user", "text": "正文", **fields}), valid)
+
+    def test_stop_checks_all_shards_before_recording(self):
+        sid = "long-thread-test"
+        private = self.root / "private"
+        files = [self.write_codex_jsonl(f"rollout-2026-05-0{i}T12-00-00-{sid}.jsonl", sid, self.root,
+                 [("user", f"SHARD_{i}", f"2026-05-0{i}T12:00:00Z")]) for i in (1, 2)]
+        for source, sibling in (files, files[::-1]):
+            with self.subTest(source=source), mock.patch.object(history_store, "record_stop_cwd") as record:
+                cfg = {**self.config(), "exclude": [str(private)], "_stop_cwds": {history_store.stop_mask_key(sibling): str(private)}}
+                issues = []
+                docs = list(history_core._stop_documents(cfg, issues, cae_history.decompress_zstd_lines, (source, self.root, "codex", sid)))
+                self.assertEqual(issues, [])
+                self.assertEqual(docs, [])
+                record.assert_not_called()
+                self.assertTrue(cfg["_saw_excluded"])
+
+    def test_transient_read_errors_do_not_poison_cache(self):
+        target = self.write_codex_jsonl("retry.jsonl", "retry-test", self.root,
+                                       [("user", "RETRY_BODY", "2026-05-01T12:00:00Z")])
+        for stop in (None, (target, self.root, "codex", "retry-test")):
+            for error in (PermissionError("locked"), OSError("io"), sqlite3.OperationalError("busy")):
+                cfg = self.config()
+                def collect():
+                    return list(history_core._documents(cfg, [], cae_history.decompress_zstd_lines,
+                                                        stop=stop, cache={}, available={}))
+                with self.subTest(stop=bool(stop), error=error):
+                    with mock.patch.object(history_store, "stream_bounded_lines", side_effect=error):
+                        self.assertEqual(collect(), [])
+                    self.assertEqual(cfg["_source_stat_cache"], {})
+                    self.assertTrue(any("RETRY_BODY" in text for _, text in collect()))
+
+    def test_since_inherited_only_and_independent_turns(self):
+        self.assertEqual(self.run_cli(["init", "--device", "ancestry"])[0], 0)
+        shared = ("user", "PARENT_TURN", "2026-05-01T12:00:00Z")
+        for sid, extra in (("parent-thread", []), ("inherited-child", []),
+                           ("active-child", [("user", "OWN_TURN", "2026-05-02T12:00:00Z")])):
+            f = self.write_codex_jsonl(sid + ".jsonl", sid, self.root, [shared, *extra])
+            if sid != "parent-thread":
+                rows = [json.loads(line) for line in f.read_text(encoding="utf-8").splitlines()]
+                if sid == "inherited-child":
+                    rows[0]["payload"]["source"] = {"subagent": {"thread_spawn": {"parent_thread_id": "parent-thread"}}}
+                else:
+                    rows[0]["payload"]["parent_thread_id"] = "parent-thread"
+                f.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        self.assertEqual(self.run_cli(["sync"])[0], 0)
+        rc, result, _ = self.run_cli(["since", "--after", "2026-05-01", "--with-user-turns"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["total_matched"], 2)
+        self.assertIn("OWN_TURN", str(result["items"]))
+        self.assertEqual(sum(t["excerpt"] == "PARENT_TURN" for i in result["items"] for t in i["user_turns"]), 1)
+        self.assertEqual(self.run_cli(["since", "--after", "2026-05-01"])[1]["total_matched"], 3)
+
+    def test_malformed_key_whitespace(self):
+        for name in ("RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY BLOCK"):
+            block = f"-----BEGIN {name}-----\nabcEnd123\n-----end {name.lower()}-----"
+            self.assertEqual(history_store.redact(block), "[REDACTED]")
+            self.assertEqual(history_core._safe_message(block, []), "[REDACTED]")
+        for name in ("RSA\tPRIVATE KEY", "openSSH PRIVATE  KEY", "pgp private\tkey block", "PRIVATE\nKEY"):
+            for fn in (history_store.redact, lambda s: history_core._safe_message(s, [])):
+                with self.subTest(name=name, fn=fn):
+                    self.assertRaisesRegex(ValueError, "^unsafe_text$", fn, f"-----BEGIN {name}-----\nKEY_BODY")
 
 if __name__ == "__main__":
     unittest.main()

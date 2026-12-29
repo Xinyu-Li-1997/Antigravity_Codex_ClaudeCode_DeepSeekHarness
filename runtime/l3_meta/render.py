@@ -7,13 +7,16 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 import json
+import math
 import os
 import re
 import shlex
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
+
+sys.dont_write_bytecode = True
 
 from runtime.l0_core import core
 from runtime.l2_interop import catalog
@@ -402,6 +405,7 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
             for x in (cfg.get("core_invariants") or [])
             if str(x).strip()
         ]
+        intro += str(spec.get("common_intro") or "")
         body = intro + "\n\n" + "\n".join(f"- {line}" for line in invariants) + "\n"
 
         if client == "antigravity":
@@ -595,52 +599,20 @@ def render_hooks_json(
         _validate_cmd_path(str(client_home), "客户端目录路径", platform_name=plat)
 
     if client == "antigravity":
-        agy_hook = "./hooks/uguard_hook.py"
-        return {
-            "user-guard-lifecycle": {
-                "SessionStart": [
-                    {
-                        "type": "command",
-                        "command": _quoted_cmd(
-                            python_exe,
-                            agy_hook,
-                            ["--client", "antigravity", "--event", "SessionStart"],
-                            platform_name=plat,
-                            client="antigravity",
-                        ),
-                        "timeout": 20,
-                    }
-                ],
-                "PreInvocation": [
-                    {
-                        "type": "command",
-                        "command": _quoted_cmd(
-                            python_exe,
-                            agy_hook,
-                            ["--client", "antigravity", "--event", "PreInvocation"],
-                            platform_name=plat,
-                            client="antigravity",
-                        ),
-                        "timeout": 15,
-                    }
-                ],
-                "Stop": [
-                    {
-                        "type": "command",
-                        "command": _quoted_cmd(
-                            python_exe,
-                            agy_hook,
-                            ["--client", "antigravity", "--event", "Stop"],
-                            platform_name=plat,
-                            client="antigravity",
-                        ),
-                        "timeout": 12,
-                    }
-                ],
-            }
-        }
+        events = {}
+        for event, timeout in (("SessionStart", 20), ("PreInvocation", 15), ("Stop", 12)):
+            events[event] = [{
+                "type": "command",
+                "command": _quoted_cmd(
+                    python_exe, "./hooks/uguard_hook.py", ["--client", client, "--event", event],
+                    platform_name=plat, client=client,
+                ),
+                "timeout": timeout,
+            }]
+        # 调用方通过 hooks 统一读取事件。部署时只合并 AGY 原生的具名钩子组。
+        return {"user-guard-lifecycle": events, "hooks": events}
 
-    base = str((client_home or Path(f"~/.{client}")).as_posix())
+    base = (client_home or Path.home() / f".{client}").as_posix()
     _validate_cmd_path(base, "客户端目录路径", platform_name=plat)
     hook_script = f"{base}/hooks/uguard_hook.py"
     state_dir = f"{base}/hooks/state"
@@ -658,6 +630,10 @@ def render_hooks_json(
         "hooks": {
             "SessionStart": [{"hooks": [entry("SessionStart", 30, "静默恢复本会话用户原话与课题基准")]}],
             "UserPromptSubmit": [{"hooks": [entry("UserPromptSubmit", 10, "记录用户原话并注入课题基准")]}],
+            "PostToolUse": [{
+                "matcher": {"codex": "request_user_input", "claude": "AskUserQuestion"}[client],
+                "hooks": [entry("PostToolUse", 10, "记录用户对提问的答复")],
+            }],
             "Stop": [{"hooks": [entry("Stop", 12, "检查空回复并触发轻量历史归档")]}],
         }
     }
@@ -691,7 +667,13 @@ def _read_settings(raw: str | None) -> dict[str, Any]:
 
     if raw is None or not raw.strip():
         return {}
-    data = json.loads(raw, object_pairs_hook=object_fields, parse_constant=invalid_constant)
+    def finite_number(token):
+        value = float(token)
+        if not math.isfinite(value):
+            invalid_constant(token)
+        return value
+
+    data = json.loads(raw, object_pairs_hook=object_fields, parse_constant=invalid_constant, parse_float=finite_number)
     if not isinstance(data, dict):
         raise ValueError("JSON 配置的根节点必须为对象")
     return data
@@ -702,10 +684,13 @@ def _managed_command(command: Any, hooks_dir: Path | None) -> bool:
     if not isinstance(command, str):
         return False
     try:
-        tokens = shlex.split(command.replace("\\", "/"))
+        # 先解析 Shell 转义。旧版未加引号的盘符路径与 Windows 相对钩子路径保留反斜杠。
+        if re.search(r"(?:^|\s)(?:[A-Za-z]:\\|(?:[\w.-]+\\)+uguard_hook\.py(?=\s|$))", command, re.I):
+            command = re.sub(r"\\(?=[\w.])", r"\\\\", command)
+        tokens = shlex.split(command)
     except ValueError:
         return False
-    if not tokens or not re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", Path(tokens[0]).name, re.I):
+    if not tokens or not re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", PureWindowsPath(tokens[0]).name, re.I):
         return False
     it = iter(tokens[1:])
     for token in it:
@@ -716,21 +701,22 @@ def _managed_command(command: Any, hooks_dir: Path | None) -> bool:
             return False
         if token.startswith("-"):
             continue
-        raw_script = Path(token)
-        if raw_script.name.lower() not in _HOOK_SCRIPTS:
+        windows = bool(PureWindowsPath(token).drive) or bool(re.search(r"(?i)\\uguard_hook\.py$", token))
+        if windows:
+            token = token.replace("\\$", "$").replace("\\`", "`")
+        path_type = PureWindowsPath if windows else PurePosixPath
+        script = path_type(token)
+        if (script.name.lower() if windows else script.name) not in _HOOK_SCRIPTS:
             return False
-        raw_parent = str(raw_script.parent).replace("\\", "/").rstrip("/")
-        if raw_script.parent in (Path("."), Path("hooks")):
+        if script.parent in (path_type("."), path_type("hooks")):
             return True
-        if _CROSS_MACHINE_HOOKS_DIR_RE.fullmatch(raw_parent):
-            return True
-        script = raw_script.expanduser()
         if hooks_dir is not None:
-            norm_parent = str(script.parent).replace("\\", "/").rstrip("/").casefold()
-            norm_hooks = str(hooks_dir.expanduser()).replace("\\", "/").rstrip("/").casefold()
-            if norm_parent == norm_hooks:
+            target = path_type(hooks_dir.expanduser().as_posix())
+            if script.parent == target:
                 return True
-        return False
+            if not windows and script.parent.as_posix().casefold() == target.as_posix().casefold():
+                return False
+        return bool(_CROSS_MACHINE_HOOKS_DIR_RE.fullmatch(script.parent.as_posix()))
     return False
 
 
@@ -1174,28 +1160,10 @@ def _add_codex_hooks(text: str, parsed: dict[str, Any], nl: str) -> str:
         migrated_features = {k: v for k, v in features.items() if k != "codex_hooks"}
         migrated_features["hooks"] = True
         expected_migrated = {**parsed, "features": migrated_features}
-        migrate_candidates: list[str] = []
-        key_true_re = re.compile(
-            r"""(?m)^([ \t]*)(?:codex_hooks|'codex_hooks'|"codex_hooks")([ \t]*=[ \t]*true\b)"""
+        key_re = re.compile(r"""(?:\bcodex_hooks|'codex_hooks'|"(?:\\.|[^"\\])*")(?=[ \t]*=[ \t]*true\b)""")
+        migrate_candidates = (
+            text[:m.start()] + "hooks" + text[m.end():] for m in key_re.finditer(text)
         )
-        for match in section_re.finditer(text):
-            pos = match.end()
-            migrate_candidates.append(text[:pos] + key_true_re.sub(r"\1hooks\2", text[pos:], count=1))
-        dotted_re = re.compile(
-            r"""(?m)^([ \t]*(?:features|'features'|"features")[ \t]*\.[ \t]*)(?:codex_hooks|'codex_hooks'|"codex_hooks")([ \t]*=[ \t]*true\b)"""
-        )
-        for match in dotted_re.finditer(text):
-            migrate_candidates.append(
-                text[:match.start()] + match.group(1) + "hooks" + match.group(2) + text[match.end():]
-            )
-        inline_re = re.compile(
-            r"""(?m)^([ \t]*(?:features|'features'|"features")[ \t]*=[ \t]*\{[^\r\n]*?)(?:codex_hooks|'codex_hooks'|"codex_hooks")([ \t]*=[ \t]*true\b)"""
-        )
-        for match in inline_re.finditer(text):
-            migrate_candidates.append(
-                text[:match.start()] + match.group(1) + "hooks" + match.group(2) + text[match.end():]
-            )
-        migrate_candidates.append(key_true_re.sub(r"\1hooks\2", text, count=1))
         for candidate in migrate_candidates:
             if candidate == text:
                 continue
@@ -1204,7 +1172,7 @@ def _add_codex_hooks(text: str, parsed: dict[str, Any], nl: str) -> str:
                     return candidate
             except tomllib.TOMLDecodeError:
                 continue
-        return text
+        raise ValueError("无法在保留现有 Codex 配置的前提下迁移 codex_hooks")
 
     expected = {**parsed, "features": {**features, "hooks": True}}
     candidates = []
@@ -1297,190 +1265,181 @@ def build_codex_config_ownership(
     merged_parsed = tomllib.loads(merged)
 
     added_hooks = (not had_hooks_key and merged_parsed.get("features", {}).get("hooks") is True) or bool(
-        prev and prev.get("added_features_hooks")
+        prev and prev.get("added_features_hooks") is True
     )
     created_features = (not had_features_table and "features" in merged_parsed) or bool(
-        prev and prev.get("created_features_table")
+        prev and prev.get("created_features_table") is True
     )
     added_zotero = (
         bool(zotero_exe)
         and not had_zotero
         and isinstance(merged_parsed.get("mcp_servers", {}).get("zotero"), dict)
-    ) or bool(prev and prev.get("added_mcp_zotero"))
+    ) or bool(prev and prev.get("added_mcp_zotero") is True)
     created_mcp = (not had_mcp_table and "mcp_servers" in merged_parsed) or bool(
-        prev and prev.get("created_mcp_table")
+        prev and prev.get("created_mcp_table") is True
     )
     ownership = {
-        "created_file": bool(prev["created_file"]) if (prev and "created_file" in prev) else (existing_raw is None),
+        "created_file": prev["created_file"] is True if (prev and "created_file" in prev) else (existing_raw is None),
         "created_features_table": created_features,
         "added_features_hooks": added_hooks,
         "created_mcp_table": created_mcp,
         "added_mcp_zotero": added_zotero,
     }
+    if added_zotero:
+        # 只在本次新建时记录命令，升级不得把用户改写的值认作受管默认值。
+        ownership["zotero_command"] = zotero_exe if not had_zotero and zotero_exe else (prev or {}).get("zotero_command")
     return merged, ownership
 
 
-def _serialize_minimal_toml_value(val: Any) -> str:
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, int):
-        return str(val)
-    if isinstance(val, float):
-        return repr(val)
-    if isinstance(val, str):
-        return _toml_str(val)
-    if isinstance(val, list):
-        return "[" + ", ".join(_serialize_minimal_toml_value(x) for x in val) + "]"
-    raise ValueError(f"不支持直接序列化 TOML 值类型: {type(val).__name__}")
+# 按完整字符串、注释和结构符划分原文，保留与卸载无关的字节。
+_TOML_TOKEN = re.compile(
+    r'"{3}(?:\\.|(?!""").)*?"{3,5}|' + r"'{3}.*?'{3,5}|"
+    r'"(?:\\.|[^"\\])*"|\'[^\']*\'|#[^\r\n]*|[][{},=\n]', re.S,
+)
 
 
-def _serialize_clean_toml_dict(data: dict[str, Any], nl: str, prefix: tuple[str, ...] = ()) -> str:
-    scalars: list[str] = []
-    subtables: list[str] = []
-    for k, v in data.items():
-        k_fmt = k if re.fullmatch(r"[A-Za-z0-9_-]+", str(k)) else _toml_str(str(k))
-        if isinstance(v, dict):
-            cur = (*prefix, k_fmt)
-            if not v:
-                subtables.append(f"[{'.'.join(cur)}]{nl}")
-            else:
-                has_direct_scalars = any(not isinstance(sv, dict) for sv in v.values())
-                nested = _serialize_clean_toml_dict(v, nl, cur)
-                if has_direct_scalars:
-                    subtables.append(f"[{'.'.join(cur)}]{nl}{nested}")
-                else:
-                    subtables.append(nested)
-        else:
-            scalars.append(f"{k_fmt} = {_serialize_minimal_toml_value(v)}{nl}")
+def _toml_key_parts(raw: str) -> tuple[str, ...]:
+    node = tomllib.loads(raw.strip() + " = 0")
     parts = []
-    if scalars:
-        parts.append("".join(scalars))
-    if subtables:
-        parts.append(nl.join(s.rstrip("\r\n") + nl for s in subtables))
-    return nl.join(p.rstrip("\r\n") for p in parts if p).rstrip("\r\n") + (nl if parts else "")
+    while isinstance(node, dict):
+        key, node = next(iter(node.items()))
+        parts.append(key)
+    return tuple(parts)
+
+
+def _remove_toml_fields(text: str, parsed: dict[str, Any], expected: dict[str, Any]) -> str:
+    """按解析后的完整键路径删除表或赋值，内联表仅删除对应成员。"""
+    missing = object()
+
+    def lookup(path, val=expected):
+        for key in path:
+            if not isinstance(val, dict):
+                break  # 数组表与本次删除无关
+            val = val.get(key, missing)
+            if val is missing:
+                break
+        return val
+
+    def rewrite(src, prefix=(), inline=False):
+        depth = start = 0
+        header = prefix
+        eq = comment = None
+        out = []
+        for match in _TOML_TOKEN.finditer(src):
+            token = match[0]
+            if token in ("[", "{"):
+                depth += 1
+            elif token in ("]", "}"):
+                depth -= 1
+            elif not depth and token == "=":
+                eq = match.start()
+            elif not depth and token.startswith("#"):
+                comment = match.start()
+            elif not depth and token == ("," if inline else "\n"):
+                end = comment if comment is not None else match.start()
+                part = src[start:end].strip()
+                path = ()
+                if eq is not None:
+                    path = header + _toml_key_parts(src[start:eq])
+                elif part.startswith("["):
+                    key = part[2:-2] if part.startswith("[[") else part[1:-1]
+                    path = header = _toml_key_parts(key)
+                value = lookup(path)
+                if value is missing:
+                    if part.startswith("[") and out and not out[-1].strip():
+                        out.pop()
+                    if comment is not None:
+                        out.append(src[comment:match.start()])
+                else:
+                    chunk = src[start:match.start()]
+                    if eq is not None and isinstance(value, dict) and value != lookup(path, parsed):
+                        left, right = src.index("{", eq, end), src.rindex("}", eq, end)
+                        chunk = src[start:left+1] + rewrite(src[left+1:right] + ",", path, True) + src[right:match.start()]
+                    if not inline or part:
+                        out.append(chunk)
+                start = match.end()
+                if inline and value is missing and path in (("features", "hooks"), ("mcp_servers", "zotero")):
+                    # 安装时在首项之后同时插入逗号和一个空格。
+                    if src.startswith(" ", start):
+                        start += 1
+                    elif start == len(src) and not out:
+                        return src[len(src[:end].rstrip()):end]
+                eq = comment = None
+        return ("," if inline else "\n").join(out)
+
+    return rewrite(text + "\n")
+
+
+def _strip_codex_hook_state(expected: dict[str, Any], hooks_path: Path) -> None:
+    """仅清理本端 hooks.json 对应的状态。"""
+    hooks = expected.get("hooks")
+    state = hooks.get("state") if isinstance(hooks, dict) else None
+    if not isinstance(state, dict) or not state:
+        return
+
+    def normalized(path: str) -> str:
+        if PureWindowsPath(path).drive:
+            return path.replace("\\", "/").removeprefix("//?/").casefold()
+        return path
+
+    target = normalized(hooks_path.as_posix())
+    keys = {
+        k for k, value in state.items() if isinstance(value, dict)
+        and (normalized(k) == target or normalized(k).startswith(target + ":"))
+    }
+    if not keys:
+        return
+    for key in keys:
+        del state[key]
+    if not state:
+        del hooks["state"]
+    if not hooks:
+        del expected["hooks"]
 
 
 def strip_codex_config_toml_with_ownership(
     existing_raw: str,
     ownership: dict[str, Any] | None,
+    *,
+    hooks_path: Path | None = None,
 ) -> tuple[str, bool]:
-    """按归属记录精确回退安装器写入 Codex config.toml 的受管区段，完整保留用户自定义配置、注释与行尾。"""
+    """按归属回退受管配置。无清单时仅清理本端钩子状态。"""
     parsed = tomllib.loads(existing_raw)
-    if not isinstance(ownership, dict):
-        return existing_raw, False
-
+    ownership = ownership if isinstance(ownership, dict) else {}
     expected = copy.deepcopy(parsed)
-    if ownership.get("added_features_hooks") and isinstance(expected.get("features"), dict):
+    if hooks_path is None:
+        hooks_path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "hooks.json"
+    _strip_codex_hook_state(expected, hooks_path)
+    if ownership.get("added_features_hooks") is True and isinstance(expected.get("features"), dict):
         if expected["features"].get("hooks") is True:
             expected["features"].pop("hooks", None)
-            if not expected["features"] and ownership.get("created_features_table"):
+            if not expected["features"] and ownership.get("created_features_table") is True:
                 expected.pop("features", None)
 
-    if ownership.get("added_mcp_zotero") and isinstance(expected.get("mcp_servers"), dict):
+    if ownership.get("added_mcp_zotero") is True and isinstance(expected.get("mcp_servers"), dict):
         z_entry = expected["mcp_servers"].get("zotero")
-        if isinstance(z_entry, dict) and z_entry.get("env") == ZOTERO_ENV:
+        command = ownership.get("zotero_command")
+        if (isinstance(command, str) and command and isinstance(z_entry, dict)
+                and z_entry.get("command") == command and z_entry.get("args", []) == []
+                and z_entry.get("env") == ZOTERO_ENV and set(z_entry) <= {"command", "args", "env"}):
             expected["mcp_servers"].pop("zotero", None)
-            if not expected["mcp_servers"] and ownership.get("created_mcp_table"):
+            if not expected["mcp_servers"] and ownership.get("created_mcp_table") is True:
                 expected.pop("mcp_servers", None)
 
-    if expected == parsed:
-        return existing_raw, bool(ownership.get("created_file") and not expected)
-    if ownership.get("created_file") and not expected:
-        return "", True
+    def _toml_eq(a: Any, b: Any) -> bool:
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, float) and math.isnan(a) and math.isnan(b):
+            return True
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(_toml_eq(a[k], b[k]) for k in a)
+        if isinstance(a, list):
+            return len(a) == len(b) and all(_toml_eq(x, y) for x, y in zip(a, b, strict=True))
+        return bool(a == b)
 
-    nl = "\r\n" if "\r\n" in existing_raw else "\n"
-    candidate = existing_raw
-
-    # 1. 移除受管补入的 [mcp_servers.zotero.env] 与 [mcp_servers.zotero] 块或内联 zotero 项
-    if "zotero" not in (expected.get("mcp_servers") or {}) and "zotero" in (parsed.get("mcp_servers") or {}):
-        candidate = re.sub(
-            r"(?ms)(?:\r?\n)*^[ \t]*\[mcp_servers\.zotero\.env\][ \t]*\r?\n(?:(?![ \t]*\[)[^\r\n]*\r?\n?)*",
-            "",
-            candidate,
-        )
-        candidate = re.sub(
-            r"(?ms)(?:\r?\n)*^[ \t]*\[mcp_servers\.zotero\][ \t]*\r?\n(?:(?![ \t]*\[)[^\r\n]*\r?\n?)*",
-            "",
-            candidate,
-        )
-        candidate = re.sub(
-            r"""(?x)\b(?:zotero|'zotero'|"zotero")[ \t]*=[ \t]*\{command[ \t]*=[ \t]*"[^"]*",[ \t]*env[ \t]*=[ \t]*\{[^}]*\}\}(?:,[ \t]*)?""",
-            "",
-            candidate,
-        )
-
-    # 2. 移除受管补入的 hooks = true（及由安装器新建的空 [features] 表头）
-    if "hooks" not in (expected.get("features") or {}) and (parsed.get("features") or {}).get("hooks") is True:
-        if "features" not in expected:
-            candidate = re.sub(
-                r"""(?ms)(?:\r?\n)*^[ \t]*\[[ \t]*(?:features|'features'|"features")[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?\n[ \t]*hooks[ \t]*=[ \t]*true[ \t]*\r?\n?""",
-                "",
-                candidate,
-                count=1,
-            )
-        candidate = re.sub(r"(?m)^[ \t]*hooks[ \t]*=[ \t]*true[ \t]*\r?\n?", "", candidate, count=1)
-        candidate = re.sub(
-            r"""(?m)^[ \t]*(?:features|'features'|"features")[ \t]*\.[ \t]*hooks[ \t]*=[ \t]*true[ \t]*\r?\n?""",
-            "",
-            candidate,
-            count=1,
-        )
-        candidate = re.sub(r"""\bhooks[ \t]*=[ \t]*true(?:,[ \t]*)?""", "", candidate, count=1)
-
-    if candidate and not candidate.endswith(("\n", "\r")) and existing_raw.endswith(("\n", "\r")):
-        candidate += nl
-
-    try:
-        if tomllib.loads(candidate) == expected:
-            return candidate, False
-    except tomllib.TOMLDecodeError:
-        pass
-
-    fallback = _serialize_clean_toml_dict(expected, nl)
-    if tomllib.loads(fallback) != expected:
+    candidate = existing_raw if _toml_eq(expected, parsed) else _remove_toml_fields(existing_raw, parsed, expected)
+    if not _toml_eq(tomllib.loads(candidate), expected):
         raise ValueError("无法精确回退 Codex config.toml 受管字段")
-    return fallback, False
-
-
-def merge_agy_zotero_mcp(existing_raw: str | None, zotero_exe: str | None) -> str | None:
-    """仅在 Antigravity mcp_config.json 尚未配置 zotero 时补齐，已有则保持不动。"""
-    if not zotero_exe:
-        return None
-    data = _read_settings(existing_raw)
-    servers = data.setdefault("mcpServers", {})
-    if not isinstance(servers, dict):
-        raise ValueError("mcpServers 必须为对象")
-    if _has_zotero_server(servers):
-        return None
-    servers["zotero"] = {"command": zotero_exe, "args": [], "env": dict(ZOTERO_ENV)}
-    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-
-
-def merge_agy_plugin_enabled(existing_raw: str | None, *, remove_only: bool = False) -> str | None:
-    """处理历史 Antigravity config.json 中 user-guard 插件启用项（V8+ 默认仅在卸载时 remove_only=True 清理残留）。"""
-    data = _read_settings(existing_raw)
-    plugins = data.get("plugins", {})
-    if not isinstance(plugins, dict) or not isinstance(plugins.get("user-guard", {}), dict):
-        raise ValueError("Antigravity 的 plugins 与 user-guard 须为对象")
-    ug = plugins.get("user-guard", {})
-    if "enabled" in ug and type(ug["enabled"]) is not bool:
-        raise ValueError("user-guard.enabled 须为布尔值")
-
-    if remove_only:
-        if "user-guard" not in plugins:
-            return None
-        ug_copy = dict(ug)
-        ug_copy.pop("enabled", None)
-        if ug_copy:
-            plugins["user-guard"] = ug_copy
-        else:
-            plugins.pop("user-guard", None)
-        if not plugins:
-            data.pop("plugins", None)
-        return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-
-    if "enabled" in ug:
-        return None
-    data["plugins"] = plugins
-    plugins["user-guard"] = {**ug, "enabled": True}
-    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if ownership.get("created_file") is True and not candidate.strip():
+        return "", True
+    return candidate, False

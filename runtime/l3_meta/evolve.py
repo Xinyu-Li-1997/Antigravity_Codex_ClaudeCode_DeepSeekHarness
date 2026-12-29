@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+from http.client import HTTPException
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -94,7 +96,7 @@ REQUIRED_CLI_FLAGS: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 
 MONITORED_CLI_FLAGS: dict[str, tuple[str, ...]] = {
-    "agy": ("--input-format", "--output-format", "--print-timeout", "--disable-slash-commands", "--mode", "--sandbox", "--model", "--effort"),
+    "agy": ("--input-format", "--output-format", "--print-timeout", "--disable-slash-commands", "--mode", "--sandbox", "--model", "--effort", "--agent", "--settings", "--json-schema", "--no-server", "acp"),
     "codex": ("-a", "--ask-for-approval", "exec", "--json", "-s", "--sandbox", "-c", "--config", "--skip-git-repo-check", "-C", "-m", "--model", "--enable", "--disable", "--no-subagents", "--ephemeral", "-p", "--profile", "--strict-config", "-o", "--output-last-message", "--effort"),
     "claude": ("-p", "--output-format", "--verbose", "--disable-slash-commands", "--permission-mode", "--permission-prompts", "--tools", "--model", "--effort", "--no-session-persistence", "--desktop", "--autocompact"),
     "dsh": ("--profile", "--patch", "--json", "--permission-mode", "--approval-policy", "web", "--dump-config", "--dump-default-config", "--dump-config-schema"),
@@ -102,7 +104,7 @@ MONITORED_CLI_FLAGS: dict[str, tuple[str, ...]] = {
 }
 
 BUILTIN_WATCH_SIGNALS: dict[str, tuple[str, ...]] = {
-    "agy": ("--dangerously-skip-permissions",),
+    "agy": ("--dangerously-skip-permissions", "--agent", "--settings", "--json-schema", "--no-server", "acp"),
     "codex": ("--effort", "--reasoning-effort", "--no-skills", "--disable-skills", "--strict-config", "--ignore-user-config", "--output-last-message", "--dangerously-bypass-hook-trust", "remote-control"),
     "claude": ("--safe-mode", "--restricted", "--include-hook-events", "--strict-mcp-config", "ultrareview", "--autocompact"),
     "dsh": ("--from-default-profile", "--session-id", "--add-dir", "rescue"),
@@ -130,20 +132,58 @@ _CODEX_STATIC_DEPRECATED_FEATURES: frozenset[str] = frozenset({
     "web_search_request",
 })
 _CODEX_STATIC_REMOVED_FEATURES: frozenset[str] = frozenset({
+    "analytics_plan_history",
     "apply_patch_freeform",
+    "apply_patch_preserve_line_endings",
+    "apps_mcp_path_override",
+    "code_mode_buffered_exec",
+    "code_mode_host_grpc",
+    "code_mode_tool_description_first",
+    "codex_git_commit",
     "collaboration_modes",
     "defer_environment_context",
     "elevated_windows_sandbox",
+    "enable_fanout",
     "experimental_windows_sandbox",
+    "external_migration",
+    "guardian_ext",
+    "guardian_native_action_framing",
+    "guardianv2.thread_context",
+    "image_detail_original",
+    "item_ids",
     "js_repl",
+    "js_repl_tools_only",
+    "local_thread_store_shared_compression",
+    "multi_agent_mode",
     "personality",
+    "plugin_discovery_prefetch",
     "plugin_hooks",
+    "realtime_conversation",
+    "remote_compaction_v2",
+    "remote_control",
+    "remote_models",
+    "request_rule",
+    "resize_all_images",
     "responses_websockets",
+    "responses_websockets_v2",
     "search_tool",
+    "send_async_message",
+    "shell_zsh_fork",
+    "skill_env_var_dependency_prompt",
+    "skill_search",
     "sqlite",
+    "stable_environment_tools",
     "steer",
+    "terminal_resize_reflow",
+    "tool_search",
+    "tool_search_always_defer_mcp_tools",
+    "transcript_v2",
     "tui_app_server",
+    "unavailable_dummy_tools",
     "undo",
+    "unified_exec_zsh_fork",
+    "use_linux_sandbox_bwrap",
+    "workspace_owner_usage_nudge",
     "worktrees",
 })
 _CODEX_FEATURE_LINE_RE = re.compile(
@@ -260,7 +300,7 @@ def _fetch_url_text(
             last_err = f"HTTPError({exc.code})"
             if exc.code in (400, 401, 403, 404, 410) or idx + 1 >= attempts:
                 return None, last_err
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        except (HTTPException, TimeoutError, OSError, ValueError) as exc:
             last_err = type(exc).__name__
             if idx + 1 >= attempts:
                 return None, last_err
@@ -393,7 +433,7 @@ def _extension_release(ext_id: str, market: str, *, offline: bool) -> dict[str, 
         for target in ("win32-x64", "linux-x64", "win32-arm64", "linux-arm64", "universal"):
             result["platforms"][target] = _gallery_version(versions, target)
         result["status"] = "verified" if any(result["platforms"].values()) else "parse_unknown"
-    except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration, TimeoutError) as exc:
+    except (HTTPException, OSError, ValueError, KeyError, TypeError, IndexError, StopIteration, TimeoutError) as exc:
         result.update(status="unavailable", error=type(exc).__name__)
     return result
 
@@ -413,7 +453,9 @@ def _compare_extensions(environments: list[dict[str, Any]], releases: dict[str, 
                 key = f"{market}:{client}.extension"
                 if key not in releases:
                     releases[key] = _extension_release(VSIX_EXTENSION_IDS[client], market, offline=offline)
-                target = entry.get("target_platform") or "universal"
+                target = entry.get("target_platform")
+                if not isinstance(target, str) or not target:
+                    target = "universal"
                 versions = releases[key].get("platforms") or {}
                 latest = versions.get(target) or versions.get("universal")
                 prefix = "wsl:" if idx else ""
@@ -475,7 +517,13 @@ def _read_asar_pkg_version(asar_path: Path) -> str:
         return ""
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(fs_path, flags), "rb") as fp:
+        fd = os.open(fs_path, flags)
+        try:
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream as fp:
             st = os.fstat(fp.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size < 16:
                 return ""
@@ -635,7 +683,7 @@ def _detect_linux_dpkg_version(pkg_name: str) -> str:
         return ""
     if proc.returncode != 0 or not proc.stdout.strip():
         return ""
-    raw = proc.stdout.strip().split("-", 1)[0]
+    raw = proc.stdout.strip().rsplit("-", 1)[0]
     m = _SEMVER_RE.search(raw)
     return m.group(0).lstrip("vV") if m else ""
 
@@ -746,26 +794,28 @@ def _detect_desktop_and_extensions() -> dict[str, Any]:
             try:
                 loaded_obs = json.loads(core.read_bounded_bytes(obs_path, 512 * 1024).decode("utf-8-sig"))
                 if isinstance(loaded_obs, dict):
-                    obsolete = loaded_obs
+                    obsolete = {os.path.normcase(k): v for k, v in loaded_obs.items()}
             except (OSError, ValueError):
                 obsolete = {}
         try:
             for child in sorted(root.iterdir()):
-                if not child.is_dir() or obsolete.get(child.name):
+                if not child.is_dir() or obsolete.get(os.path.normcase(child.name)):
                     continue
                 low = child.name.casefold()
                 for client, ext_id in VSIX_EXTENSION_IDS.items():
                     prefix = ext_id.casefold() + "-"
                     if low.startswith(prefix):
                         item = registry.get(ext_id.casefold(), {})
-                        if item.get("relativeLocation") and item["relativeLocation"] != child.name:
+                        if item.get("relativeLocation") and os.path.normcase(str(item["relativeLocation"])) != os.path.normcase(child.name):
                             continue
-                        ver = _read_pkg_json_version(child / "package.json") or child.name[len(prefix):]
+                        fallback = re.sub(r"-(?:(?:win32|linux|darwin|alpine)-(?:x64|ia32|arm64|armhf)|web|universal)$",
+                                          "", child.name[len(prefix):], flags=re.I)
+                        ver = _read_pkg_json_version(child / "package.json") or fallback
                         if item.get("version") and item["version"] != ver:
                             continue
                         meta = item.get("metadata")
                         target = meta.get("targetPlatform") if isinstance(meta, dict) else ""
-                        if not target or target in ("undefined", "universal"):
+                        if not isinstance(target, str) or not target or target in ("undefined", "universal"):
                             os_name = "win32" if os.name == "nt" else "linux"
                             arch = "arm64" if platform.machine().lower() in ("aarch64", "arm64") else "x64"
                             target = f"{os_name}-{arch}"
@@ -808,14 +858,12 @@ def _probe_codex_feature_stages(exe: str | None) -> dict[str, set[str]]:
         return {"deprecated": deprecated, "removed": removed}
     raw = _run_help_text(exe, ("features", "list"))
     for line in raw.splitlines():
-        parts = [p.strip() for p in line.split("\t")]
-        if len(parts) >= 3 and parts[1] in ("deprecated", "removed"):
-            name, stage = parts[0], parts[1]
-        else:
-            m = _CODEX_FEATURE_LINE_RE.match(line.strip())
-            if not m or m.group(2) not in ("deprecated", "removed"):
-                continue
-            name, stage = m.group(1), m.group(2)
+        m = _CODEX_FEATURE_LINE_RE.fullmatch(line.strip())
+        if not m:
+            continue
+        name, stage, _ = m.groups()
+        deprecated.discard(name)
+        removed.discard(name)
         if stage == "deprecated":
             deprecated.add(name)
         elif stage == "removed":
@@ -919,7 +967,9 @@ def audit_client_adaptation(
 
         missing_required: list[str] = []
         client_deprecated: list[dict[str, Any]] = []
-        if help_txt:
+        help_txt = help_txt.rstrip()
+        inspected = canon in help_overrides if help_overrides is not None else bool(cinfo.get("installed"))
+        if inspected:
             for alt_group in REQUIRED_CLI_FLAGS.get(canon, ()):
                 if not any(_help_has_token(help_txt, flag) for flag in alt_group):
                     missing_required.append(" / ".join(alt_group))
@@ -993,20 +1043,17 @@ def build_llm_recommendations(
     """基于 catalog 实机 CLI 动态子集核对、本机模型缓存与配置表（Schema v2）生成待用户审定的模型更新建议（零网页正则刮词、零跳过 profile 自证）。"""
     _ = offline
     matrix_models = catalog._profile_models_map(profile)
-    matrix_by_lower: dict[str, dict[str, Any]] = {}
-    known_slugs: set[str] = set()
-    for raw_k, m_cfg in matrix_models.items():
-        if not isinstance(m_cfg, dict):
-            continue
-        low_k = str(raw_k).strip().casefold()
-        if not low_k:
-            continue
-        matrix_by_lower[low_k] = m_cfg
-        known_slugs.add(low_k)
-        if m_cfg.get("served_version"):
-            known_slugs.add(str(m_cfg["served_version"]).strip().casefold())
-
+    matrix_by_lower = {k.casefold(): meta for k, meta in matrix_models.items()}
+    slugs_by_client: dict[str, set[str]] = {}
     for canon in catalog.CLIENTS:
+        known_slugs: set[str] = set()
+        slugs_by_client[canon] = known_slugs
+        for key, meta in matrix_by_lower.items():
+            if not catalog.model_supports_client(meta, canon):
+                continue
+            known_slugs.add(key)
+            if meta.get("served_version"):
+                known_slugs.add(str(meta["served_version"]).strip().casefold())
         c_rules = catalog._client_selection_rules(profile, canon)
         for bm in c_rules.get("builtin_models") or []:
             if isinstance(bm, dict):
@@ -1022,6 +1069,8 @@ def build_llm_recommendations(
         low = raw_slug.strip().casefold()
         if not low:
             return True
+        client = "agy" if canon_or_src == "antigravity" else canon_or_src
+        known_slugs = slugs_by_client.get(client, set())
         if low in known_slugs:
             return True
         fam = _normalize_family_slug(canon_or_src, low)
@@ -1163,36 +1212,40 @@ def _parse_token_count(raw: Any) -> int | None:
     if isinstance(raw, bool) or raw is None:
         return None
     if isinstance(raw, int):
-        return raw if raw > 0 else None
+        return raw if 0 < raw <= sys.float_info.max else None
     text = str(raw).strip().replace("_", "")
     if not text:
         return None
     m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kKmM])?", text)
     if not m:
         return None
-    val = float(m.group(1))
-    unit = (m.group(2) or "").lower()
-    if unit == "k":
-        val *= 1000
-    elif unit == "m":
-        val *= 1000000
-    out = int(val)
-    return out if out > 0 else None
+    whole, _, frac = m[1].partition(".")
+    digits = {"k": 3, "m": 6}.get((m[2] or "").lower(), 0)
+    try:
+        out = int(whole + frac[:digits].ljust(digits, "0"))
+    except ValueError:
+        return None
+    return out if 0 < out <= sys.float_info.max else None
 
 
 def _parse_compaction_buffer_ratio(raw: Any, context_window: int = 1050000) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
+        if not -sys.float_info.max <= raw <= sys.float_info.max:
+            return None
         if raw <= 0:
             return 0.0
-        return float(raw) if raw < 1.0 else (float(raw) / max(1, context_window))
+        if raw < 1.0:
+            return float(raw)
+        return 0.0 if context_window > sys.float_info.max else (float(raw) / max(1, float(context_window)))
     text = str(raw).strip()
     if not text:
         return None
     if text.endswith("%"):
         try:
-            return float(text[:-1].strip()) / 100.0
+            ratio = float(text[:-1].strip()) / 100.0
+            return ratio if math.isfinite(ratio) else None
         except ValueError:
             return None
     tok = _parse_token_count(text)
@@ -1251,6 +1304,7 @@ def _audit_claude_agent_config(
                     tuning[k] = v
     else:
         tuning = dict(card_tuning)
+        tuning.update({k: v for k, v in set_tuning.items() if v})
     if not tuning.get("settings_effort_level") and set_tuning.get("settings_effort_level"):
         tuning["settings_effort_level"] = set_tuning["settings_effort_level"]
 
@@ -1259,10 +1313,10 @@ def _audit_claude_agent_config(
     has_1m_tag = "[1m]" in claude_model.casefold()
     default_ctx = _client_default_window(profile, "claude", 1048576) if has_1m_tag else 200000
     claude_max_ctx = _parse_token_count(tuning.get("max_context_tokens")) or default_ctx
-    claude_rec_compact = int(claude_max_ctx * 0.75)
+    claude_rec_compact = claude_max_ctx * 3 // 4
     claude_compact = _parse_token_count(tuning.get("auto_compact_window"))
 
-    if claude_compact is not None and claude_compact > int(claude_max_ctx * 0.85):
+    if claude_compact is not None and claude_compact > claude_max_ctx * 85 // 100:
         warnings.append({
             "client": "claude",
             "code": "claude_auto_compact_headroom_low",
@@ -1416,6 +1470,8 @@ def _audit_codex_agent_config(
     codex_model = str(local_codex_cfg.get("model") or "").strip()
     native_codex = (profile.get("native_agent_profiles") or {}).get("codex") or {}
     codex_rec_ac = int(native_codex.get("auto_compact_token_limit") or 650000)
+    if type(codex_ctx) is int and codex_ctx > 0:
+        codex_rec_ac = min(codex_rec_ac, codex_ctx * 85 // 100)
 
     if local_codex_cfg.get("present") and isinstance(codex_ctx, int) and codex_ctx >= 500000:
         if codex_ac is None:
@@ -1425,7 +1481,7 @@ def _audit_codex_agent_config(
                 "detail": f"Codex 总窗口已设为 {codex_ctx}，但未配置 model_auto_compact_token_limit，默认要到约 95% 才触发压缩。",
                 "recommended": {"model_auto_compact_token_limit": codex_rec_ac},
             })
-        elif isinstance(codex_ac, int) and codex_ac > int(codex_ctx * 0.85):
+        elif isinstance(codex_ac, int) and codex_ac > codex_ctx * 85 // 100:
             warnings.append({
                 "client": "codex",
                 "code": "codex_auto_compact_headroom_low",
@@ -1748,16 +1804,19 @@ def _audit_opencode_agent_config(
     provs = oc_cfg.get("providers") if isinstance(oc_cfg.get("providers"), dict) else {}
     oai_models = ((provs.get("openai") or {}).get("models") or {}) if isinstance(provs.get("openai"), dict) else {}
     capped_openai_models: list[str] = []
-    first_custom_ctx: int | None = None
+    provider, _, model = str(oc_cfg.get("model") or "").partition("/")
+    selected = provs.get(provider) or provs.get(provider.lower())
+    models = selected.get("models") if isinstance(selected, dict) else None
+    entry = models.get(model) if isinstance(models, dict) else None
+    limit = entry.get("limit") if isinstance(entry, dict) else None
+    context = limit.get("context") if isinstance(limit, dict) else None
     if isinstance(oai_models, dict):
-        for m_name, m_entry in oai_models.items():
+        for m_name, m_entry in sorted(oai_models.items()):
             if not isinstance(m_entry, dict):
                 continue
             m_lim = m_entry.get("limit") if isinstance(m_entry.get("limit"), dict) else {}
             m_ctx = m_lim.get("context") if type(m_lim.get("context")) is int else None
             m_in = m_lim.get("input") if type(m_lim.get("input")) is int else None
-            if first_custom_ctx is None and isinstance(m_ctx, int) and m_ctx > 0:
-                first_custom_ctx = m_ctx
             if (isinstance(m_ctx, int) and m_ctx <= 272000) or (isinstance(m_in, int) and m_in <= 272000):
                 capped_openai_models.append(str(m_name))
     cap_272k_lifted = bool(cap_plugin_disabled and not capped_openai_models)
@@ -1765,7 +1824,7 @@ def _audit_opencode_agent_config(
     comp = oc_cfg.get("compaction") if isinstance(oc_cfg.get("compaction"), dict) else {}
     comp_auto = comp.get("auto")
     comp_buf = comp.get("buffer")
-    buf_ratio = _parse_compaction_buffer_ratio(comp_buf, first_custom_ctx or 1050000)
+    buf_ratio = _parse_compaction_buffer_ratio(comp_buf, context if type(context) is int and context > 0 else 1050000)
 
     if oc_present or oc_installed:
         if not cap_272k_lifted:
@@ -1945,14 +2004,34 @@ def _scan_wsl_peer(repo: Path, *, app: str, runtime_only: bool, no_zotero: bool)
         envs = parsed.get("environments")
         if isinstance(envs, list) and envs and isinstance(envs[0], dict):
             env0 = dict(envs[0])
-            env0["upgrade_audit_summary"] = (parsed.get("upgrade_audit") or {}).get("summary")
-            peer_adapt = parsed.get("adaptation_audit") if isinstance(parsed.get("adaptation_audit"), dict) else {}
-            env0["adaptation_ok"] = peer_adapt.get("ok") is True
-            env0["breaking_flag_changes"] = peer_adapt.get("breaking_flag_changes") or []
-            env0["deprecated_flag_signals"] = peer_adapt.get("deprecated_flag_signals") or []
-            env0["new_capability_signals"] = peer_adapt.get("new_capability_signals") or []
-            peer_agent_cfg = parsed.get("agent_config_audit") if isinstance(parsed.get("agent_config_audit"), dict) else {}
-            env0["agent_config_warnings"] = peer_agent_cfg.get("warnings") or []
+            audit = parsed.get("upgrade_audit", {})
+            if env0.get("system") != "wsl" or env0.get("ok") is not True or not isinstance(audit, dict):
+                raise ValueError("wsl_environment")
+            for key in ("clients", "extensions", "desktop_apps", "codex_config"):
+                if not isinstance(env0.get(key, {}), dict):
+                    raise ValueError(key)
+            for info in env0.get("clients", {}).values():
+                if not isinstance(info, dict):
+                    raise ValueError("wsl_client")
+                copies = info.get("cli_installations", [])
+                if not isinstance(copies, list) or any(
+                    not isinstance(c, dict) or not isinstance(c.get("version"), str) for c in copies
+                ):
+                    raise ValueError("wsl_cli")
+            for rows in env0.get("extensions", {}).values():
+                if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+                    raise ValueError("wsl_extensions")
+            env0["upgrade_audit_summary"] = audit.get("summary")
+            peer = parsed.get("adaptation_audit", {})
+            agent = parsed.get("agent_config_audit", {})
+            if not isinstance(peer, dict) or not isinstance(agent, dict):
+                raise ValueError("wsl_audit")
+            env0["adaptation_ok"] = peer.get("ok") is True
+            for key in ("breaking_flag_changes", "deprecated_flag_signals", "new_capability_signals"):
+                if not isinstance(peer.get(key, []), list):
+                    raise ValueError(key)
+                env0[key] = peer.get(key, [])
+            env0["agent_config_warnings"] = agent.get("warnings") or []
             return env0
         return {"system": "wsl", "ok": False, "adaptation_ok": False, "error": "wsl_missing_environments"}
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -2132,7 +2211,7 @@ def full_scan(
         repo,
         fleet,
         profile,
-        help_overrides=None if probe_cli_help else {c: "" for c in ("agy", "codex", "claude", "dsh", "opencode")},
+        help_overrides=None if probe_cli_help else {},
     )
     llm_rec = build_llm_recommendations(fleet, profile, offline=offline)
 

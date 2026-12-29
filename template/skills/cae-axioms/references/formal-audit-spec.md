@@ -16,6 +16,7 @@
    - 仅允许无属性修饰的 `def`、`theorem`、`namespace`、`section`、`end` 与不带重命名的 `open`。
 3. **原生解析器语法扫描与禁用构造拦截（`I8`, `I9`）**：
    - 调用编译器生成 `.olean` 之前，`KernelMetaAudit` 先调用 `Lean.Parser.parseHeader` 与 `Lean.Parser.parseCommand` 扫描完整 `Syntax` 语法树与错误位置词元，精确识别嵌套块注释 `/- ... /- ... -/ ... -/`。
+   - 每份源码在导入头之后最多允许 4,096 条命令，逐条先检查禁用语法再计数；未命中禁用语法且超过预算时返回 `COMMAND_BUDGET_EXCEEDED`，解析器须读到终止标记并确认输入耗尽，未消费的尾部输入按 `PARSE_ERROR` 拒绝。
    - 检出下列任意构造时立即拒绝并返回对应错误码：
      - `#eval`、`#check`、`#print`、`#reduce`：`FORBIDDEN_COMMAND_EVAL`；
      - `macro`、`macro_rules`、`syntax`、`notation`、`infix`、`prefix`、`postfix`、`elab`：`FORBIDDEN_COMMAND_MACRO`；
@@ -38,16 +39,18 @@
 2. **允许的字段构造（`I2`）**：
    - 顶层未解释抽象载体 `X : Sort (succ ℓ)`；
    - 零元命题槽 `P : Prop`；
-   - 元数 $k \ge 1$ 的关系谓词槽 `R : A₁ → ... → Aₖ → Prop`（每个参数域 $A_j$ 须为合法数据类型）；
+   - 元数 $1 \le k \le 63$ 的关系谓词槽 `R : A₁ → ... → Aₖ → Prop`。各参数须显式给出，参数域须为合法数据类型，后续类型不得依赖前面的参数值。`peelRelationTelescope` 最多检查 64 轮，其中一轮须识别终点 `Prop`。
    - 数据类型：前序已声明载体引用 `X_i`、`Nat`、`Int`、`Bool`、`Prod T₁ T₂`、`List D`、`Option D` 及非依赖数据函数 `T₁ → T₂`。
 3. **非退化模型约束 `ND(c)` 的自动生成规则（`I4`）**：
    - 按 `Ctx` 字段声明顺序依次扫描（仅跳过已锁定配置 `exempt_nd_fields` 显式豁免并在回执中公开列明的字段）：
      - 每个抽象载体 `X : Sort (succ ℓ)` 生成至少含两个相异元素的子句：`∃ (a : c.X), ∃ (b : c.X), a ≠ b`；
-     - 每个元数 $k \ge 1$ 的关系谓词 `R` 生成正负双向可满足子句：`(∃ x₁ ... xₖ, c.R x₁ ... xₖ) ∧ (∃ y₁ ... yₖ, ¬ c.R y₁ ... yₖ)`（排除恒真全关系与恒假空关系）；
+     - 每个元数 $1 \le k \le 63$ 的关系谓词 `R` 生成正负双向可满足子句：`(∃ x₁ ... xₖ, c.R x₁ ... xₖ) ∧ (∃ y₁ ... yₖ, ¬ c.R y₁ ... yₖ)`（排除恒真全关系与恒假空关系）；
      - 零元 `Prop` 与固定数据类型字段不额外生成子句。
    - 子句列表为空时 `ND(c) := True`；非空列表 `[C₁, ..., Cₙ]` 按右结合 `And` 折叠为 `C₁ ∧ C₂ ∧ ... ∧ Cₙ`。存在性槽位构造期望签名时将 `ND(c)` 作为首项，与后续合取项按右结合拼合为 `ND(c) ∧ Rest(c)`。
 
 ## 三、标准验证槽位与内核签名独立复核（`I5`, `I6`）
+
+新增常量的名称、类型或定义体显式引用编译器信任公理 `Lean.ofReduceBool` 或 `Lean.trustCompiler` 时，核验器返回 `FORBIDDEN_EXTRA_AXIOM`。对每个新增常量，`Lean.collectAxioms` 求出的传递公理闭包还必须是 `{propext, Classical.choice, Quot.sound}` 的子集。
 
 编译通过后，`KernelMetaAudit` 在 `trustLevel = 0` 纯净初始环境上调用 `Lean.Kernel.Environment.replay` 重放全部新增常量并核查经典公理闭包（`I5`），随后固定 `Ctx` 宇宙参数独立构造期望定理签名 `<ExpectedType>`，对 `Claim` 命名空间内每个**已声明**的标准槽位向内核提交包装声明 `__audit_<slot> : <ExpectedType> := @Claim.<slot>`（`I6`）。任何已声明槽位签名不匹配均拒绝通过（缺少关系双向非退化返 `INVALID_SLOT_ND_RELATION`，缺少载体二元非退化返 `INVALID_SLOT_ND_CARRIER`，其余签名不符返 `INVALID_SLOT_SIGNATURE`）：
 
@@ -68,10 +71,13 @@
 
 ## 四、命题诊断状态（`claim_status`）与补充前提评估状态（`delta_status`）（`I7`, `I10`, `I11`）
 
-### 1. 逻辑导出关系与 `T0` 有界展开语法预筛（`I10`）
+### 1. 逻辑导出关系与 `T0` 有界展开语法预检（`I10`）
 
 - **模型导出关系（对应回执 `derived_closure` 精确布尔定义）**：正向模型闭包 $M^+ := \text{model\_pos} \lor (\text{cond\_proof} \land \text{delta\_t2})$；反例模型闭包 $M^- := \text{model\_neg} \lor (\exists i,\ \text{delta\_t1\_}i)$；非退化相容闭包 $L := \text{consistent} \lor M^+ \lor M^- \lor \text{delta\_t2} \lor \text{delta\_t3}$（注：`delta_t3` 的期望签名在一阶逻辑上蕴涵存在满足 $\text{ND}(c) \land \text{Gamma}(c) \land \text{phi}(c)$ 的模型，已在 `0a` 矛盾警报与相容闭包 $L$ 中直接计入，但未单独计入 $M^+$ 布尔位；仅提交 `delta_t3` 而无 `model_pos` 或 `cond_proof ∧ delta_t2` 时若需判定 `INDEPENDENT` 或 `NOT_REFUTED`，须一并显式声明 `model_pos`）。
-- **`T0` 预筛规则（`I10`）**：对 `Claim.delta` 执行最多 64 轮有界常量定义展开（语法树节点上限 `10,000`），要求展开过程及展开结果均不直接或间接引用 `Gamma`（或 `Γ`）与目标命题 `phi`，展开终点仅含 `Init` 标准库常量与 `Ctx` 结构体投影，且不与恒假谓词 `fun _ => False` 定义等价。
+- **`T0` 语法预检（`I10`）**。核验器检查 `Claim.delta` 引用的辅助定义，包括定义类型与定义体的传递依赖，最多检查 512 个不同的辅助定义。展开最多 64 轮，表达式节点数上限为 10,000。检查和展开期间均不得直接或间接引用 `Gamma`、`Γ` 或目标命题。展开终点仅允许 `Init` 常量、`Ctx`、构造子 `Ctx.mk`、消去器 `Ctx.rec`、`Ctx.casesOn`、`Ctx.recOn` 和 `Ctx` 字段投影。原定义与展开式均不得与恒假谓词 `fun _ => False` 定义等价。
+- **合取拆分与逐项见证**。核验器将展开后的 `Claim.delta` 应用于局部变量 `c`，在每个节点用 `whnf` 求弱头范式。若结果为 `And`，按左、右子树的顺序递归拆分，否则保留该子句。拆分共享初始值为 512 的预算，耗尽时报告 `DELTA_EXPANSION_BOUND_EXCEEDED`。因此辅助定义中的合取仍按拆分后的 $m$ 项编号，不能用删除整组的单个反例替代 $m$ 个逐项见证。
+
+回归套件含 23 组夹具。命令超限用例 `atk_17_cmd_cap_overflow` 检查解析是否覆盖文件末尾。用例 `atk_18_bundled_delta_def` 把三个合取项写在同一个辅助定义内，所提交见证的签名未保留其余子句，预期拒绝码为 `INVALID_SLOT_SIGNATURE`。
 
 ### 2. 命题诊断状态 `claim_status`（按矛盾阻断优先序 `0a` → `6` 裁定，`I7`）
 
@@ -90,15 +96,15 @@
 
 当 `Claim.lean` 声明了 `Claim.delta` 且 `claim_status` 不属于 `KERNEL_ALARM`、`LOCK_BROKEN`、`PREMISES_INCONSISTENT` 时并列输出（未声明 `Claim.delta` 时为 `null`）：
 
-- `REJECTED`：`T0` 预筛未通过，或未提供有效的 `cond_proof`；
+- `REJECTED`：`T0` 预检未通过，或未提供有效的 `cond_proof`；
 - `STRICT_SUFFICIENT`：`T0`、`cond_proof`、全部 `delta_t1_1..m`、`delta_t2` 与 `delta_t3` 均通过验证；
 - `EQUIVALENT_MOD_GAMMA`：`T0`、`cond_proof`、全部 `delta_t1_1..m`、`delta_t2` 与 `delta_nec` 均通过验证；
 - `UNWITNESSED`：通过 `T0` 与 `cond_proof`，但未同时齐备全部 `delta_t1_1..m`、`delta_t2` 以及 `delta_t3` 或 `delta_nec` 之一；回执强制输出 `echoed_definitions.delta_expanded` 展开式，须人工逐项核查是否存在将目标命题同义改写或拼接无关冗余假设的情形。
 
 ## 五、十三项核验不变量汇总（`I1`–`I13`）、标识符匿名化与五文件锁定摘要
 
-1. **`I1`–`I11` 内核与协议不变量**：依次对应双文件导入隔离（`I1`）、`Ctx` 字段类型限制（`I2`）、禁隐式类型类与 `Sort 0` 证明字段（`I3`）、自动生成非退化模型约束 `ND(c)`（`I4`）、独立临时目录源码重编与 `Kernel.Environment.replay` 及三大经典公理闭包校验（`I5`）、核验器独立构造期望签名提交 `addDeclCore` 复核（`I6`）、矛盾阻断优先序与 `KERNEL_ALARM` 判定（`I7`）、Lean 原生解析器全语法树扫描（`I8`）、拦截元编程与编译器属性修饰（`I9`）、`Claim.delta` 64 轮有界展开 `T0` 预筛（`I10`）以及补充前提四级评估 `delta_status`（`I11`）。
-2. **`I12`（语法树级用户标识符一对一匿名化）**：`anonymize` 基于 Lean 修饰期 `InfoTree` 与语法绑定位置，将 `Ctx` 字段及非协议用户自定义标识符一对一重命名为 `Z_001, Z_002, ...`，保持 `Init` 标准库常量（如 `Nat`、`Bool`、`Option`、`Prod`）与局部绑定变量遮蔽语义不变，并在独立临时沙盒重新编译后校验常量替换映射下的 `Expr.eqv` 与 `Meta.isDefEq` 逻辑等价。
+1. **`I1`–`I11` 内核与协议不变量**：依次对应双文件导入隔离（`I1`）、`Ctx` 字段类型限制（`I2`）、禁隐式类型类与 `Sort 0` 证明字段（`I3`）、自动生成非退化模型约束 `ND(c)`（`I4`）、独立临时目录源码重编与 `Kernel.Environment.replay` 及三大经典公理闭包校验（`I5`）、核验器独立构造期望签名提交 `addDeclCore` 复核（`I6`）、矛盾阻断优先序与 `KERNEL_ALARM` 判定（`I7`）、Lean 原生解析器全语法树扫描（`I8`）、拦截元编程与编译器属性修饰（`I9`）、`Claim.delta` 最多 64 轮有界展开 `T0` 预检（`I10`）以及补充前提四级评估 `delta_status`（`I11`）。
+2. **`I12` 标识符匿名化**。`anonymize` 依据 Lean 的 `InfoTree` 与语法绑定位置，一一重命名 `Ctx` 字段和非协议用户声明。`Init` 常量、`Ctx`、`Gamma` 或 `Γ`、目标命题名及 `Claim` 保留槽位名保持不变。重编译后，核验器按常量映射核对受检定义的类型与定义体、定理的类型。每项比较通过 `Expr.eqv` 或 `Meta.isDefEq` 即可，常规匿名化不逐项比较诊断状态。
 3. **`I13`（工作区外五文件安全散列算法 SHA-256 锁定摘要）**：`lock-project` 首行强制校验 `sys.stdin.isatty() and sys.stdout.isatty()`（非交互子进程调用立即返回退出码 `2`，不直接打开终端设备），在真实交互终端（Teletypewriter，简称 TTY）经 8 位随机挑战码确认后，向工作区外 `<state_dir>/axiom_locks/<workspace_id>.json`（支持 `UGUARD_AXIOM_STATE_DIR` 覆盖）写入 `.cae/project_axioms.lean`、`.cae/axiom_lock.json`、`KernelMetaAudit.lean`、`meta_audit.py` 与 `lean` 可执行文件共五项 SHA-256 摘要。课题基准文件 `.cae/project_anchors.md` 不纳入公理锁定摘要计算，日常更新基准文件不会导致 `LOCK_BROKEN`。
 
 ## 六、经 Lean 4.36.0 实机编译核验的中性二元关系完整示例

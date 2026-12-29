@@ -17,7 +17,7 @@
       "aliases": ["codex"],
       "binaries": ["codex"],
       "transport": "jsonl",
-      "live_models_subcommand": null,
+      "live_models_subcommand": ["debug", "models"],
       "default_net_window_tokens": 272000,
       "expanded_net_window_tokens": 872000,
       "hook_protocol": "hooks_json_lifecycle"
@@ -77,43 +77,23 @@
       "auto_selectable": false,
       "supported_efforts": ["low", "medium", "high", "xhigh"]
     },
-    "gpt-6.3-astra": {
-      "clients": ["codex", "opencode"],
-      "effective_net_window_tokens": 272000,
-      "expanded_net_window_tokens": 872000,
-      "opencode_net_window_tokens": 922000,
-      "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
-    },
-    "gpt-6.2-astra": {
-      "clients": ["codex", "opencode"],
-      "effective_net_window_tokens": 272000,
-      "expanded_net_window_tokens": 872000,
-      "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
-    },
-    "gpt-6.2-sol": {
-      "clients": ["codex", "opencode"],
-      "effective_net_window_tokens": 500000,
-      "expanded_net_window_tokens": 872000,
-      "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
-    },
-    "gpt-6.1-sol": {
-      "clients": ["codex", "opencode"],
-      "effective_net_window_tokens": 500000,
-      "expanded_net_window_tokens": 872000,
-      "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
-    },
-    "gpt-6.1-terra": {
-      "clients": ["codex", "opencode"],
-      "effective_net_window_tokens": 500000,
-      "expanded_net_window_tokens": 872000,
-      "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
-    },
-    "gpt-6-luna": {
-      "clients": ["codex", "opencode"],
-      "effective_net_window_tokens": 272000,
-      "lightweight": true,
-      "supported_efforts": ["low", "medium", "high", "xhigh", "max"]
-    },
+    "gemini-pro-orchestrator-neon": {"clients": ["agy"], "effective_net_window_tokens": 512000, "auto_selectable": false},
+    "gemini-pro-orchestrator": {"clients": ["agy"], "effective_net_window_tokens": 512000, "auto_selectable": false},
+    "claude-opus-5-5-low": {"clients": ["agy"], "effective_net_window_tokens": 200000, "auto_selectable": false, "supported_efforts": ["low"]},
+    "claude-opus-5-5-medium": {"clients": ["agy"], "effective_net_window_tokens": 200000, "auto_selectable": false, "supported_efforts": ["medium"]},
+    "claude-opus-5-5-high": {"clients": ["agy"], "effective_net_window_tokens": 200000, "auto_selectable": false, "supported_efforts": ["high"]},
+    "claude-sonnet-5-5-low": {"clients": ["agy"], "effective_net_window_tokens": 200000, "auto_selectable": false, "supported_efforts": ["low"]},
+    "claude-sonnet-5-5-medium": {"clients": ["agy"], "effective_net_window_tokens": 200000, "auto_selectable": false, "supported_efforts": ["medium"]},
+    "claude-sonnet-5-5-high": {"clients": ["agy"], "effective_net_window_tokens": 200000, "auto_selectable": false, "supported_efforts": ["high"]},
+    "gpt-6.3-astra": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 272000, "expanded_net_window_tokens": 872000, "opencode_net_window_tokens": 922000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+    "gpt-6.2-astra": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 272000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6.2-sol": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 500000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6.1-sol": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 500000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6.1-terra": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 500000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6-astra": {"clients": ["codex"], "effective_net_window_tokens": 272000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6-sol": {"clients": ["codex"], "effective_net_window_tokens": 272000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6-luna": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 272000, "lightweight": true, "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "expanded_net_window_tokens": 872000},
+    "gpt-5.6-luna": {"clients": ["codex"], "effective_net_window_tokens": 272000, "lightweight": true, "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "expanded_net_window_tokens": 872000},
     "deepseek-flash": {
       "clients": ["dsh", "claude", "opencode"],
       "served_version": "DeepSeek-V4.1-Flash-1214",
