@@ -7,6 +7,7 @@ import base64
 from collections import Counter, defaultdict
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -544,6 +545,7 @@ def recover_index_state(
     pub_intent = sanitize.safe_path(safe_state / store._PUBLISH_INTENT_NAME)
     fs_intent = core.win_fs_path(pub_intent)
     exp_lib = str((cfg or {}).get("library") or "")
+    store._heal_index_hardlink_partners(safe_state, expected_library=exp_lib, clean_orphan_init=True)
 
     try:
         store._reject_if_wal_state(index)
@@ -628,19 +630,32 @@ def recover_index_state(
             raise sqlite3.DatabaseError("hot_journal_not_cleared")
 
 
+def _estimate_local_archive_bytes(state: Path, doc_ids) -> int:
+    archive_root = sanitize.safe_path(state / "archive")
+    total = 0
+    for did in doc_ids:
+        with contextlib.suppress(OSError, ValueError):
+            p = sanitize.safe_path(archive_root / did)
+            if p.is_relative_to(archive_root):
+                total += store.regular(p).st_size
+    return total
+
+
 def _estimate_cloud_payload_bytes(
     cfg: dict,
     root: Path,
     *,
+    state: Path | None = None,
     existing_conn: sqlite3.Connection | None = None,
 ) -> int:
-    """流式统计云盘待写入或全量重建涉及的 Markdown 字节规模，不把全文加载至内存。"""
+    """流式统计云盘及待合并本机归档涉及的 Markdown 字节规模，不把全文加载至内存。"""
     known_sigs: dict[str, str] = {}
     if existing_conn is not None:
         known_sigs = {
             p: sig for p, sig in existing_conn.execute("SELECT path, signature FROM docs")
         }
     total_bytes = 0
+    cloud_sizes: dict[str, int] = {}
     for name in store._sources(cfg):
         try:
             ledger = store.load_ledger(cfg, name)
@@ -651,6 +666,7 @@ def _estimate_cloud_payload_bytes(
                 st = store.regular(root / rel, cloud=True)
             except (OSError, ValueError):
                 continue
+            cloud_sizes[rel] = max(cloud_sizes.get(rel, 0), st.st_size)
             if existing_conn is not None:
                 sig = sanitize.digest(
                     json.dumps(row, sort_keys=True),
@@ -666,6 +682,36 @@ def _estimate_cloud_payload_bytes(
                     old = existing_conn.execute("SELECT LENGTH(CAST(body AS BLOB)) FROM docs WHERE path=?", (rel,)).fetchone()
                     total_bytes += old[0]
             total_bytes += st.st_size
+    if state is not None:
+        with contextlib.suppress(OSError, ValueError):
+            local_map = store.load_local_docs(state)
+            archive_root = sanitize.safe_path(state / "archive")
+            if existing_conn is None:
+                for did in local_map:
+                    with contextlib.suppress(OSError, ValueError):
+                        p = sanitize.safe_path(archive_root / did)
+                        if p.is_relative_to(archive_root):
+                            lsz = store.regular(p).st_size
+                            if did not in cloud_sizes:
+                                total_bytes += lsz
+                            elif lsz > cloud_sizes[did]:
+                                total_bytes += lsz - cloud_sizes[did]
+            else:
+                wm = store.load_watermarks(state)
+                dirty_ids = wm["dirty_doc_ids"] or (
+                    list(local_map) if wm["index_gen"] < wm["capture_gen"] else []
+                )
+                for did in dirty_ids:
+                    with contextlib.suppress(OSError, ValueError):
+                        p = sanitize.safe_path(archive_root / did)
+                        if p.is_relative_to(archive_root):
+                            total_bytes += store.regular(p).st_size
+                        if did in known_sigs:
+                            old = existing_conn.execute(
+                                "SELECT LENGTH(CAST(body AS BLOB)) FROM docs WHERE path=?", (did,)
+                            ).fetchone()
+                            if old:
+                                total_bytes += int(old[0] or 0)
     if existing_conn is not None:
         has_meta = bool(
             existing_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_meta'").fetchone()
@@ -679,7 +725,7 @@ def _estimate_cloud_payload_bytes(
 
 
 def ensure_state_layout(state: Path) -> None:
-    """确保本机状态目录五项核心受审结构（pending/、archive/、excluded_seen.json、watermarks.json、index/history.db）就绪。"""
+    """确保本机状态目录五项核心受审结构（`pending/`、`archive/`、`excluded_seen.json`、`watermarks.json`、`index/history.db`）就绪。"""
     safe_state = sanitize.safe_path(state)
     for sub in ("pending", "archive", "state", "index"):
         dpath = sanitize.safe_path(safe_state / sub)
@@ -742,14 +788,31 @@ def reindex(
         # 即使云盘离线，先排空本机已采集的 dirty_doc_ids，再按离线状态报告云端未同步
         store.drain_dirty_index_docs(state, cfg)
         raise OSError("offline")
+    def check_space(size: int, *, rebuild: bool) -> None:
+        store.check_storage_budget(
+            state, cfg, side=side, required_bytes=size, is_rebuild=rebuild,
+            scheduled=scheduled, warnings_out=warnings_out,
+        )
+
     if not cloud_configured:
         recover_index_state(state, cfg, issues, side=side, scheduled=scheduled, strict_staging=True)
         local_map = store.load_local_docs(state)
         wm = store.load_watermarks(state)
+        if wm["dirty_doc_ids"]:
+            cleaned_dirty, _, dirty_removed = store._reconcile_dirty_docs(
+                state, local_map, wm["dirty_doc_ids"], persist=True
+            )
+            if dirty_removed:
+                eff_cap = wm["index_gen"] if (not cleaned_dirty and not local_map) else wm["capture_gen"]
+                wm = store.save_watermarks(state, eff_cap, wm["index_gen"], cleaned_dirty)
         store._require_local_coverage(local_map, wm)
         all_ids = list(local_map)
+        local_bytes = _estimate_local_archive_bytes(state, all_ids)
         original = _index_identity(index) if os.path.lexists(fs_index) else None
+        existing_size = original[2] if original is not None else 0
         if force or original is None:
+            reb_budget = max((5 * existing_size + 1) // 2, _growth_budget_bytes(local_bytes))
+            check_space(reb_budget, rebuild=True)
             staging_dir = _recover_or_prepare_staging(state, cfg, prepare=True)
             new_db = staging_dir / "index.sqlite3"
             core.write_new_bytes(new_db, b"", dir_mode=0o700)
@@ -760,17 +823,20 @@ def reindex(
                 con.execute("PRAGMA journal_mode=DELETE")
                 con.execute("PRAGMA synchronous=FULL")
                 con.execute("PRAGMA temp_store=MEMORY")
+                _cap_page_growth(con, reb_budget)
                 store._new_database(con)
                 have_fts = bool(con.execute("SELECT 1 FROM sqlite_master WHERE name='words'").fetchone())
                 for did, rec in local_map.items():
                     store._upsert_doc_into_conn(con, did, rec, store._local_body(state, did, rec), have_fts=have_fts)
                 count = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+                check_space(_INDEX_CONTROL_BYTES, rebuild=True)
                 con.commit()
                 if con.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                     raise sqlite3.DatabaseError("staged_index_corrupt")
                 staged = _index_identity(new_db)
             finally:
                 con.close()
+            check_space(_INDEX_CONTROL_BYTES, rebuild=True)
             _, verified = store._validate_managed_slot_dir(
                 state, store._STAGING_DIR_NAME, _STAGING_ALLOWED_MEMBERS, "cae-history-reindex",
                 "unsafe_staging", expected_library=str(cfg.get("library") or ""),
@@ -781,6 +847,8 @@ def reindex(
             del verified.members["index.sqlite3"]
             _clear_verified_slot_dir(staging_dir, verified, "unsafe_staging", remove_dir=True)
         else:
+            growth = _growth_budget_bytes(local_bytes)
+            check_space(growth + (5 * existing_size + 3) // 4, rebuild=False)
             batch = store._load_records_for_doc_ids(state, all_ids)
             store.upsert_index_single_or_batch(state, batch)
             with contextlib.closing(store._open_readonly(index)) as ro_db:
@@ -791,10 +859,6 @@ def reindex(
     recover_index_state(state, cfg, issues, side=side, scheduled=scheduled, strict_staging=True)
     root = sanitize.safe_path(Path(cfg["dest"]) / store.LIBRARY)
     original = _index_identity(index) if os.path.lexists(fs_index) else None
-
-    def check_space(size: int, *, rebuild: bool) -> None:
-        store.check_storage_budget(state, cfg, side=side, required_bytes=size, is_rebuild=rebuild,
-                             scheduled=scheduled, warnings_out=warnings_out)
 
     wm_before = store.load_watermarks(state)
     has_dirty_local = bool(wm_before["dirty_doc_ids"]) or wm_before["index_gen"] < wm_before["capture_gen"]
@@ -815,7 +879,7 @@ def reindex(
                         doc_cnt = before.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
                         issues.extend(local_issues)
                         return doc_cnt, *progress
-                delta_bytes = _estimate_cloud_payload_bytes(cfg, root, existing_conn=before)
+                delta_bytes = _estimate_cloud_payload_bytes(cfg, root, state=state, existing_conn=before)
         finally:
             before.close()
 
@@ -864,7 +928,7 @@ def reindex(
             _finish_local_replay(state, wm_before)
         return count, generations, document_counts, document_bytes
 
-    cloud_bytes = _estimate_cloud_payload_bytes(cfg, root, existing_conn=None)
+    cloud_bytes = _estimate_cloud_payload_bytes(cfg, root, state=state, existing_conn=None)
     reb_budget = max((5 * existing_size + 1) // 2, _growth_budget_bytes(cloud_bytes))
     check_space(reb_budget, rebuild=True)
 
@@ -985,20 +1049,40 @@ def reindex(
     return count, generations, document_counts, document_bytes
 
 
+def validate_search_args(args) -> None:
+    query_str = getattr(args, "query", None)
+    limit = getattr(args, "limit", 20)
+    if (
+        not isinstance(query_str, str)
+        or not query_str.strip()
+        or "\x00" in query_str
+        or type(limit) is not int
+        or not (1 <= limit <= 500)
+    ):
+        raise ValueError("invalid_query")
+    since_val = getattr(args, "since", "") or ""
+    until_val = getattr(args, "until", "") or ""
+    for value in (since_val, until_val):
+        if value:
+            if not isinstance(value, str):
+                raise ValueError("invalid_dates")
+            try:
+                if dt.date.fromisoformat(value).isoformat() != value:
+                    raise ValueError("invalid_dates")
+            except ValueError as exc:
+                raise ValueError("invalid_dates") from exc
+    if since_val and until_val and until_val < since_val:
+        raise ValueError("invalid_dates")
+
+
 def search(state, args):
+    validate_search_args(args)
     index = store.resolve_readonly_index_path(state)
     fs_index = core.win_fs_path(index)
-    if not args.query.strip() or "\x00" in args.query or not 1 <= args.limit <= 500:
-        raise ValueError("invalid_query")
     if not os.path.lexists(fs_index):
         if store._has_index_sidecar(index):
             raise sqlite3.DatabaseError("orphan_index_sidecar")
         return []
-    for value in (args.since, args.until):
-        if value and dt.date.fromisoformat(value).isoformat() != value:
-            raise ValueError("invalid_dates")
-    if args.since and args.until and args.until < args.since:
-        raise ValueError("invalid_dates")
     conn = store._open_readonly(index)
     try:
         clauses = ["instr(lower(body),lower(?))>0"]
@@ -1088,16 +1172,138 @@ def parse_since_window(after_raw: str | None, until_raw: str | None = None) -> t
     return after_dt, until_dt
 
 
-def _encode_since_cursor(activity_dt: dt.datetime, latest_path: str, filter_fp: str) -> str:
+def _compute_since_snapshot_fp(conn: sqlite3.Connection) -> str:
+    h = hashlib.sha256(b"since-snap-v3\0")
+    docs_cols = {r[1] for r in conn.execute('PRAGMA table_info("docs")')}
+    has_sig_col = "signature" in docs_cols
+    has_meta = bool(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_meta'").fetchone()
+    )
+    has_lkey_col = False
+    has_cwd_col = False
+    has_parent_col = False
+    if has_meta:
+        meta_cols = {r[1] for r in conn.execute('PRAGMA table_info("doc_meta")')}
+        has_lkey_col = "logical_key" in meta_cols
+        has_cwd_col = "cwd_prefixes" in meta_cols
+        has_parent_col = "parent_key" in meta_cols
+    if has_meta:
+        sig_sel = "d.signature" if has_sig_col else "''"
+        lkey_sel = ",m.logical_key" if has_lkey_col else ",NULL"
+        cwd_sel = ",m.cwd_prefixes" if has_cwd_col else ",NULL"
+        parent_sel = ",m.parent_key" if has_parent_col else ",NULL"
+        sql = (
+            f"SELECT d.rowid,d.path,d.project,d.device,d.client,d.revision,d.stamp,{sig_sel},d.body,"
+            f"m.path IS NOT NULL,m.user_turns,m.is_subagent_no_user,m.turn_stamps{lkey_sel}{cwd_sel}{parent_sel} "
+            "FROM docs d LEFT JOIN doc_meta m ON d.path=m.path"
+        )
+    else:
+        sig_sel = "signature" if has_sig_col else "''"
+        sql = (
+            f"SELECT rowid,path,project,device,client,revision,stamp,{sig_sel},body,"
+            "0,NULL,NULL,NULL,NULL,NULL,NULL FROM docs"
+        )
+    dt_min = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    staged_rows: list[tuple[tuple[int, dt.datetime, str, int], tuple]] = []
+    for raw_row in conn.execute(sql):
+        rowid, rel_path, _proj, _dev, _client, _rev, stamp, _sig, body, m_present, _m_ut, _m_sub, m_stamps = raw_row[:13]
+        p_str = str(rel_path or "")
+        body_s = str(body or "")
+        doc_dt, _ = sanitize._parse_record_timestamp(str(stamp or ""))
+        dts: list[dt.datetime] = [doc_dt] if doc_dt is not None else []
+        if has_meta and m_present and m_stamps is not None:
+            if not isinstance(m_stamps, str):
+                raise sqlite3.DatabaseError("corrupt_index_meta")
+            try:
+                parsed_st = json.loads(m_stamps)
+            except (ValueError, RecursionError) as exc:
+                raise sqlite3.DatabaseError("corrupt_index_meta") from exc
+            if not isinstance(parsed_st, list):
+                raise sqlite3.DatabaseError("corrupt_index_meta")
+            for it in parsed_st:
+                if isinstance(it, list) and it and isinstance(it[0], str) and it[0]:
+                    tdt, _ = sanitize._parse_record_timestamp(it[0])
+                    if tdt is not None:
+                        dts.append(tdt)
+        else:
+            for turn in sanitize._parse_session_turns(body_s, include_text=False):
+                if turn["dt"] is not None:
+                    dts.append(turn["dt"])
+        max_dt = max(dts) if dts else None
+        sort_key = (1 if max_dt is not None else 0, max_dt or dt_min, p_str, int(rowid or 0))
+        staged_rows.append((sort_key, raw_row))
+    staged_rows.sort(key=lambda pair: pair[0], reverse=True)
+
+    for _, (
+        rowid,
+        rel_path,
+        proj,
+        dev,
+        client,
+        rev,
+        stamp,
+        sig,
+        body,
+        m_present,
+        m_uturns,
+        m_sub,
+        m_stamps,
+        m_lkey,
+        m_cwd_raw,
+        m_parent,
+    ) in staged_rows:
+        p_str = str(rel_path or "")
+        sig_s = str(sig or "")
+        body_s = str(body or "")
+        first_line = body_s.replace("\r\n", "\n").replace("\r", "\n").partition("\n")[0]
+        turns_body = body_s.split("\n\n", 2)[-1]
+        bsha = hashlib.sha256(
+            f"{first_line}\0{turns_body}".encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
+        norm_lkey = ""
+        if has_meta and has_lkey_col and m_present and m_lkey is not None:
+            if not isinstance(m_lkey, str):
+                raise sqlite3.DatabaseError("corrupt_index_meta")
+            try:
+                parsed_lk = json.loads(m_lkey)
+            except (ValueError, RecursionError) as exc:
+                raise sqlite3.DatabaseError("corrupt_index_meta") from exc
+            if not isinstance(parsed_lk, list):
+                raise sqlite3.DatabaseError("corrupt_index_meta")
+            norm_lkey = json.dumps(parsed_lk, ensure_ascii=False, separators=(",", ":"))
+        norm_pfxs = ""
+        if has_meta and has_cwd_col and m_present and m_cwd_raw is not None:
+            if not isinstance(m_cwd_raw, str):
+                raise sqlite3.DatabaseError("corrupt_index_meta")
+            try:
+                parsed_pfxs = json.loads(m_cwd_raw) if m_cwd_raw else []
+            except (ValueError, RecursionError) as exc:
+                raise sqlite3.DatabaseError("corrupt_index_meta") from exc
+            if not isinstance(parsed_pfxs, list) or not all(isinstance(x, str) for x in parsed_pfxs):
+                raise sqlite3.DatabaseError("corrupt_index_meta")
+            norm_pfxs = ",".join(sorted(set(parsed_pfxs)))
+        h.update(
+            (
+                f"{rowid}\t{p_str}\t{proj}\t{dev}\t{client}\t{rev}\t{stamp}\t{sig_s}\t{bsha}\t"
+                f"{int(bool(m_present))}\t{norm_lkey}\t{m_uturns}\t{m_sub}\t{m_stamps}\t{norm_pfxs}\t{m_parent}\n"
+            ).encode("utf-8", errors="surrogatepass")
+        )
+    if has_meta:
+        mcnt, mmax = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM doc_meta").fetchone()
+        h.update(f"meta:{mcnt}:{mmax}\n".encode("ascii"))
+    return h.hexdigest()[:24]
+
+
+def _encode_since_cursor(activity_dt: dt.datetime, latest_path: str, filter_fp: str, snap_fp: str) -> str:
     payload = json.dumps(
-        {"v": 1, "t": activity_dt.isoformat(), "p": latest_path, "f": filter_fp},
+        {"v": 1, "t": activity_dt.isoformat(), "p": latest_path, "f": filter_fp, "s": snap_fp},
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
 
-def _decode_since_cursor(raw_cursor: object) -> tuple[dt.datetime, str, str]:
+def _decode_since_cursor(raw_cursor: object) -> tuple[dt.datetime, str, str, str]:
     if not isinstance(raw_cursor, str) or not raw_cursor.strip():
         raise ValueError("invalid_cursor")
     token = raw_cursor.strip()
@@ -1107,7 +1313,7 @@ def _decode_since_cursor(raw_cursor: object) -> tuple[dt.datetime, str, str]:
     try:
         decoded = base64.urlsafe_b64decode((token + pad).encode("ascii")).decode("utf-8")
         obj = json.loads(decoded)
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise ValueError("invalid_cursor") from exc
     if (
         not isinstance(obj, dict)
@@ -1115,14 +1321,16 @@ def _decode_since_cursor(raw_cursor: object) -> tuple[dt.datetime, str, str]:
         or not isinstance(obj.get("t"), str)
         or not isinstance(obj.get("p"), str)
         or not isinstance(obj.get("f"), str)
+        or not isinstance(obj.get("s"), str)
         or not _is_valid_archive_rel_path(obj["p"])
         or not store._HEX.fullmatch(obj["f"])
+        or not store._HEX.fullmatch(obj["s"])
     ):
         raise ValueError("invalid_cursor")
     dt_val, _ = sanitize._parse_record_timestamp(obj["t"])
     if dt_val is None:
         raise ValueError("invalid_cursor")
-    return dt_val, obj["p"], obj["f"]
+    return dt_val, obj["p"], obj["f"], obj["s"]
 
 
 def validate_since_args(args) -> tuple[dt.datetime, dt.datetime | None]:
@@ -1152,7 +1360,7 @@ def validate_since_args(args) -> tuple[dt.datetime, dt.datetime | None]:
     return after_dt, until_dt
 
 
-def _resolve_cwd_project(cwd_raw: str, projects: dict[str, str]) -> tuple[str, str] | None:
+def _resolve_cwd_project_with_depth(cwd_raw: str, projects: dict[str, str]) -> tuple[str, str, bool] | None:
     if re.fullmatch("[a-zA-Z]:", cwd_raw.strip()):
         raise ValueError("invalid_cwd")
     target_kind, target_parts = sanitize._cross_side_path_parts(cwd_raw)
@@ -1180,7 +1388,12 @@ def _resolve_cwd_project(cwd_raw: str, projects: dict[str, str]) -> tuple[str, s
     if len(best_aliases) > 1:
         raise ValueError("ambiguous_project_mapping")
     chosen = next(iter(best_aliases))
-    return chosen, chosen + "-" + sanitize.digest("alias", chosen)
+    return chosen, chosen + "-" + sanitize.digest("alias", chosen), len(target_parts) > best_depth
+
+
+def _resolve_cwd_project(cwd_raw: str, projects: dict[str, str]) -> tuple[str, str] | None:
+    matched = _resolve_cwd_project_with_depth(cwd_raw, projects)
+    return (matched[0], matched[1]) if matched is not None else None
 
 
 def _is_valid_archive_rel_path(rel_path: object) -> bool:
@@ -1368,18 +1581,22 @@ def _resolve_since_filters(cfg: dict, args) -> tuple[list[str], str, str, dict]:
     unreg_cwd_token = ""
     unreg_case_id = ""
     if cwd_raw:
-        matched = _resolve_cwd_project(cwd_raw, cfg.get("projects") or {})
+        matched = _resolve_cwd_project_with_depth(cwd_raw, cfg.get("projects") or {})
         if project_arg:
-            if matched is not None and project_arg not in matched:
+            if matched is not None and project_arg not in (matched[0], matched[1]):
                 raise ValueError("project_cwd_conflict")
             if matched is not None:
                 resolved_project = matched[1]
                 project_candidates = [matched[1]]
+                if matched[2]:
+                    unreg_cwd_token = sanitize.cwd_prefix_token(cwd_raw)
             else:
                 raise ValueError("project_cwd_conflict")
         elif matched is not None:
             resolved_project = matched[1]
             project_candidates = [matched[1]]
+            if matched[2]:
+                unreg_cwd_token = sanitize.cwd_prefix_token(cwd_raw)
         else:
             unreg_cwd_token = sanitize.cwd_prefix_token(cwd_raw)
             if isinstance(cfg.get("device"), str) and isinstance(cfg.get("side"), str):
@@ -1527,7 +1744,10 @@ def _scan_since_sessions(
         if has_meta and has_cwd_prefixes_col:
             if not isinstance(m_cwd_prefixes_raw, str):
                 raise sqlite3.DatabaseError("corrupt_index_meta")
-            parsed_pfxs = json.loads(m_cwd_prefixes_raw) if m_cwd_prefixes_raw else []
+            try:
+                parsed_pfxs = json.loads(m_cwd_prefixes_raw) if m_cwd_prefixes_raw else []
+            except (ValueError, RecursionError) as exc:
+                raise sqlite3.DatabaseError("corrupt_index_meta") from exc
             if not isinstance(parsed_pfxs, list) or not all(isinstance(x, str) for x in parsed_pfxs):
                 raise sqlite3.DatabaseError("corrupt_index_meta")
             row_cwd_prefixes = parsed_pfxs
@@ -1590,6 +1810,11 @@ def _scan_since_sessions(
                 or (tdt is None and doc_dt is not None and in_window(doc_dt))
             )
         )
+        user_stamps = [
+            tdt if tdt is not None else doc_dt
+            for tdt, is_user, _ in turns_meta
+            if is_user
+        ]
         vol_entry = (
             0 if vol_first is None else 1,
             vol_first if vol_first is not None else dt.datetime.min.replace(tzinfo=dt.timezone.utc),
@@ -1597,6 +1822,7 @@ def _scan_since_sessions(
             doc_dt,
             vol_user_count,
             in_win_user_count > 0,
+            user_stamps,
         )
 
         agg = sessions_map.get(lkey)
@@ -1639,28 +1865,44 @@ def _render_since_user_turns(
     in_window,
     remaining_budget: int,
 ) -> tuple[list[dict], int, bool, int, bool]:
-    """第二遍仅对选中的逻辑会话中含窗口内用户发言的分卷按路径回读正文并执行预算摘录。"""
-    in_win_users: list[dict] = []
-    running_idx = 0
-    for _, _, vpath, vdoc_dt, vol_user_count, vol_has_in_win_users in agg["volumes"]:
+    """第二遍仅对选中的逻辑会话中含窗口内用户发言的分卷按路径回读正文，按真实时间戳归并排序后执行预算摘录。"""
+    dt_min = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    all_user_slots: list[tuple[int, dt.datetime, int, int]] = []
+    for vol_ord, vol in enumerate(agg["volumes"]):
+        user_stamps = vol[6]
+        for u_ord, u_dt in enumerate(user_stamps):
+            all_user_slots.append((0 if u_dt is None else 1, u_dt or dt_min, vol_ord, u_ord))
+    all_user_slots.sort()
+    global_idx_map = {
+        (vol_ord, u_ord): rank
+        for rank, (_, _, vol_ord, u_ord) in enumerate(all_user_slots, start=1)
+    }
+
+    raw_in_win: list[tuple[tuple[int, dt.datetime, int, int], dict]] = []
+    for vol_ord, (_, _, vpath, vdoc_dt, _vol_user_count, vol_has_in_win_users, _) in enumerate(agg["volumes"]):
         if not vol_has_in_win_users:
-            running_idx += vol_user_count
             continue
         fetched = conn.execute("SELECT body FROM docs WHERE path=?", (vpath,)).fetchone()
         if not fetched or not isinstance(fetched[0], str):
             raise sqlite3.DatabaseError("corrupt_index_body_refetch")
         vturns = [t for t in sanitize._parse_session_turns(fetched[0], include_text=True) if t["role"] == "用户"]
-        for turn in vturns:
-            running_idx += 1
+        for u_ord, turn in enumerate(vturns):
             tdt = turn["dt"]
+            eff_dt = tdt if tdt is not None else vdoc_dt
             if (tdt is not None and in_window(tdt)) or (
                 tdt is None and vdoc_dt is not None and in_window(vdoc_dt)
             ):
-                in_win_users.append({
-                    "index": running_idx,
-                    "time": tdt.isoformat() if tdt is not None else (vdoc_dt.isoformat() if vdoc_dt is not None else ""),
-                    "text": turn["text"],
-                })
+                sort_key = (0 if eff_dt is None else 1, eff_dt or dt_min, vol_ord, u_ord)
+                raw_in_win.append((
+                    sort_key,
+                    {
+                        "index": global_idx_map.get((vol_ord, u_ord), u_ord + 1),
+                        "time": eff_dt.isoformat() if eff_dt is not None else "",
+                        "text": turn["text"],
+                    },
+                ))
+    raw_in_win.sort(key=lambda pair: pair[0])
+    in_win_users = [item for _, item in raw_in_win]
 
     if len(in_win_users) > SINCE_SESSION_MAX_TURNS:
         picked = [in_win_users[0], *in_win_users[-(SINCE_SESSION_MAX_TURNS - 1):]]
@@ -1723,23 +1965,28 @@ def since(state: Path, cfg: dict, args) -> dict:
         "queried_at": store.now(),
     }
     project_candidates, unreg_cwd_token, unreg_case_id, filters_meta = _resolve_since_filters(cfg, args)
+    raw_cwd_arg = str(getattr(args, "cwd", "") or "").strip()
+    cwd_form = "win_drv" if re.match(r"^[A-Za-z]:", raw_cwd_arg) else ("explicit" if raw_cwd_arg else "")
     filter_fp = sanitize.digest(
-        "since-v2",
+        "since-v3",
         after_dt.isoformat(),
         until_dt.isoformat() if until_dt is not None else "",
         project_candidates,
         unreg_cwd_token,
+        cwd_form,
         filters_meta["client"],
         filters_meta["include_revisions"],
         filters_meta["with_user_turns"],
     )
     cursor_raw = getattr(args, "cursor", None)
     cursor_bound: tuple[dt.datetime, str] | None = None
+    cursor_snap: str | None = None
     if cursor_raw is not None:
-        c_dt, c_path, c_fp = _decode_since_cursor(cursor_raw)
+        c_dt, c_path, c_fp, c_snap = _decode_since_cursor(cursor_raw)
         if c_fp != filter_fp:
             raise ValueError("invalid_cursor")
         cursor_bound = (c_dt, c_path)
+        cursor_snap = c_snap
 
     try:
         index = store.resolve_readonly_index_path(state)
@@ -1762,6 +2009,9 @@ def since(state: Path, cfg: dict, args) -> dict:
     conn: sqlite3.Connection | None = None
     try:
         conn = store._open_readonly(index, busy_timeout_ms=2000)
+        snap_fp = _compute_since_snapshot_fp(conn)
+        if cursor_snap is not None and cursor_snap != snap_fp:
+            raise ValueError("stale_cursor_index_changed")
         sessions_map, filtered_stats, notes_set = _scan_since_sessions(
             conn,
             project_candidates,
@@ -1840,7 +2090,7 @@ def since(state: Path, cfg: dict, args) -> dict:
         omitted_sessions = max(0, len(candidates) - len(items))
         has_more = omitted_sessions > 0
         next_cursor = (
-            _encode_since_cursor(candidates[len(items) - 1][0], candidates[len(items) - 1][1], filter_fp)
+            _encode_since_cursor(candidates[len(items) - 1][0], candidates[len(items) - 1][1], filter_fp, snap_fp)
             if (has_more and items)
             else None
         )
@@ -1862,7 +2112,9 @@ def since(state: Path, cfg: dict, args) -> dict:
             "notes": sorted(notes_set),
             "items": items,
         }
-    except (sqlite3.Error, OSError, ValueError, TypeError, UnicodeError) as exc:
+    except (sqlite3.Error, OSError, ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        if isinstance(exc, ValueError) and str(exc) in ("invalid_cursor", "stale_cursor_index_changed"):
+            raise
         code = store._classify_sqlite_error(exc) if isinstance(exc, sqlite3.OperationalError) else "index_unreadable"
         return _since_empty_response(code, code, window, filters_meta, filtered_stats)
     finally:
@@ -1923,14 +2175,18 @@ def _clean_db_fs_path_str(raw) -> str:
     return str(core.strip_win_extended_drive(Path(s)))
 
 
-def _discover_codex_sqlite_files(codex_dir: Path) -> list[Path]:
-    """按版本号降序发现会话与状态库，兼容顶层和 sqlite 子目录的 codex.db。"""
+def _discover_codex_sqlite_files(codex_dir: Path, issues: list[str] | None = None) -> list[Path]:
+    """按版本号降序发现会话与状态库，兼容顶层和 sqlite 子目录的 codex.db；捕获单根目录权限错误不中断他端。"""
     fs_dir = core.win_fs_path(codex_dir)
     hist_dbs: list[tuple[int, Path]] = []
     state_dbs: list[tuple[int, Path]] = []
     try:
         entries = list(fs_dir.iterdir())
     except FileNotFoundError:
+        return []
+    except OSError:
+        if issues is not None and "unreadable_directory" not in issues:
+            issues.append("unreadable_directory")
         return []
     legacy_db: Path | None = None
     for entry in entries:
@@ -1949,8 +2205,12 @@ def _discover_codex_sqlite_files(codex_dir: Path) -> list[Path]:
     state_dbs.sort(key=lambda pair: pair[0], reverse=True)
     found = [p for _, p in hist_dbs]
     nested = codex_dir / "sqlite" / "codex.db"
-    if core.is_safe_local_path(nested) and core.win_fs_path(nested).is_file():
-        found.append(nested)
+    try:
+        if core.is_safe_local_path(nested) and core.win_fs_path(nested).is_file():
+            found.append(nested)
+    except OSError:
+        if issues is not None and "unreadable_directory" not in issues:
+            issues.append("unreadable_directory")
     if legacy_db is not None:
         found.append(legacy_db)
     found.extend(p for _, p in state_dbs)
@@ -1966,7 +2226,10 @@ def _read_threads_table_into(con, threads_meta: dict[str, dict], epoch_to_sid: d
     if "id" not in tcols:
         return
     want = [
-        c for c in ("id", "rollout_path", "cwd", "git_branch", "git_origin_url", "thread_source", "source")
+        c for c in (
+            "id", "rollout_path", "cwd", "workspace_path", "project_path",
+            "git_branch", "git_origin_url", "thread_source", "source",
+        )
         if c in tcols
     ]
     for row in con.execute(f"SELECT {','.join(q(c) for c in want)} FROM {q('threads')}"):
@@ -1974,7 +2237,7 @@ def _read_threads_table_into(con, threads_meta: dict[str, dict], epoch_to_sid: d
         tid = sanitize._text(rec.get("id")).strip()
         if not tid:
             continue
-        cwd_clean = _clean_db_fs_path_str(rec.get("cwd"))
+        cwd_clean = _clean_db_fs_path_str(rec.get("cwd") or rec.get("workspace_path") or rec.get("project_path"))
         rpath_clean = _clean_db_fs_path_str(rec.get("rollout_path"))
         info = threads_meta.setdefault(tid, {"sid": tid})
         if cwd_clean:
@@ -2052,7 +2315,8 @@ def _sql_layouts(con, db, issues, *, is_oversize=False):
             issues.append("sqlite_oversize")
             continue
         keys = [k for k in ("item_json", "item_type", "role", "sender", "content", "prompt", "text", "body",
-                            "cwd", "project_path", "workspacePath", "created_at_ms", "timestamp", "session_id", "thread_id",
+                            "cwd", "project_path", "workspacePath", "workspace_path",
+                            "created_at_ms", "timestamp", "session_id", "thread_id",
                             "hidden", "isHidden", "isMeta", "isCompactSummary", "isSidechain", "thought", "visible",
                             "visibility", "channel", "source", "author") if k in columns]
         keys.extend(k for k in card_events.UserEchoes.sql_fields if k in columns and k not in keys)

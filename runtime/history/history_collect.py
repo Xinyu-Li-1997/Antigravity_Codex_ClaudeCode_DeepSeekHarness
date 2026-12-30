@@ -118,7 +118,7 @@ def record_excluded_seen_stat(
     *,
     now_dt: dt.datetime | None = None,
 ) -> dict:
-    """在 state/excluded_seen.json 中原子写入单条排除源的非内容元数据（7 天 TTL，零正文、零明文路径）。"""
+    """在 `state/excluded_seen.json` 中原子写入单条排除源的非内容元数据（7 天 TTL，零正文、零明文路径）。"""
     cur_now = now_dt or dt.datetime.now(dt.timezone.utc)
     exp_str = (cur_now + dt.timedelta(days=EXCLUDED_SEEN_TTL_DAYS)).isoformat(timespec="seconds")
     lock_file = sanitize.safe_path(state / "state" / "excluded_seen.lock")
@@ -224,6 +224,8 @@ def lookup_positive_stat_cache(
 
 
 def _legacy(src, cfg, issues):
+    if not isinstance(src, (str, Path)) or not str(src).strip() or "\x00" in str(src):
+        raise ValueError("invalid_legacy_source")
     src = sanitize.policy_path(src)
     if session_sources.private_session_tree(src) or sanitize.is_excluded_path(src, sanitize.effective_exclusions(cfg)):
         raise ValueError("excluded_source")
@@ -235,20 +237,25 @@ def _legacy(src, cfg, issues):
             continue
         try:
             original = store.read_bytes(path, cloud=True).decode("utf-8-sig")
-            title = original.splitlines()[0] if original else ""
+            lines = original.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            title = lines[0] if original else ""
             if not title.startswith(("# 会话对话提纯:", "# 会话记录 ")):
                 issues.append('unknown_legacy')
                 continue
             sid = title.split(':', 1)[-1].strip()
             key = sanitize.digest("legacy", str(path.relative_to(source)), sid, sanitize.digest(str(source)))
             item = session_sources._item(cfg, {"cwd": "legacy:" + sanitize.digest(str(source)), "file": str(path)}, "legacy", key)
-            text = "# 旧版会话（来源与项目待确认）\n\n" + '\n'.join(original.splitlines()[1:]) + '\n'
+            text = "# 旧版会话（来源与项目待确认）\n\n" + '\n'.join(lines[1:]) + '\n'
             yield item, sanitize.redact(sanitize.safe_message(text, issues), [sid, path.stem])
         except session_sources._SAFE_FAILURES:
             issues.append("unreadable_legacy")
 
 
-def _load_codex_threads_index(codex_dir: Path, cfg: dict) -> tuple[dict[str, dict], dict[str, str], dict[str, str]]:
+def _load_codex_threads_index(
+    codex_dir: Path,
+    cfg: dict,
+    issues: list[str] | None = None,
+) -> tuple[dict[str, dict], dict[str, str], dict[str, str]]:
     """从 state_*.sqlite（及含 threads 表的库）只读提取线程工作目录与 <sid>_<epoch_id> 分片关联表。"""
     threads_meta: dict[str, dict] = {}
     epoch_to_sid: dict[str, str] = {}
@@ -259,7 +266,15 @@ def _load_codex_threads_index(codex_dir: Path, cfg: dict) -> tuple[dict[str, dic
     ext_state = cfg.get("_ext_snap_state")
     ext_ws = (ext_state / ".ext-sqlite-snap") if isinstance(ext_state, Path) else None
     eff_excl = sanitize.effective_exclusions(cfg)
-    for db in query._discover_codex_sqlite_files(codex_dir):
+    disc_issues: list[str] = []
+    discovered = query._discover_codex_sqlite_files(codex_dir, disc_issues)
+    if disc_issues:
+        cfg["_codex_state_unverified"] = True
+        if issues is not None:
+            for di in disc_issues:
+                if di not in issues:
+                    issues.append(di)
+    for db in discovered:
         if not query.is_codex_sqlite_name(db.name):
             continue
         paths = [db.with_name(db.name + ext) for ext in ("", "-wal", "-shm", "-journal")]
@@ -280,7 +295,15 @@ def _load_codex_threads_index(codex_dir: Path, cfg: dict) -> tuple[dict[str, dic
                 warnings_out=cfg.get("_storage_warnings"),
             ) as con:
                 query._read_threads_table_into(con, threads_meta, epoch_to_sid, path_to_sid)
-        except (store.StorageBudgetError, *session_sources._SAFE_FAILURES):
+        except store.StorageBudgetError:
+            cfg["_codex_state_unverified"] = True
+            continue
+        except session_sources._SAFE_FAILURES as exc:
+            cfg["_codex_state_unverified"] = True
+            if issues is not None:
+                code = session_sources._classify_external_sqlite_issue(exc)
+                if code not in issues:
+                    issues.append(code)
             continue
     return threads_meta, epoch_to_sid, path_to_sid
 
@@ -316,11 +339,14 @@ def _sql_documents(
             ):
                 continue
             tmeta = (threads_meta or {}).get(raw_sid) or (threads_meta or {}).get(logical_sid) or {}
-            if tmeta.get("cwd") and session_sources._denied_cwd([tmeta["cwd"]], sanitize.effective_exclusions(cfg)):
+            eff_excl_sql = sanitize.effective_exclusions(cfg)
+            if tmeta.get("cwd") and session_sources._denied_cwd([tmeta["cwd"]], eff_excl_sql):
                 continue
             if tmeta.get("subagent") or tmeta.get("invalid_source"):
                 continue
             reference = seen.get(raw_identity) if raw_identity in seen else seen.get(logical_identity)
+            if eff_excl_sql and cfg.get("_codex_state_unverified"):
+                continue
             # 仅有已屏蔽回显的转录不提供课题归属，不能扩大有排除规则时的可读范围。
             if restricted and (reference is None or not reference.get("scope")):
                 issues.append("sql_unmapped_omitted")
@@ -370,9 +396,9 @@ def _sql_sessions(codex, cfg, issues, seen=None, *, threads_index=None):
     if threads_index is not None:
         threads_meta, epoch_to_sid, _ = threads_index
     else:
-        threads_meta, epoch_to_sid, _ = _load_codex_threads_index(codex, cfg)
+        threads_meta, epoch_to_sid, _ = _load_codex_threads_index(codex, cfg, issues)
     eff_excl = sanitize.effective_exclusions(cfg)
-    for db in query._discover_codex_sqlite_files(codex):
+    for db in query._discover_codex_sqlite_files(codex, issues):
         paths = [db.with_name(db.name + ext) for ext in ("", "-wal", "-shm", "-journal")]
         if any(sanitize.is_excluded_path(p, eff_excl) for p in paths):
             continue
@@ -408,7 +434,33 @@ def _sql_sessions(codex, cfg, issues, seen=None, *, threads_index=None):
         except store.StorageBudgetError:
             raise
         except session_sources._SAFE_FAILURES as error:
-            issues.append(session_sources._classify_external_sqlite_issue(error))
+            code = session_sources._classify_external_sqlite_issue(error)
+            if code not in issues:
+                issues.append(code)
+
+
+def _has_existing_archive_doc(
+    rel: str,
+    cfg: dict,
+    available: dict | None = None,
+    claimed: dict | None = None,
+) -> bool:
+    if rel in (cfg.get("_local_docs_map") or {}):
+        return True
+    if available and rel in available:
+        return True
+    if rel in (cfg.get("_prior_docs") or {}):
+        return True
+    if claimed and rel in claimed:
+        return True
+    state_dir = cfg.get("_state_dir")
+    if isinstance(state_dir, Path):
+        with contextlib.suppress(OSError, ValueError):
+            arch_root = sanitize.safe_path(state_dir / "archive")
+            arch_p = sanitize.safe_path(arch_root / rel)
+            if arch_p.is_relative_to(arch_root) and os.path.lexists(core.win_fs_path(arch_p)):
+                return True
+    return False
 
 
 def _opencode_sessions(data_dir, cfg, issues, *, include_meta: bool = False):
@@ -560,6 +612,8 @@ def _opencode_sessions(data_dir, cfg, issues, *, include_meta: bool = False):
                         )
                         if ev_day:
                             item["key"] = ev_day + "-" + item["key"]
+                        if not meta["_clean"] and _has_existing_archive_doc(store.make_path(item), cfg):
+                            continue
                         if include_meta:
                             yield item, doc, meta
                         else:
@@ -578,38 +632,75 @@ def _opencode_sessions(data_dir, cfg, issues, *, include_meta: bool = False):
         issues.append(session_sources._classify_external_sqlite_issue(error))
 
 
-def _is_valid_agy_full_transcript(full_path: Path) -> bool:
-    """校验 Antigravity transcript_full.jsonl 为非空安全普通文件、首行合法 JSON 且不含超 8 MiB 单行。"""
-    if not core.is_safe_local_path(full_path):
-        return False
+def _probe_agy_transcript_visibility(target_path: Path, eff_excl) -> tuple[bool, bool, bool, bool]:
+    """有界解析 Antigravity 转录，返回 (文件结构合法, 是否命中排除, 是否含可见事件, 是否含可见用户消息)。"""
+    if not core.is_safe_local_path(target_path):
+        return False, False, False, False
     try:
-        target = sanitize.safe_path(full_path)
+        target = sanitize.safe_path(target_path)
         fs_target = core.win_fs_path(target)
         st = store.regular(target)
-        if st.st_size <= 0:
-            return False
+        if st.st_size <= 0 or st.st_size > sanitize.MAX_DOCUMENT:
+            return False, False, False, False
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         max_line = core.CODEX_META_MAX_LINE_BYTES
+        rows: list[dict] = []
+        total = 0
         with session_sources._open_binary(fs_target, flags) as fp:
             if not os.path.samestat(st, os.fstat(fp.fileno())):
-                return False
-            saw_json = False
+                return False, False, False, False
             while True:
                 chunk = fp.readline(max_line + 1)
                 if not chunk:
                     break
-                if len(chunk) > max_line:
-                    return False
-                if not saw_json and chunk.strip():
-                    obj = json.loads(chunk.decode("utf-8", errors="replace"))
-                    if not isinstance(obj, dict):
-                        return False
-                    saw_json = True
-                    if st.st_size <= max_line:
-                        break
-        return saw_json
-    except (OSError, ValueError, UnicodeError, RecursionError):
+                total += len(chunk)
+                if len(chunk) > max_line or total > sanitize.MAX_DOCUMENT:
+                    return False, False, False, False
+                if not chunk.strip():
+                    continue
+                obj = json.loads(chunk.decode("utf-8", errors="replace"))
+                if not isinstance(obj, dict):
+                    if not rows:
+                        return False, False, False, False
+                    continue
+                rows.append(obj)
+        if not rows:
+            return False, False, False, False
+        probe_meta: dict = {}
+        probe_issues: list[str] = []
+        has_visible = False
+        has_user = False
+        for role, body, *_ in session_sources.parse(rows, probe_meta, probe_issues, exclusions=eff_excl):
+            if body:
+                has_visible = True
+                if role == "user":
+                    has_user = True
+        return True, bool(probe_meta.get("_denied")), has_visible, has_user
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        return False, False, False, False
+
+
+def _is_valid_agy_full_transcript(
+    full_path: Path,
+    *,
+    cfg: dict | None = None,
+    sibling_compact: Path | None = None,
+) -> bool:
+    """校验 Antigravity `transcript_full.jsonl` 合法且含可见消息，避免缺少可见或用户消息的完整转录覆盖含用户消息的紧凑转录。"""
+    eff_excl = sanitize.effective_exclusions(cfg)
+    ok, denied, has_vis, has_user = _probe_agy_transcript_visibility(full_path, eff_excl)
+    if not ok:
         return False
+    if denied:
+        return True
+    if not has_vis:
+        return False
+    if not has_user:
+        sib = sibling_compact if sibling_compact is not None else full_path.with_name("transcript.jsonl")
+        sib_ok, sib_denied, _, sib_has_user = _probe_agy_transcript_visibility(sib, eff_excl)
+        if sib_ok and not sib_denied and sib_has_user:
+            return False
+    return True
 
 
 def _transcript_name_allowed(path: Path, root: Path, client: str) -> bool:
@@ -679,16 +770,15 @@ def _transcripts(cfg, issues, *, swarm_dirs=None):
                     sibling_full = path.with_name('transcript_full.jsonl')
                     if (
                         not sanitize.is_excluded_path(sibling_full.absolute(), eff_excl)
-                        and _is_valid_agy_full_transcript(sibling_full)
+                        and _is_valid_agy_full_transcript(sibling_full, cfg=cfg, sibling_compact=path)
                     ):
                         continue
                 elif fname == 'transcript_full.jsonl':
                     sibling_compact = path.with_name('transcript.jsonl')
-                    if (
-                        core.is_safe_local_path(sibling_compact)
-                        and core.win_fs_path(sibling_compact).is_file()
-                        and not _is_valid_agy_full_transcript(path)
-                    ):
+                    has_sib = False
+                    with contextlib.suppress(OSError):
+                        has_sib = core.is_safe_local_path(sibling_compact) and core.win_fs_path(sibling_compact).is_file()
+                    if has_sib and not _is_valid_agy_full_transcript(path, cfg=cfg, sibling_compact=sibling_compact):
                         continue
             yield client, path, {}
 
@@ -718,16 +808,30 @@ def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
             # 只区分已知的运行记录和未知结构，不保存原文。
             if isinstance(row, dict):
                 kind = sanitize._text(row.get("type"))
+                if len(observed) < 128:
+                    observed.add(kind)
                 if headless:
-                    # 仅采集 DSH 持久化事件，不从命令行输出、工具返回值或推理块推断发言。
+                    # 仅采集 DSH 持久化事件；在过滤前先完成 `working-directory/change` 等事件的目录排除与会话归属校验。
+                    dirs = session_sources._event_directories(row)
+                    if session_sources._denied_cwd(dirs, eff_excl):
+                        meta["_denied"] = True
+                    for directory in dirs:
+                        if sanitize._text(directory):
+                            meta.setdefault("_directories", {})[os.path.normpath(directory)] = None
+                            meta.setdefault("cwd", sanitize._text(directory))
                     if kind == "session":
                         header_id = sanitize._text(row.get("id"))
                         if header_id and meta.setdefault("sid", header_id) != header_id:
                             raise ValueError("mixed_session")
                     elif kind not in session_sources._DSH_VISIBLE:
+                        try:
+                            d_sid = card_events.declared_session_id(row)
+                        except ValueError:
+                            issues.append("mixed_session")
+                            continue
+                        if d_sid and meta.setdefault("sid", d_sid) != d_sid:
+                            issues.append("mixed_session")
                         continue
-                if len(observed) < 128:
-                    observed.add(kind)
             yield row
 
     for event in session_sources.parse(records(), meta, issues, exclusions=eff_excl):
@@ -880,7 +984,7 @@ def _agy_brain_plan_stat_sig(path: Path, cfg: dict, client: str) -> list:
 
 
 def _swarm_text(text, suffix, exclusions, *, origins=None):
-    """逐条核对看板内容，先对解码后的字段脱敏，防止 JSON 转义绕过检查。"""
+    """逐条核对看板内容，统一剥离 is_hidden 与 thinking 等内部字段，仅按 LF 切分 JSONL 行。"""
     omitted = object()
     denied = False
 
@@ -895,13 +999,23 @@ def _swarm_text(text, suffix, exclusions, *, origins=None):
         if session_sources._denied_cwd(paths, exclusions):
             denied = True
             return omitted
-        if card_events.hidden(obj) or card_events.kind(obj) in ("generic", "tool_result"):
+        if (
+            card_events.hidden(obj)
+            or session_sources._is_hidden_finish_meta_obj(obj)
+            or card_events.kind(obj) in ("generic", "tool_result")
+        ):
             return omitted
         if origins is not None:
             origins.update(dict.fromkeys(p for p in paths if sanitize._text(p)))
-        return {k: v for k, item in obj.items() if (v := visible(item)) is not omitted}
+        cleaned = {
+            k: v
+            for k, item in obj.items()
+            if str(k).casefold() not in sanitize._FINISH_INTERNAL_KEYS
+            and (v := visible(item)) is not omitted
+        }
+        return cleaned if (cleaned or not obj) else omitted
 
-    lines = text.splitlines() if suffix.casefold() == ".jsonl" else [text]
+    lines = [ln.rstrip("\r") for ln in text.split("\n")] if suffix.casefold() == ".jsonl" else [text]
     result = []
     for line in lines:
         if not line.strip():
@@ -928,7 +1042,13 @@ def _agy_brain_plan_docs(path: Path, cfg: dict, client: str, meta: dict, issues:
         if sanitize.is_excluded_path(cand, eff_excl):
             continue
         try:
-            if not core.is_safe_local_path(cand) or core.is_reparse_or_link(cand):
+            if not core.is_safe_local_path(cand):
+                continue
+            try:
+                core.win_fs_path(cand).lstat()
+            except FileNotFoundError:
+                continue
+            if core.is_reparse_or_link(cand):
                 continue
             fs_cand = core.win_fs_path(sanitize.safe_path(cand))
             if not fs_cand.is_file():
@@ -953,11 +1073,38 @@ def _agy_brain_plan_docs(path: Path, cfg: dict, client: str, meta: dict, issues:
 
 
 def _codex_plan_docs(codex_home, cfg, issues):
-    folder = codex_home / "plans"
-    for path in session_sources._walk(folder, cfg, issues):
-        if path.parent != folder or path.suffix.casefold() != ".md":
+    folder = sanitize.policy_path(codex_home / "plans")
+    eff_excl = sanitize.effective_exclusions(cfg)
+    sys_paths = [cfg.get("_state_dir") or store.state_path()]
+    if isinstance(cfg.get("dest"), str) and cfg["dest"].strip():
+        sys_paths.append(sanitize.policy_path(cfg["dest"]) / store.LIBRARY)
+
+    def _plan_excluded(p: Path) -> bool:
+        absp = p.absolute()
+        return (
+            session_sources.private_session_tree(absp)
+            or sanitize.is_excluded_path(absp, eff_excl)
+            or any(sanitize.path_is_relative_to(absp, x) for x in sys_paths)
+        )
+
+    if _plan_excluded(folder):
+        return
+    try:
+        safe_folder = sanitize.safe_path(folder)
+        fs_folder = core.win_fs_path(safe_folder)
+        if not os.path.lexists(fs_folder) or not fs_folder.is_dir():
+            return
+        entries = sorted(fs_folder.iterdir(), key=lambda e: e.name)
+    except (OSError, ValueError):
+        issues.append("unreadable_directory")
+        return
+    for entry in entries:
+        path = core.strip_win_extended_drive(entry)
+        if path.suffix.casefold() != ".md" or _plan_excluded(path) or core.is_reparse_or_link(path):
             continue
         try:
+            if not core.win_fs_path(path).is_file():
+                continue
             text = store.read_bytes(path, core.CODEX_META_MAX_LINE_BYTES).decode("utf-8-sig").strip()
             text = sanitize.safe_message(sanitize.clean(text, issues), issues)
             if not text.strip():
@@ -970,7 +1117,7 @@ def _codex_plan_docs(codex_home, cfg, issues):
 
 
 def _probe_codex_rollout_header(path: Path, decompress) -> dict:
-    """有界读取 Codex rollout 首行元数据（同时支持 .jsonl 与 .jsonl.zst/.zstd），零整文件解压。"""
+    """有界读取 Codex rollout 首行元数据（同时支持 `.jsonl` 与 `.jsonl.zst` 或 `.jsonl.zstd`），不整文件解压。"""
     info = {
         "sid": "",
         "base_tid": "",
@@ -1006,6 +1153,22 @@ def _probe_codex_rollout_header(path: Path, decompress) -> dict:
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
         pass
     return info
+
+
+def _codex_shard_utc_sort_key(meta_ts: str, rollout_ts: str) -> tuple[int, str]:
+    for raw in (meta_ts, rollout_ts):
+        s = sanitize._text(raw).strip()
+        if not s:
+            continue
+        norm = re.sub(r"^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})", r"\1:\2:\3", s)
+        norm = norm.replace("Z", "+00:00").replace("z", "+00:00")
+        try:
+            parsed = dt.datetime.fromisoformat(norm)
+            utc_dt = parsed.astimezone(dt.timezone.utc) if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.timezone.utc)
+            return 0, utc_dt.isoformat()
+        except (ValueError, OverflowError):
+            continue
+    return 1, meta_ts or rollout_ts
 
 
 def _group_codex_rollout_shards(
@@ -1099,7 +1262,7 @@ def _group_codex_rollout_shards(
             continue
         distinct_indices.sort(
             key=lambda i: (
-                probed[i]["hdr"]["meta_ts"] or probed[i]["rollout_ts"],
+                _codex_shard_utc_sort_key(probed[i]["hdr"]["meta_ts"], probed[i]["rollout_ts"]),
                 probed[i]["hdr"]["ordinal"],
                 1 if (probed[i]["epoch_id"] or probed[i]["hdr"]["has_history_base"]) else 0,
                 probed[i]["rollout_ts"],
@@ -1160,6 +1323,7 @@ def _codex_merged_session(shards: list[dict], cfg: dict, decompress, meta: dict,
     observed: set[str] = set()
     emitted_counts: collections.Counter[tuple[str, str, str, str]] = collections.Counter()
     epoch_ids: list[str] = []
+    shared_echoes = card_events.UserEchoes()
 
     for shard in shards:
         s_path: Path = shard["path"]
@@ -1183,7 +1347,9 @@ def _codex_merged_session(shards: list[dict], cfg: dict, decompress, meta: dict,
         in_untimed_prefix = bool(emitted_counts)
         shard_emitted: list[tuple[str, str, str, str]] = []
         eff_excl = sanitize.effective_exclusions(cfg)
-        for event in session_sources.parse(shard_records(), s_meta, issues, exclusions=eff_excl):
+        for event in session_sources.parse(
+            shard_records(), s_meta, issues, exclusions=eff_excl, echoes=shared_echoes
+        ):
             role, body, stamp, branch = event
             ev_sig = (role, body, stamp, branch)
             if stamp:
@@ -1324,16 +1490,78 @@ def _cache_invalid_source(cfg, path, st, problems):
         cfg["_stat_cache_dirty"] = True
 
 
-def _mark_excluded_file(cfg: dict, path: Path, *, st: os.stat_result | None = None) -> None:
+def _extract_excluded_dirs(meta: dict | None, eff_excl, extra=()) -> list[str]:
+    if not eff_excl:
+        return []
+    cands: list[str] = []
+    for x in extra:
+        if isinstance(x, (str, Path)) and str(x).strip():
+            cands.append(str(x).strip())
+    if isinstance(meta, dict):
+        if isinstance(meta.get("cwd"), str) and meta["cwd"].strip():
+            cands.append(meta["cwd"].strip())
+        for k in ("_directories", "_tool_sources"):
+            for d in meta.get(k) or ():
+                if isinstance(d, str) and d.strip():
+                    cands.append(d.strip())
+    return [d for d in dict.fromkeys(cands) if sanitize.is_excluded_path(d, eff_excl)]
+
+
+def _record_persist_issue(issues: list[str] | None) -> None:
+    if isinstance(issues, list) and "state_persist_failed" not in issues:
+        issues.append("state_persist_failed")
+
+
+def _mark_excluded_file(
+    cfg: dict,
+    path: Path,
+    *,
+    st: os.stat_result | None = None,
+    denied_dirs=(),
+    issues: list[str] | None = None,
+) -> None:
     cfg["_saw_excluded"] = True
-    cfg.setdefault("_denied_sources", set()).add(Path(os.path.normpath(path)))
+    denied_set = cfg.setdefault("_denied_sources", set())
+    norm_path = Path(os.path.normpath(path))
+    denied_set.add(norm_path)
+    sibling_paths: list[Path] = [path]
+    brain = _agy_brain_session_dir(path, "antigravity")
+    if brain is not None:
+        for pname in store.AGY_BRAIN_PLAN_FILES:
+            bp = Path(os.path.normpath(brain / pname))
+            denied_set.add(bp)
+            sibling_paths.append(bp)
+        for folder in (brain / ".system_generated" / "logs", brain / ".system_generated"):
+            for tname in ("transcript.jsonl", "transcript_full.jsonl"):
+                tp = Path(os.path.normpath(folder / tname))
+                denied_set.add(tp)
+                if tp != norm_path:
+                    sibling_paths.append(tp)
     state_obj = cfg.get("_state_dir")
     if isinstance(state_obj, Path) and not cfg.get("_ext_dry"):
-        with contextlib.suppress(OSError, ValueError):
-            rec = record_excluded_seen(state_obj, path, st=st)
-            excl_map = cfg.get("_excluded_seen_map")
-            if isinstance(excl_map, dict):
-                excl_map[rec["path_sha256"]] = rec
+        eff_excl = sanitize.effective_exclusions(cfg)
+        for d in denied_dirs:
+            if isinstance(d, (str, Path)) and str(d).strip() and (not eff_excl or sanitize.is_excluded_path(d, eff_excl)):
+                try:
+                    store.record_stop_cwd(path, cfg, str(d))
+                except (OSError, ValueError):
+                    _record_persist_issue(issues)
+                break
+        excl_map = cfg.get("_excluded_seen_map")
+        for idx_p, sp in enumerate(sibling_paths):
+            try:
+                eff_st = st if idx_p == 0 else None
+                if idx_p > 0:
+                    try:
+                        core.win_fs_path(sp).lstat()
+                    except FileNotFoundError:
+                        continue
+                    sanitize.safe_path(sp)
+                rec = record_excluded_seen(state_obj, sp, st=eff_st)
+                if isinstance(excl_map, dict):
+                    excl_map[rec["path_sha256"]] = rec
+            except (OSError, ValueError):
+                _record_persist_issue(issues)
 
 
 def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
@@ -1348,16 +1576,16 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
 
     if path is not None and not session_sources.private_session_tree(path, allow_headless=selected):
         if sanitize.is_excluded_path(path.absolute(), eff_excl):
-            _mark_excluded_file(cfg, path)
+            _mark_excluded_file(cfg, path, denied_dirs=(path.absolute(), *( [cwd] if cwd is not None else [] )), issues=issues)
             return
         if cwd is not None and session_sources._denied_cwd([str(cwd)], eff_excl):
-            _mark_excluded_file(cfg, path)
+            _mark_excluded_file(cfg, path, denied_dirs=[str(cwd)], issues=issues)
             return
         if client == "antigravity" and path.name.casefold() == "transcript.jsonl":
             sibling_full = path.with_name("transcript_full.jsonl")
             if (
                 not sanitize.is_excluded_path(sibling_full.absolute(), eff_excl)
-                and _is_valid_agy_full_transcript(sibling_full)
+                and _is_valid_agy_full_transcript(sibling_full, cfg=cfg, sibling_compact=path)
             ):
                 path = sibling_full
         roots = [r for _, r in session_sources.roots()]
@@ -1376,7 +1604,7 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
         elif cfg.get("_stop_cwd_issue") == "invalid_stop_cwds" and store.stop_mask_key(path) not in cfg["_stop_cwds"]:
             issues.append("invalid_stop_cwds")
         elif session_sources._denied_cwd(store.stop_directories(path, cfg), eff_excl):
-            _mark_excluded_file(cfg, path)
+            _mark_excluded_file(cfg, path, denied_dirs=store.stop_directories(path, cfg), issues=issues)
             return
         else:
             try:
@@ -1386,6 +1614,7 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
                 path_st = None
             if path_st is not None:
                 if _cached_exclusion(cfg, eff_excl, {path: path_st}):
+                    _mark_excluded_file(cfg, path, st=path_st, issues=issues)
                     return
                 if isinstance(stat_cache, dict) and store.is_negative_stat_cached(stat_cache, path, path_st):
                     return
@@ -1398,8 +1627,9 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
                 # 先核对整个分片组，超限延迟和正常入库都不能改写已禁入的 Stop 归属。
                 stop_dirs = {sp: store.stop_directories(sp, cfg) for sp in shard_paths}
                 if any(session_sources._denied_cwd(dirs, eff_excl) for dirs in stop_dirs.values()):
+                    all_sdirs = [d for dirs in stop_dirs.values() for d in dirs]
                     for sp in shard_paths:
-                        _mark_excluded_file(cfg, sp, st=path_st if sp == path else None)
+                        _mark_excluded_file(cfg, sp, st=path_st if sp == path else None, denied_dirs=all_sdirs, issues=issues)
                     return
                 if cfg.get("_stop_cwd_issue") == "invalid_stop_cwds" and not all(stop_dirs.values()):
                     issues.append("invalid_stop_cwds")
@@ -1414,9 +1644,12 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
                     total_stop_bytes = -1
                 if total_stop_bytes > core.CODEX_META_MAX_LINE_BYTES:
                     for sp in shard_paths:
-                        mask_stop_ids("", sp, cfg, sid if sp == path else "")
-                        if cwd is not None:
-                            store.record_stop_cwd(sp, cfg, str(cwd))
+                        try:
+                            mask_stop_ids("", sp, cfg, sid if sp == path else "")
+                            if cwd is not None:
+                                store.record_stop_cwd(sp, cfg, str(cwd))
+                        except (OSError, ValueError):
+                            _record_persist_issue(issues)
                     issues.append("deferred_to_sync")
                 elif total_stop_bytes >= 0:
                     start_len = len(issues)
@@ -1431,13 +1664,17 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
                         )
                         documents = list(doc_iter or ())
                         if meta.get("_denied") or session_sources._denied_cwd([meta.get("cwd")], eff_excl):
+                            ex_dirs = _extract_excluded_dirs(meta, eff_excl, [cwd] if cwd is not None else ())
                             for sp in shard_paths:
-                                _mark_excluded_file(cfg, sp, st=path_st if sp == path else None)
+                                _mark_excluded_file(cfg, sp, st=path_st if sp == path else None, denied_dirs=ex_dirs, issues=issues)
                             return
                         if documents:
                             if cwd is not None:
                                 for sp in shard_paths:
-                                    store.record_stop_cwd(sp, cfg, str(cwd))
+                                    try:
+                                        store.record_stop_cwd(sp, cfg, str(cwd))
+                                    except (OSError, ValueError):
+                                        _record_persist_issue(issues)
                             yield from documents
                             yield from _agy_brain_plan_docs(path, cfg, client, meta, issues)
                         elif not codex_shards:
@@ -1446,7 +1683,10 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
                         err_code = str(exc)
                         if isinstance(exc, ValueError) and err_code == "oversize_session" and cwd is not None:
                             for sp in shard_paths:
-                                store.record_stop_cwd(sp, cfg, str(cwd))
+                                try:
+                                    store.record_stop_cwd(sp, cfg, str(cwd))
+                                except (OSError, ValueError):
+                                    _record_persist_issue(issues)
                         issues.append("unreadable_transcript")
                         if isinstance(exc, ValueError) and not codex_shards:
                             _cache_invalid_source(cfg, path, path_st, [err_code])
@@ -1478,7 +1718,8 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
     prior = cfg.get("_prior_cache", cache)
     present = set()
     codex_home = session_sources.roots()[0][1].parent
-    threads_meta, epoch_to_sid, path_to_sid = _load_codex_threads_index(codex_home, cfg)
+    threads_meta, epoch_to_sid, path_to_sid = _load_codex_threads_index(codex_home, cfg, issues)
+    codex_state_unverified = bool(eff_excl and cfg.get("_codex_state_unverified"))
     swarm_dirs = set()
     raw_transcripts = list(_transcripts(cfg, issues, swarm_dirs=swarm_dirs))
     # 有转录时只能由通过隐私核对的会话带出附件，不能绕过会话排除规则。
@@ -1503,6 +1744,7 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 present.add(key)
                 before = store.regular(path)
                 if _cached_exclusion(cfg, eff_excl, {path: before}):
+                    _mark_excluded_file(cfg, path, st=before, issues=issues)
                     if client == "codex":
                         sid = batch[0]["logical_sid"] or path_to_sid.get(os.path.normcase(str(path.absolute())))
                         if sid:
@@ -1510,20 +1752,23 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                         else:
                             unmapped_exclusion = True
                     continue
+                if client == "codex":
+                    hint_sid = batch[0]["logical_sid"] or path_to_sid.get(os.path.normcase(str(path.absolute())))
+                    tmeta_hint = threads_meta.get(hint_sid) if hint_sid else None
+                    if tmeta_hint and tmeta_hint.get("cwd"):
+                        if session_sources._denied_cwd([tmeta_hint["cwd"]], eff_excl):
+                            _mark_excluded_file(cfg, path, st=before, denied_dirs=[tmeta_hint["cwd"]], issues=issues)
+                            sql_seen[sanitize.digest("codex", hint_sid)] = None
+                            continue
+                        meta.setdefault("_directories", {})[os.path.normpath(tmeta_hint["cwd"])] = None
                 if not is_full and isinstance(stat_cache, dict) and store.is_negative_stat_cached(stat_cache, path, before):
                     continue
                 stop_dirs = store.stop_directories(path, cfg)
                 if session_sources._denied_cwd(stop_dirs, eff_excl):
                     meta["_denied"] = True
-                    _mark_excluded_file(cfg, path, st=before)
+                    _mark_excluded_file(cfg, path, st=before, denied_dirs=stop_dirs, issues=issues)
                     # Codex 还要按会话标识阻止同源数据库副本补投。
                     if client != "codex":
-                        denied = cfg.setdefault("_denied_sources", set())
-                        denied.add(path)
-                        brain = _agy_brain_session_dir(path, client)
-                        if brain is not None:
-                            denied.update(brain / name for name in store.AGY_BRAIN_PLAN_FILES)
-                            denied.update(path.with_name(name) for name in ("transcript.jsonl", "transcript_full.jsonl"))
                         continue
                 for directory in stop_dirs:
                     meta.setdefault("_directories", {})[os.path.normpath(directory)] = None
@@ -1576,12 +1821,22 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 if stat_sig != [after.st_size, after.st_mtime_ns, after.st_ctime_ns]:
                     raise ValueError("source_changed")
                 if meta.get("_denied") or session_sources._denied_cwd([meta.get("cwd")], eff_excl):
-                    _mark_excluded_file(cfg, path, st=after)
+                    ex_dirs = _extract_excluded_dirs(meta, eff_excl, stop_dirs)
+                    _mark_excluded_file(cfg, path, st=after, denied_dirs=ex_dirs, issues=issues)
                     if isinstance(stat_cache, dict):
                         psha = store.source_path_sha256(path)
                         if psha in stat_cache:
                             stat_cache.pop(psha, None)
                             cfg["_stat_cache_dirty"] = True
+                elif client == "codex" and meta.get("sid") and session_sources._denied_cwd(
+                    [(threads_meta.get(meta["sid"]) or {}).get("cwd")], eff_excl
+                ):
+                    tcwd = (threads_meta.get(meta["sid"]) or {}).get("cwd")
+                    meta["_denied"] = True
+                    session_docs = []
+                    _mark_excluded_file(cfg, path, st=after, denied_dirs=[tcwd] if tcwd else (), issues=issues)
+                elif client == "codex" and codex_state_unverified:
+                    continue
                 elif session_docs:
                     session_docs.extend(_agy_brain_plan_docs(path, cfg, client, meta, issues))
                 else:
@@ -1644,7 +1899,15 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 s_stops = store.stop_directories(s_path, cfg)
                 if session_sources._denied_cwd(s_stops, eff_excl):
                     meta["_denied"] = True
-                    _mark_excluded_file(cfg, s_path, st=s_before)
+                    _mark_excluded_file(cfg, s_path, st=s_before, denied_dirs=s_stops, issues=issues)
+                for id_cand in (shard["logical_sid"], shard["epoch_id"]):
+                    th = threads_meta.get(id_cand) if id_cand else None
+                    if th and th.get("cwd"):
+                        if session_sources._denied_cwd([th["cwd"]], eff_excl):
+                            meta["_denied"] = True
+                            _mark_excluded_file(cfg, s_path, st=s_before, denied_dirs=[th["cwd"]], issues=issues)
+                        else:
+                            meta.setdefault("_directories", {})[os.path.normpath(th["cwd"])] = None
                 for directory in s_stops:
                     if directory not in all_stop_dirs:
                         all_stop_dirs.append(directory)
@@ -1706,12 +1969,15 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
             start = len(issues)
             documents = {}
             session_docs = list(_codex_merged_session(batch, cfg, decompress, meta, issues) or ())
+            ex_shard_dirs = _extract_excluded_dirs(meta, eff_excl, all_stop_dirs)
             for ss in shard_states:
                 after = store.regular(ss["path"])
                 if ss["stat"] != [after.st_size, after.st_mtime_ns, after.st_ctime_ns]:
                     raise ValueError("source_changed")
                 if meta.get("_denied") or session_sources._denied_cwd([meta.get("cwd")], eff_excl):
-                    _mark_excluded_file(cfg, ss["path"], st=after)
+                    _mark_excluded_file(cfg, ss["path"], st=after, denied_dirs=ex_shard_dirs, issues=issues)
+            if codex_state_unverified and not meta.get("_denied"):
+                continue
             for item, text in session_docs:
                 rel = store.make_path(item)
                 checksum = store.fingerprint(text.encode("utf8"))
@@ -1762,6 +2028,15 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
         oc_key = sanitize.digest("opencode-db", sid) if sid else ""
         if oc_key:
             present.add(oc_key)
+        if not oc_meta.get("_clean", True) and _has_existing_archive_doc(rel, cfg, available=available, claimed=claimed):
+            existing_sha = (
+                local_docs_map.get(rel, {}).get("sha256")
+                or available.get(rel, {}).get("sha256")
+                or (cfg.get("_prior_docs") or {}).get(rel, {}).get("sha256")
+            )
+            if existing_sha:
+                claimed.setdefault(rel, existing_sha)
+            continue
         if rel in claimed:
             if checksum == claimed[rel]:
                 if oc_key and oc_meta.get("_clean"):

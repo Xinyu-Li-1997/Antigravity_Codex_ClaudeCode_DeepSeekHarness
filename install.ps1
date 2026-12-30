@@ -107,7 +107,7 @@ function Quote-WindowsArg {
 $exePath = $null
 $launcherArgs = @()
 
-# 1. 优先探测用户态独立 uv Python 3.14（正式版严格优先于 rc/beta/alpha 预发布版）与常见官方安装位置
+# 1. 优先探测用户态独立 uv Python 3.14（先按补丁号降序，同补丁号下正式版高于 rc/beta/alpha 预发布版）与常见官方安装位置
 $directCandidates = @()
 if ($env:APPDATA) {
     $uvRoot = Join-Path $env:APPDATA "uv\python"

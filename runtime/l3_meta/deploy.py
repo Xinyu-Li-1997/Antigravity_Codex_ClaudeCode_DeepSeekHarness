@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import hashlib
 import json
@@ -37,7 +38,7 @@ _HISTORICAL_SKILL_DIR_NAMES = frozenset({
     "self-check",
 })
 
-# 共享合并型宿主配置文件（由各自的受管区段/JSON/TOML 合并器单独管理，不进入整文件哈希删除账本）
+# 共享合并型宿主配置文件（由各自的受管区段、JSON 或 TOML 合并器单独管理，不进入整文件哈希删除清单）
 _SHARED_MERGED_HOST_RELPATHS: dict[str, frozenset[str]] = {
     "antigravity": frozenset({"rules/AGENTS.md", "hooks.json", render.USER_GUARD_MANIFEST_FILE}),
     "codex": frozenset({"AGENTS.md", "hooks.json", "config.toml", render.USER_GUARD_MANIFEST_FILE}),
@@ -203,7 +204,7 @@ def iter_flat_layer_scripts(repo: Path, rel_layer_dir: str) -> list[Path]:
 
 
 def _queue_retire_candidate_dirs(plan: DeployPlan, candidate_dirs: set[Path]) -> None:
-    """仅对显式候选旧目录按自底向上归纳回收空化目录，严格排除含活跃写入/迁移目标或保留用户文件的目录。"""
+    """仅对显式候选旧目录按自底向上归纳回收空化目录，严格排除含活跃写入、迁移目标或保留用户文件的目录。"""
     active_targets = set(plan.writes) | {dst for _, dst in plan.migrations} | set(plan.preserved_user_files)
     retire_file_set = set(plan.retire_files)
     retire_dir_set = set(plan.retire_dirs)
@@ -223,7 +224,7 @@ def _queue_retire_candidate_dirs(plan: DeployPlan, candidate_dirs: set[Path]) ->
 
 
 def _retire_matching_pyc(plan: DeployPlan, py_path: Path) -> None:
-    """仅清理已退役或卸载的受管 .py 模块对应的 __pycache__/<stem>.*.pyc，不触碰用户自建脚本字节码。"""
+    """仅清理已退役或卸载的受管 `.py` 模块对应的 `__pycache__/<stem>.*.pyc`，不触碰用户自建脚本字节码。"""
     if py_path.suffix.lower() != ".py":
         return
     cache_dir = py_path.parent / "__pycache__"
@@ -248,7 +249,7 @@ def _read_repo_version(repo: Path) -> str:
 
 
 def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, bytes]]:
-    """从单一源码树 runtime/ 与 template/skills/ 组装双布局独立可运行的各技能文件映射（捆绑同目录 core.py）。"""
+    """从单一源码树 `runtime/` 与 `template/skills/` 组装双布局独立可运行的各技能文件映射（捆绑同目录 `core.py`）。"""
     core_bytes = _read_repo_bytes(repo, "runtime/l0_core/core.py")
     out: dict[str, dict[str, bytes]] = {}
 
@@ -267,12 +268,19 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
         for req_s in ("catalog.py", "peer_agent.py", "peer_worktree.py", "select_card.py", "slice_budget.py", "r6_verify.py"):
             if f"scripts/{req_s}" not in interop_scripts:
                 raise ValueError(f"runtime/l2_interop/ 缺少必需脚本 {req_s}")
+        interop_fixtures: dict[str, bytes] = {}
+        l2_attacks = repo / "tests/fixtures/l2/stream_and_r6_attacks.json"
+        if core.win_fs_path(l2_attacks).is_file():
+            interop_fixtures["fixtures/stream_and_r6_attacks.json"] = _read_repo_bytes(
+                repo, "tests/fixtures/l2/stream_and_r6_attacks.json"
+            )
         out["cae-interop"] = {
             **legal_files,
             "SKILL.md": _read_repo_bytes(repo, "template/skills/cae-interop/SKILL.md"),
             "fleet_profile.json": _read_repo_bytes(repo, "template/skills/cae-interop/fleet_profile.json"),
             "scripts/core.py": core_bytes,
             **interop_scripts,
+            **interop_fixtures,
         }
 
     if "cae-history" in skills:
@@ -408,6 +416,36 @@ def _rules(plan: DeployPlan, path: Path, block: str | None) -> None:
         plan.retire_files.append(path)
 
 
+def _owned_legacy_hook_scripts(root: Path, ledger: Mapping[str, set[str]]) -> tuple[set[str], set[str]]:
+    """返回默认始终包含当前使用的 uguard_hook.py 及目标钩子目录下已按历史摘要确认归属的脚本集合，以及因当前目录缺失同名文件而仅限本目录匹配的候选名集合。"""
+    hooks_dir = root / "hooks"
+    allowed: set[str] = {"uguard_hook.py"}
+    extra_script_names: set[str] = set()
+    for hname in render._HOOK_SCRIPTS:
+        if hname == "uguard_hook.py":
+            continue
+        rel = f"hooks/{hname}"
+        hfile = hooks_dir / hname
+        if not core.is_safe_local_path(hfile):
+            continue
+        fs_h = core.win_fs_path(hfile)
+        if not fs_h.exists():
+            if not os.path.lexists(fs_h):
+                extra_script_names.add(hname.lower())
+            continue
+        if not fs_h.is_file():
+            continue
+        try:
+            if fs_h.lstat().st_size > _MANAGED_FILE_MAX_BYTES:
+                continue
+            raw_h = _read_file(hfile)
+        except (OSError, ValueError):
+            continue
+        if raw_h is not None and hashlib.sha256(raw_h).hexdigest() in ledger.get(rel, set()):
+            allowed.add(hname.lower())
+    return allowed, extra_script_names
+
+
 def _hooks(
     plan: DeployPlan,
     root: Path,
@@ -415,6 +453,8 @@ def _hooks(
     desired: dict[str, Any] | None,
     *,
     standalone: bool = False,
+    managed_hook_scripts: set[str] | frozenset[str] | None = None,
+    extra_script_names: set[str] | frozenset[str] | None = None,
 ) -> None:
     path = root / ("settings.json" if client == "claude" and not standalone else "hooks.json")
     raw = _config_text(plan, path)
@@ -428,6 +468,8 @@ def _hooks(
             remove_only=desired is None,
             hooks_dir=root / "hooks",
             section=section,
+            managed_hook_scripts=managed_hook_scripts,
+            extra_script_names=extra_script_names,
         )
     except ValueError as exc:
         raise ValueError(f"钩子配置文件解析失败 ({path}): {exc}") from exc
@@ -443,6 +485,91 @@ _KNOWN_AGY_MARKERS = (
     render.USER_GUARD_MANIFEST_FILE,
     render.AGY_OWNERSHIP_FILE,
 )
+_AGY_RETAINED_LOCAL_FILES = frozenset({
+    "skills/cae-interop/fleet_profile.local.json",
+    "skills/cae-harness/fleet_profile.local.json",
+})
+_AGY_RETAINED_LOCAL_DIRS = frozenset({
+    "skills",
+    "skills/cae-interop",
+    "skills/cae-harness",
+    ".cae-session-state",
+    "hooks",
+    "hooks/state",
+    "hooks/logs",
+})
+
+
+def _is_agy_retained_residue_only(root: Path) -> bool:
+    """判断 Antigravity 插件目录是否仅残留卸载后合法保留的个人配置或运行态目录，以允许在同一目录重新安装。"""
+    fs_root = core.win_fs_path(root)
+    if not fs_root.is_dir() or not core.is_safe_local_path(root):
+        return False
+    saw_marker = False
+
+    def _walk_dir(cur_fs: Path, prefix_parts: tuple[str, ...]) -> bool:
+        nonlocal saw_marker
+        with os.scandir(cur_fs) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    return False
+                rel_parts = (*prefix_parts, entry.name)
+                if core.is_reparse_or_link(root.joinpath(*rel_parts)):
+                    return False
+                fold_parts = tuple(p.casefold() for p in rel_parts)
+                rel_fold = "/".join(fold_parts)
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+                if fold_parts[0] == ".cae-session-state":
+                    if len(fold_parts) == 1:
+                        if not is_dir:
+                            return False
+                        saw_marker = True
+                        if not _walk_dir(Path(entry.path), rel_parts):
+                            return False
+                    elif is_dir:
+                        saw_marker = True
+                        if not _walk_dir(Path(entry.path), rel_parts):
+                            return False
+                    elif is_file:
+                        saw_marker = True
+                    else:
+                        return False
+                    continue
+                if len(fold_parts) >= 2 and fold_parts[0] == "hooks" and fold_parts[1] in ("state", "logs"):
+                    if len(fold_parts) == 2:
+                        if not is_dir:
+                            return False
+                        saw_marker = True
+                        if not _walk_dir(Path(entry.path), rel_parts):
+                            return False
+                    elif is_dir:
+                        saw_marker = True
+                        if not _walk_dir(Path(entry.path), rel_parts):
+                            return False
+                    elif is_file:
+                        saw_marker = True
+                    else:
+                        return False
+                    continue
+                if is_dir:
+                    if rel_fold not in _AGY_RETAINED_LOCAL_DIRS:
+                        return False
+                    if not _walk_dir(Path(entry.path), rel_parts):
+                        return False
+                    continue
+                if is_file and rel_fold in _AGY_RETAINED_LOCAL_FILES:
+                    saw_marker = True
+                    continue
+                return False
+        return True
+
+    try:
+        if not _walk_dir(fs_root, ()):
+            return False
+    except OSError:
+        return False
+    return saw_marker
 
 
 def _verify_antigravity_target_ownership(root: Path, *, for_uninstall: bool = False) -> None:
@@ -463,7 +590,7 @@ def _verify_antigravity_target_ownership(root: Path, *, for_uninstall: bool = Fa
     if not fs_root.exists():
         return
     has_marker = any(core.win_fs_path(root / rel).is_file() for rel in _KNOWN_AGY_MARKERS)
-    if has_marker:
+    if has_marker or _is_agy_retained_residue_only(root):
         return
     if any(fs_root.iterdir()):
         action = "卸载" if for_uninstall else "覆盖安装"
@@ -471,7 +598,7 @@ def _verify_antigravity_target_ownership(root: Path, *, for_uninstall: bool = Fa
 
 
 def _detect_agy_legacy_host_keys_readonly(root: Path) -> list[str]:
-    """只读检测宿主机 ~/.gemini/config/{config.json,mcp_config.json} 中旧版可能残留的 user-guard 键（零写入）。"""
+    """只读检测宿主机 `~/.gemini/config/{config.json,mcp_config.json}` 中旧版可能残留的 user-guard 键（零写入）。"""
     if root.parent.name != "plugins":
         return []
     cfg_dir = root.parent.parent
@@ -544,14 +671,27 @@ def _cleanup_agy_legacy_host_keys_on_uninstall(plan: DeployPlan, root: Path) -> 
                         else:
                             _config_write(plan, cfg_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
                 elif prev_marker is None:
-                    # 无归属清单时，显式卸载清理 plugins.user-guard 专属残留键，绝不触碰其他插件与设置
-                    plugins_next = {k: v for k, v in plugins.items() if k != "user-guard"}
-                    data_next = dict(data)
-                    if plugins_next:
-                        data_next["plugins"] = plugins_next
+                    # 无归属清单时，若 plugins.user-guard 含用户额外自定义键则仅剥离受管 enabled 键，绝不误删用户自定义字段与其他插件
+                    plugins_next = dict(plugins)
+                    changed_ug = True
+                    if isinstance(ug_val, dict):
+                        ug_kept = {k: v for k, v in ug_val.items() if k != "enabled"}
+                        if ug_kept:
+                            if "enabled" in ug_val:
+                                plugins_next["user-guard"] = ug_kept
+                            else:
+                                changed_ug = False
+                        else:
+                            plugins_next.pop("user-guard", None)
                     else:
-                        data_next.pop("plugins", None)
-                    _config_write(plan, cfg_path, json.dumps(data_next, ensure_ascii=False, indent=2) + "\n")
+                        plugins_next.pop("user-guard", None)
+                    if changed_ug:
+                        data_next = dict(data)
+                        if plugins_next:
+                            data_next["plugins"] = plugins_next
+                        else:
+                            data_next.pop("plugins", None)
+                        _config_write(plan, cfg_path, json.dumps(data_next, ensure_ascii=False, indent=2) + "\n")
 
     mcp_path = cfg_dir / "mcp_config.json"
     if core.is_safe_local_path(mcp_path) and core.win_fs_path(mcp_path).is_file():
@@ -588,7 +728,7 @@ def _normalize_ledger_hashes(raw_entry: Any) -> set[str]:
 
 
 def load_legacy_v7_ledger(repo: Path | None = None) -> dict[str, dict[str, set[str]]]:
-    """只读加载 runtime/l3_meta/legacy_v7_hashes.json 历史受管文件 SHA-256 账本。"""
+    """只读加载 `runtime/l3_meta/legacy_v7_hashes.json` 历史受管文件 SHA-256 记录表。"""
     lpath = (repo / "runtime/l3_meta/legacy_v7_hashes.json") if repo is not None else _LEGACY_V7_HASHES_PATH
     fs_lpath = core.win_fs_path(lpath)
     if not fs_lpath.is_file():
@@ -759,10 +899,8 @@ def _resolve_client_historical_ledger(
 
     if existing_manifest is not None:
         merged = {rel: set(hs) for rel, hs in existing_manifest["files"].items()}
-        v7_map = v7_ledger_all.get(client) or {}
-        for retired_rel in _RETIRED_BY_CLIENT.get(client, frozenset()):
-            if retired_rel in v7_map:
-                merged.setdefault(retired_rel, set()).update(v7_map[retired_rel])
+        for v7_rel, v7_hashes in (v7_ledger_all.get(client) or {}).items():
+            merged.setdefault(v7_rel, set()).update(v7_hashes)
         return merged
     return {rel: set(hs) for rel, hs in (v7_ledger_all.get(client) or {}).items()}
 
@@ -814,8 +952,15 @@ def _effective_hook_cfg_text(plan: DeployPlan, path: Path) -> str | None:
         return None
 
 
-def _custom_referenced_hook_relpaths(plan: DeployPlan, root: Path, client: str) -> set[str]:
-    """提取合并后仍保留在配置中的用户自定义钩子命令所引用的 hooks/ 下脚本相对路径，防止误删。"""
+def _custom_referenced_hook_relpaths(
+    plan: DeployPlan,
+    root: Path,
+    client: str,
+    *,
+    managed_hook_scripts: set[str] | frozenset[str] | None = None,
+    extra_script_names: set[str] | frozenset[str] | None = None,
+) -> set[str]:
+    """提取合并后仍保留在配置中的用户自定义钩子命令所引用的 `hooks/` 下脚本相对路径，防止误删。"""
     if client in ("dsh", "opencode"):
         return set()
     if client == "antigravity":
@@ -853,7 +998,12 @@ def _custom_referenced_hook_relpaths(plan: DeployPlan, root: Path, client: str) 
                     if not isinstance(entry, dict):
                         continue
                     cmd = entry.get("command")
-                    if not isinstance(cmd, str) or render._managed_command(cmd, hooks_dir):
+                    if not isinstance(cmd, str) or render._managed_command(
+                        cmd,
+                        hooks_dir,
+                        managed_hook_scripts=managed_hook_scripts,
+                        extra_script_names=extra_script_names,
+                    ):
                         continue
                     norm_cmd = cmd.replace("\\", "/")
                     try:
@@ -888,7 +1038,7 @@ def _iter_managed_scope_files(
     plan: DeployPlan,
     script_rels: set[str],
 ) -> tuple[list[Path], set[Path]]:
-    """枚举目标端受管子目录（skills/cae-*、hooks/、agents/、commands/ 等）及账本登记路径下的存量文件与候选空目录。"""
+    """枚举目标端受管子目录（`skills/cae-*`、`hooks/`、`agents/`、`commands/` 等）及历史哈希记录路径下的存量文件与候选空目录。"""
     fs_root = core.win_fs_path(root)
     if not fs_root.is_dir() or not core.is_safe_local_path(root):
         return [], set()
@@ -930,27 +1080,27 @@ def _iter_managed_scope_files(
                 if rel_posix not in shared_skip:
                     found_files[rel_posix] = clean_item
 
-    # 1. skills/cae-* 及已知历史受管技能子目录
+    # 1. `skills/cae-*` 及已知历史受管技能子目录（先按目录名过滤再访问属性，彻底跳过用户自建非 `cae-*` 技能子目录）
     skills_dir = root / "skills"
     fs_skills = core.win_fs_path(skills_dir)
     if fs_skills.is_dir() and core.is_safe_local_path(skills_dir):
         cand_dirs.add(skills_dir)
         for child_fs in sorted(fs_skills.iterdir()):
-            if not child_fs.is_dir():
-                continue
             cname = child_fs.name
-            if cname.startswith("cae-") or cname in _HISTORICAL_SKILL_DIR_NAMES:
+            if not (cname.startswith("cae-") or cname in _HISTORICAL_SKILL_DIR_NAMES):
+                continue
+            if child_fs.is_dir():
                 _scan_subtree(skills_dir / cname)
 
-    # 2. hooks/（跳过 hooks/state 与 hooks/logs 运行期会话数据）
+    # 2. `hooks/`（跳过 `hooks/state` 与 `hooks/logs` 运行期会话数据）
     if client not in ("dsh", "opencode") or core.win_fs_path(root / "hooks").is_dir():
         _scan_subtree(root / "hooks", skip_hook_runtime_state=True)
 
-    # 3. agents/
+    # 3. `agents/`
     if client != "dsh" or core.win_fs_path(root / "agents").is_dir():
         _scan_subtree(root / "agents")
 
-    # 4. 仅检查 5 个已退役受管命令路径，不整树扫描用户自建 commands/ 目录
+    # 4. 仅检查 5 个已退役受管命令路径，不整树扫描用户自建 `commands/` 目录
     if client in ("claude", "opencode"):
         cmds_dir = root / "commands"
         for crel in _RETIRED_COMMAND_RELPATHS:
@@ -959,7 +1109,7 @@ def _iter_managed_scope_files(
                 found_files[crel] = cpath
                 cand_dirs.add(cmds_dir)
 
-    # 5. Antigravity 插件专属根目录顶层与 assets/
+    # 5. Antigravity 插件专属根目录顶层与 `assets/`
     if client == "antigravity":
         _scan_subtree(root / "assets")
         for top_fs in sorted(fs_root.iterdir()):
@@ -969,13 +1119,19 @@ def _iter_managed_scope_files(
                 if rel_p not in shared_skip and core.is_safe_local_path(top_p):
                     found_files[rel_p] = top_p
 
-    # 6. 账本中显式登记的其余存量相对路径（如历史顶层归属标记）
+    # 6. 历史哈希记录表中显式登记的其余存量相对路径（跳过非受管 `skills/<非 cae-*>` 用户技能目录）
     for lrel in sorted(ledger_relpaths):
         if lrel in shared_skip or lrel in found_files:
             continue
-        if os.path.normcase(lrel).replace("\\", "/").startswith(("hooks/state/", "hooks/logs/")):
+        norm_lrel = lrel.replace("\\", "/").lstrip("/")
+        if os.path.normcase(norm_lrel).startswith(("hooks/state/", "hooks/logs/")):
             continue
-        lp = root.joinpath(*lrel.split("/"))
+        lparts = norm_lrel.split("/")
+        if len(lparts) >= 2 and lparts[0] == "skills" and not (
+            lparts[1].startswith("cae-") or lparts[1] in _HISTORICAL_SKILL_DIR_NAMES
+        ):
+            continue
+        lp = root.joinpath(*lparts)
         if core.is_safe_local_path(lp) and core.win_fs_path(lp).is_file():
             found_files[lrel] = lp
             for par in lp.parents:
@@ -986,6 +1142,25 @@ def _iter_managed_scope_files(
     return ordered, cand_dirs
 
 
+def _read_candidate_legacy_bytes(plan: DeployPlan, fpath: Path) -> tuple[bytes | None, bool]:
+    """安全读取待核对存量文件：对超过 32 MiB 的用户大文件免读直接归类保留，防止触发体积异常中止。"""
+    if not core.is_safe_local_path(fpath):
+        return None, True
+    fs_p = core.win_fs_path(fpath)
+    try:
+        st = fs_p.lstat()
+    except FileNotFoundError:
+        plan.observed[fpath] = None
+        return None, False
+    except OSError:
+        return None, True
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MANAGED_FILE_MAX_BYTES:
+        return None, True
+    raw = _read_file(fpath)
+    plan.observed[fpath] = raw
+    return raw, False
+
+
 def _reconcile_legacy_with_hash_ledger(
     plan: DeployPlan,
     root: Path,
@@ -993,13 +1168,30 @@ def _reconcile_legacy_with_hash_ledger(
     ledger: dict[str, set[str]],
     canonical_templates: Mapping[str, set[str]] | None = None,
     historical_scripts: Iterable[str] = (),
+    *,
+    managed_hook_scripts: set[str] | frozenset[str] | None = None,
+    extra_script_names: set[str] | frozenset[str] | None = None,
 ) -> None:
     """按历史静态哈希与规范化模板精确清理未改动旧受管文件，完整保留用户自建与已改写文件。"""
     if client == "claude" and core.win_fs_path(root / "hooks.json").is_file():
-        _hooks(plan, root, client, None, standalone=True)
+        _hooks(
+            plan,
+            root,
+            client,
+            None,
+            standalone=True,
+            managed_hook_scripts=managed_hook_scripts,
+            extra_script_names=extra_script_names,
+        )
 
     active_paths = set(plan.writes) | {src for src, _ in plan.migrations} | {dst for _, dst in plan.migrations}
-    protected_hook_rels = _custom_referenced_hook_relpaths(plan, root, client)
+    protected_hook_rels = _custom_referenced_hook_relpaths(
+        plan,
+        root,
+        client,
+        managed_hook_scripts=managed_hook_scripts,
+        extra_script_names=extra_script_names,
+    )
     canon_map = canonical_templates or {}
     script_rels = {p.relative_to(root).as_posix() for p in plan.writes if p.is_relative_to(root)}
     existing_files, cand_dirs = _iter_managed_scope_files(
@@ -1009,12 +1201,18 @@ def _reconcile_legacy_with_hash_ledger(
     for fpath in existing_files:
         if fpath in active_paths or fpath in plan.retire_files or fpath in plan.preserved_user_files:
             continue
-        raw = _read_file(fpath)
-        plan.observed[fpath] = raw
-        if raw is None:
-            continue
         rel = fpath.relative_to(root).as_posix()
         is_known_legacy_path = (rel in ledger) or (rel in canon_map)
+        raw, oversized_or_special = _read_candidate_legacy_bytes(plan, fpath)
+        if oversized_or_special:
+            plan.preserved_user_files.append(fpath)
+            reason = "用户已手工修改历史文件" if is_known_legacy_path else "未登记的用户自建文件"
+            note = f"保留{reason}: {fpath}"
+            if note not in plan.preserved_notes:
+                plan.preserved_notes.append(note)
+            continue
+        if raw is None:
+            continue
         matched = _matches_historical_or_canonical_hash(rel, raw, ledger, canon_map)
 
         if matched and rel.casefold() not in protected_hook_rels:
@@ -1130,6 +1328,11 @@ def build_install_plan(
         if client != "dsh":
             for fname, text in render.render_agent_cards(agents_spec, ctx).items():
                 plan.writes[root / "agents" / fname] = text.encode("utf-8")
+        managed_hooks, extra_script_names = (
+            _owned_legacy_hook_scripts(root, client_ledger)
+            if client not in ("dsh", "opencode")
+            else (None, None)
+        )
         if client not in ("dsh", "opencode"):
             for rel, content in hook_map.items():
                 plan.writes[root / "hooks" / rel] = content
@@ -1138,6 +1341,8 @@ def build_install_plan(
                 root,
                 client,
                 render.render_hooks_json(client, py_exe, root, platform_name=ctx.platform),
+                managed_hook_scripts=managed_hooks,
+                extra_script_names=extra_script_names,
             )
 
         codex_cfg_own: dict[str, Any] | None = None
@@ -1166,7 +1371,7 @@ def build_install_plan(
                 plan.writes[root / name] = _read_repo_bytes(repo, f"template/user-guard/{name}")
             for name in ("LICENSE", "NOTICE"):
                 plan.writes[root / name] = _read_repo_bytes(repo, name)
-            # H10 边界：Antigravity 官方默认启用插件，安装与升级严禁读取或改写宿主机 ~/.gemini/config/{config.json,mcp_config.json}
+            # H10 边界：Antigravity 官方默认启用插件，安装与升级严禁读取或改写宿主机 `~/.gemini/config/{config.json,mcp_config.json}`
         elif client == "codex":
             cfg = root / "config.toml"
             prev_codex_own = prev_manifest.get("codex_config_ownership") if prev_manifest else None
@@ -1234,7 +1439,14 @@ def build_install_plan(
                 plan.preserved_notes.append(f"新旧个人配置不同，保留两份供核对: {old_local}")
 
         _reconcile_legacy_with_hash_ledger(
-            plan, root, client, client_ledger, client_canon, v7_ledger_all.get(client, {}),
+            plan,
+            root,
+            client,
+            client_ledger,
+            client_canon,
+            v7_ledger_all.get(client, {}),
+            managed_hook_scripts=managed_hooks,
+            extra_script_names=extra_script_names,
         )
 
     return plan
@@ -1419,15 +1631,32 @@ def apply_plan(
             if parent in path.parents:
                 retire_dirs.update(d for d in path.parents if parent in d.parents)
 
+    migration_map: dict[Path, Path] = dict(plan.migrations)
+    ordered_changes = (
+        list(changes.items())
+        if dry_run
+        else [
+            *(kv for kv in changes.items() if kv[1][1] is not None),
+            *(kv for kv in changes.items() if kv[1][1] is None),
+        ]
+    )
+
     try:
         if not dry_run and any(before is not None for before, _ in changes.values()):
             backup_dir = _backup_root(sandbox)
             _write_backup(changes, backup_dir)
-        for path, (before, after) in changes.items():
+        for path, (before, after) in ordered_changes:
             if dry_run:
                 action = "RETIRE" if after is None else "WRITE"
-                print(f"[Dry-Run {action}] {path}")
+                try:
+                    print(f"[Dry-Run {action}] {path}")
+                except (BrokenPipeError, OSError):
+                    pass
                 continue
+            if path in migration_map and after is None:
+                mig_dst = migration_map[path]
+                if _read_file(mig_dst) != before:
+                    raise ValueError(f"删除迁移源文件前目标个人配置未写入磁盘或字节不一致: {path} -> {mig_dst}")
             if path in plan.duplicate_profiles and _read_file(plan.duplicate_profiles[path]) != before:
                 raise ValueError(f"删除前个人配置已变化: {path}")
             if _read_file(path) != before:
@@ -1457,15 +1686,22 @@ def apply_plan(
             _remove_sandbox_backup(backup_dir)
             backup_dir = None
     if dry_run:
-        for dpath in sorted(retire_dirs):
-            if core.win_fs_path(dpath).is_dir():
-                print(f"[Dry-Run RETIRE DIR] {dpath}")
-        for src, dst in plan.migrations:
-            print(f"[Dry-Run MIGRATE] {src} -> {dst}")
-        for p_keep in plan.preserved_user_files:
-            print(f"[Dry-Run PRESERVE] {p_keep}")
-    for note in plan.preserved_notes:
-        print(f"[*] {note}", file=sys.stderr)
+        try:
+            for dpath in sorted(retire_dirs):
+                if core.win_fs_path(dpath).is_dir():
+                    print(f"[Dry-Run RETIRE DIR] {dpath}")
+            for src, dst in plan.migrations:
+                print(f"[Dry-Run MIGRATE] {src} -> {dst}")
+            for p_keep in plan.preserved_user_files:
+                print(f"[Dry-Run PRESERVE] {p_keep}")
+        except (BrokenPipeError, OSError):
+            pass
+    if plan.preserved_notes:
+        try:
+            for note in plan.preserved_notes:
+                print(f"[*] {note}", file=sys.stderr)
+        except (BrokenPipeError, OSError):
+            pass
     changed = sum(path in plan.writes for path in changes)
     return {
         "ok": True,
@@ -1490,7 +1726,7 @@ def uninstall_clients(
     sandbox: bool = True,
     undo: ChangeSet | None = None,
 ) -> dict[str, Any]:
-    """先解析全部配置，再按哈希账本与分发清单精确卸载（移除 runtime_only 死参，回退 Codex config.toml，保留全部用户文件）。"""
+    """先解析全部配置，再按历史哈希清单与受管清单精确卸载（移除未使用的 runtime_only 参数，回退 Codex config.toml，保留全部用户文件）。"""
     _validate_roots(targets, clients)
     plan = DeployPlan()
     payloads = _skill_payloads(repo, ACTIVE_SKILLS)
@@ -1517,12 +1753,32 @@ def uninstall_clients(
         client_canon = v7_canon_all.get(client) or {}
 
         # 1. 回退共享宿主配置文件中的受管区段
+        managed_hooks, extra_script_names = (
+            _owned_legacy_hook_scripts(root, combined_ledger)
+            if client not in ("dsh", "opencode")
+            else (None, None)
+        )
         rules_name = {"antigravity": "rules/AGENTS.md", "claude": "CLAUDE.md"}.get(client, "AGENTS.md")
         _rules(plan, root / rules_name, None)
         if client not in ("dsh", "opencode"):
-            _hooks(plan, root, client, None)
+            _hooks(
+                plan,
+                root,
+                client,
+                None,
+                managed_hook_scripts=managed_hooks,
+                extra_script_names=extra_script_names,
+            )
         if client == "claude" and core.win_fs_path(root / "hooks.json").is_file():
-            _hooks(plan, root, client, None, standalone=True)
+            _hooks(
+                plan,
+                root,
+                client,
+                None,
+                standalone=True,
+                managed_hook_scripts=managed_hooks,
+                extra_script_names=extra_script_names,
+            )
 
         if client == "codex":
             codex_cfg = root / "config.toml"
@@ -1621,7 +1877,13 @@ def uninstall_clients(
                 for name in ("LICENSE", "NOTICE"):
                     current_expected_bytes.setdefault(name, set()).add(_read_repo_bytes(repo, name))
 
-        protected_hook_rels = _custom_referenced_hook_relpaths(plan, root, client)
+        protected_hook_rels = _custom_referenced_hook_relpaths(
+            plan,
+            root,
+            client,
+            managed_hook_scripts=managed_hooks,
+            extra_script_names=extra_script_names,
+        )
         existing_files, cand_dirs = _iter_managed_scope_files(
             root, client, set(combined_ledger) | set(client_canon),
             plan=plan, script_rels=set(current_expected_bytes),
@@ -1629,8 +1891,11 @@ def uninstall_clients(
         for fpath in existing_files:
             if fpath in plan.retire_files:
                 continue
-            raw = _read_file(fpath)
-            plan.observed[fpath] = raw
+            raw, oversized_or_special = _read_candidate_legacy_bytes(plan, fpath)
+            if oversized_or_special:
+                if fpath not in plan.preserved_user_files:
+                    plan.preserved_user_files.append(fpath)
+                continue
             if raw is None:
                 continue
             rel = fpath.relative_to(root).as_posix()
@@ -1643,9 +1908,17 @@ def uninstall_clients(
             if client == "antigravity" and rel == render.AGY_OWNERSHIP_FILE:
                 try:
                     agy_own_obj = json.loads(raw.decode("utf-8-sig"))
-                    is_valid_agy_own = isinstance(agy_own_obj, dict) and (
-                        agy_own_obj.get("plugin") == "user-guard"
-                        or bool(set(agy_own_obj) & {"added_paths", "created_file", "managed_files"})
+                    is_valid_agy_own = (
+                        isinstance(agy_own_obj, dict)
+                        and type(agy_own_obj.get("schema")) is int
+                        and agy_own_obj["schema"] == 1
+                        and (
+                            agy_own_obj.get("plugin") == "user-guard"
+                            or (
+                                type(agy_own_obj.get("added_enabled")) is bool
+                                and set(agy_own_obj.keys()) <= {"schema", "added_enabled", "created_from"}
+                            )
+                        )
                     )
                 except (UnicodeDecodeError, ValueError):
                     is_valid_agy_own = False

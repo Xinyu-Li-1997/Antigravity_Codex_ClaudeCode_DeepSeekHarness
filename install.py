@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 if sys.version_info < (3, 14):
     sys.stderr.write(
         f"[!] 需要 Python 3.14+（当前 {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}）。\n"
-        "    请运行 `uv python install 3.14` 或使用 install.ps1 / install.sh 自动定位独立 Python 3.14。\n"
+        "    请运行 `uv python install 3.14`，或使用 `install.ps1` 与 `install.sh` 自动定位独立 Python 3.14。\n"
     )
     raise SystemExit(2)
 
@@ -48,16 +48,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-test", action="store_true", help="跳过安装前离线自测")
     p.add_argument("--runtime-only", action="store_true", help="仅安装运行期配置（规则、钩子、cae-interop 与 cae-history），跳过 cae-axioms、cae-numerical 与 cae-writing")
     p.add_argument("--no-zotero", action="store_true", help="跳过 Zotero MCP 自动探测补齐")
-    p.add_argument("--probe-apps", action="store_true", help="只读探测五端 CLI、CC Switch 与 Zotero MCP 状态并输出 JSON")
-    p.add_argument("--audit-upgrade", action="store_true", help="只读核对五端受管文件差异与历史遗留文件并输出 JSON")
-    p.add_argument("--full-scan", action="store_true", help="只读全面检查五端安装状态、公开最新版本、CC Switch 配置、更新适配与模型建议")
+    actions = p.add_mutually_exclusive_group()
+    actions.add_argument("--probe-apps", action="store_true", help="只读探测五端 CLI、CC Switch 与 Zotero MCP 状态并输出 JSON")
+    actions.add_argument("--audit-upgrade", action="store_true", help="只读核对五端受管文件差异与历史遗留文件并输出 JSON")
+    actions.add_argument("--full-scan", action="store_true", help="只读全面检查五端安装状态、公开最新版本、CC Switch 配置、更新适配与模型建议")
     p.add_argument("--offline", action="store_true", help="配合 --full-scan 使用：跳过联网查询，仅核对本机与仓库基线")
     p.add_argument("--local-only", action="store_true", help="仅在当前宿主侧执行（适用于安装、卸载、--audit-upgrade 与 --full-scan），不跨侧联动 WSL")
-    p.add_argument("--verify-charter", action="store_true", help="运行仓库规范核验脚本，检查 CHARTER.md 规定的八项基本规范")
-    p.add_argument("--export-panorama", action="store_true", help="导出或核对架构流程图与形式核验流程图两张静态 SVG")
+    actions.add_argument("--verify-charter", action="store_true", help="运行仓库规范核验脚本，检查 CHARTER.md 规定的八项基本规范")
+    actions.add_argument("--export-panorama", action="store_true", help="导出或核对架构流程图与形式核验流程图两张静态 SVG")
     p.add_argument("--check", action="store_true", help="配合 --export-panorama 使用：仅核对现有静态 SVG 是否与生成脚本一致")
-    p.add_argument("--panorama-output", default="", help="配合 --export-panorama 使用：可选指定架构流程图 .svg 的输出路径")
-    p.add_argument("--uninstall", action="store_true", help="精确卸载受管文件与受管规则区段（保留区段外自定义规则与 fleet_profile.local.json）")
+    p.add_argument("--panorama-output", default=None, help="配合 --export-panorama 使用：单独指定架构流程图 .svg 的输出或核对路径（指定后仅处理架构流程图）")
+    actions.add_argument("--uninstall", action="store_true", help="精确卸载受管文件与受管规则区段（保留区段外自定义规则与 fleet_profile.local.json）")
     p.add_argument("--target-dir", help="Antigravity 插件安装目录（默认 ~/.gemini/config/plugins/user-guard）")
     p.add_argument("--codex-home", help="Codex 配置目录（默认 ~/.codex）")
     p.add_argument("--claude-home", help="Claude Code 配置目录（默认 ~/.claude）")
@@ -69,9 +70,13 @@ def _build_parser() -> argparse.ArgumentParser:
 _RUNTIME_ONLY_TEST_TARGETS: tuple[str, ...] = (
     "tests.test_l0_core",
     "tests.test_l1_continuity",
+    "tests.test_l1_extra",
     "tests.test_l2_interop",
+    "tests.test_l2_extra",
     "tests.test_history",
+    "tests.test_history_extra",
     "tests.test_l3_meta_install",
+    "tests.test_l3_extra",
     "tests.test_repo_hygiene",
     "tests.test_evolve_and_charter.TestRuntimeEvolveAndGuards",
 )
@@ -136,7 +141,20 @@ def _run_wsl_cascade(extra_args: list[str], *, timeout: int = 90) -> dict[str, A
     if "--audit-upgrade" in extra_args and "ok" not in parsed:
         summary = parsed.get("summary")
         ok = isinstance(summary, dict) and summary.get("all_aligned") is True
-    return {"ok": ok, "returncode": proc.returncode, "result": parsed}
+    out: dict[str, Any] = {"ok": ok, "returncode": proc.returncode, "result": parsed}
+    if "dry_run" in parsed:
+        out["dry_run"] = parsed["dry_run"]
+    return out
+
+
+def _wsl_dry_run_aligned(wsl_res: dict[str, Any], expected_dry_run: bool) -> bool:
+    if "dry_run" in wsl_res:
+        raw_dr = wsl_res.get("dry_run")
+    elif isinstance(wsl_res.get("result"), dict) and "dry_run" in wsl_res["result"]:
+        raw_dr = wsl_res["result"].get("dry_run")
+    else:
+        return False
+    return isinstance(raw_dr, bool) and bool(raw_dr) == bool(expected_dry_run)
 
 
 def _wsl_options(args: argparse.Namespace) -> list[str]:
@@ -152,8 +170,10 @@ def _wsl_options(args: argparse.Namespace) -> list[str]:
 
 def _main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    if (args.check or args.panorama_output) and not args.export_panorama:
+    if (args.check or args.panorama_output is not None) and not args.export_panorama:
         raise ValueError("--check 和 --panorama-output 须与 --export-panorama 一同使用")
+    if args.panorama_output is not None and not args.panorama_output.strip():
+        raise ValueError("--panorama-output 输出路径不能为空")
     if args.offline and not args.full_scan:
         raise ValueError("--offline 须与 --full-scan 一同使用")
     for option in ("target_dir", "codex_home", "claude_home", "dsh_home", "opencode_home"):
@@ -167,7 +187,7 @@ def _main(argv: list[str] | None = None) -> int:
         dsh_home=args.dsh_home,
         opencode_home=args.opencode_home,
     )
-    sandbox = any((args.target_dir, args.codex_home, args.claude_home, args.dsh_home, args.opencode_home))
+    custom_targets = any((args.target_dir, args.codex_home, args.claude_home, args.dsh_home, args.opencode_home))
     clients = deploy.expand_apps(args.app)
 
     if args.probe_apps:
@@ -177,7 +197,7 @@ def _main(argv: list[str] | None = None) -> int:
     if args.audit_upgrade:
         report = deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, python_exe=sys.executable,
                                       runtime_only=args.runtime_only, no_zotero=args.no_zotero)
-        if _should_cascade_wsl(args, sandbox=sandbox):
+        if _should_cascade_wsl(args, sandbox=custom_targets):
             wsl_res = _run_wsl_cascade(["--audit-upgrade", *_wsl_options(args)], timeout=45)
             report["wsl"] = wsl_res
             remote = wsl_res.get("result")
@@ -253,13 +273,13 @@ def _main(argv: list[str] | None = None) -> int:
     if args.full_scan:
         report = evolve.full_scan(
             REPO_ROOT, targets, python_exe=sys.executable, offline=args.offline,
-            local_only=args.local_only or sandbox, app=args.app,
+            local_only=args.local_only or custom_targets, app=args.app,
             runtime_only=args.runtime_only, no_zotero=args.no_zotero,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    if sandbox:
+    if custom_targets:
         overrides = dict(
             antigravity=args.target_dir,
             codex=args.codex_home,
@@ -275,13 +295,15 @@ def _main(argv: list[str] | None = None) -> int:
         sys.stderr.write("[!] 安装前离线单测未通过，已中止写入。\n")
         return 1
 
-    cascade = _should_cascade_wsl(args, sandbox=sandbox)
+    cascade = _should_cascade_wsl(args, sandbox=custom_targets)
     flags = _wsl_options(args)
     flags += ["--uninstall"] if args.uninstall else ["--skip-test"]
     flags.append("--yes")
     if cascade and not args.dry_run:
         preview = _run_wsl_cascade([*flags, "--dry-run"])
-        if not preview.get("ok"):
+        if not preview.get("ok") or not _wsl_dry_run_aligned(preview, True):
+            if preview.get("ok") and not _wsl_dry_run_aligned(preview, True):
+                preview = {**preview, "ok": False, "error": "wsl_dry_run_mismatch"}
             print(json.dumps({"ok": False, "wsl_preflight": preview}, ensure_ascii=False))
             return 1
 
@@ -300,14 +322,29 @@ def _main(argv: list[str] | None = None) -> int:
     undo = deploy.ChangeSet()
     if plan is None:
         res = deploy.uninstall_clients(REPO_ROOT, targets, clients=clients, dry_run=args.dry_run,
-                                       sandbox=sandbox, undo=undo)
+                                       sandbox=False, undo=undo)
     else:
-        res = deploy.apply_plan(plan, dry_run=args.dry_run, sandbox=sandbox, undo=undo)
+        res = deploy.apply_plan(plan, dry_run=args.dry_run, sandbox=False, undo=undo)
     if cascade:
-        wsl_res = _run_wsl_cascade(
-            [*flags, *(["--dry-run"] if args.dry_run else [])],
-            timeout=90 if args.dry_run else 180,
-        )
+        try:
+            wsl_res = _run_wsl_cascade(
+                [*flags, *(["--dry-run"] if args.dry_run else [])],
+                timeout=90 if args.dry_run else 180,
+            )
+        except KeyboardInterrupt:
+            res["ok"] = False
+            res["interrupted"] = True
+            if not args.dry_run:
+                try:
+                    undo.rollback()
+                    res["local_rolled_back"] = True
+                except RuntimeError as exc:
+                    res["local_rolled_back"] = False
+                    res["rollback_error"] = str(exc)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 130
+        if wsl_res.get("ok") and not _wsl_dry_run_aligned(wsl_res, bool(args.dry_run)):
+            wsl_res = {**wsl_res, "ok": False, "error": "wsl_dry_run_mismatch"}
         res["wsl_sync"] = wsl_res
         if not wsl_res.get("ok"):
             res["ok"] = False
@@ -325,6 +362,8 @@ def _main(argv: list[str] | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
+    except KeyboardInterrupt:
+        return 130
     except (ValueError, OSError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1

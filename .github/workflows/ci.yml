@@ -351,14 +351,26 @@ jobs:
                   [*py, "install.py", "--verify-charter"],
                   cwd=repo, env=lean_free_env, capture_output=True, text=True, encoding="utf-8",
               )
-              assert charter_no_lean.returncode != 0, "Charter check must fail when Lean 4.36.0 is absent"
+              assert charter_no_lean.returncode == 1, (
+                  f"Charter check must exit with code 1 when Lean 4.36.0 is absent (got {charter_no_lean.returncode}): {charter_no_lean.stderr}"
+              )
+              no_lean_report = json.loads(charter_no_lean.stdout)
+              assert no_lean_report.get("ok") is False, no_lean_report
+              assert no_lean_report.get("failed_checks") == ["4_axioms_and_lean_single_source"], no_lean_report.get("failed_checks")
+              norm4_check = (no_lean_report.get("checks") or {}).get("4_axioms_and_lean_single_source") or {}
+              assert norm4_check.get("lean_kernel_replayed") is False, norm4_check
+              norm4_issues = norm4_check.get("issues") or []
+              assert any(
+                  "宿主未安装固定版本 Lean 4.36.0" in str(msg) and "无法完成规范 4 要求的真实内核重放" in str(msg)
+                  for msg in norm4_issues
+              ), norm4_issues
 
               for extra_flags in (["--dry-run"], [], ["--audit-upgrade"]):
                   cmd = [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--runtime-only", "--yes", *extra_flags]
                   check = subprocess.run(cmd, cwd=repo, env=lean_free_env, check=True, text=True, encoding="utf-8", capture_output=True)
                   if extra_flags == ["--audit-upgrade"]:
                       summary = json.loads(check.stdout)["summary"]
-                      assert summary["runtime_only"] and summary["all_aligned"], summary
+                      assert summary.get("runtime_only") is True and summary.get("all_aligned") is True, summary
               for home in map(pathlib.Path, all_args[1::2]):
                   assert (home / "skills/cae-interop/SKILL.md").is_file()
                   assert (home / "skills/cae-history/SKILL.md").is_file()

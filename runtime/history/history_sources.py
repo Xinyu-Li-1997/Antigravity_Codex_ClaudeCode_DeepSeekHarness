@@ -681,8 +681,10 @@ def _decode(rec, *envelopes):
                 return [("user", text) for text in card_events.user_texts(raw)]
             return []
         if payload.get('type') in ('function_call', 'custom_tool_call', 'function_call_output', 'custom_tool_call_output'):
-            return _blocks([payload])
+            return [("assistant" if typ == "text" else typ, txt) for typ, txt in _blocks([payload])]
         return _decode(payload, rec) if payload.get('type') in ('message', None) else []
+    if card_events.kind(rec) in ("tool_use", "tool_call", "function_call", "custom_tool_call"):
+        return [("assistant" if typ == "text" else typ, txt) for typ, txt in _blocks([rec])]
     if msg and card_events.kind(rec) in ("", "user", "assistant", "human", "model", "agent", "message"):
         raw = msg.get("content")
         role = sanitize._text(msg.get("role") or kind).lower()
@@ -845,20 +847,36 @@ def _agy_tool_paths(row) -> list[str]:
                 if isinstance(aval, dict):
                     for pkey in _AGY_TOOL_PATH_KEYS:
                         add_path(aval.get(pkey))
-    for container in (row, _mapping(row.get("metadata")), _mapping(row.get("userInput"))):
+    for container in (row, _mapping(row.get("metadata")), _mapping(row.get("userInput")), pr):
         for ukey in ("workspaceUris", "workspace_uris", "corpusNames"):
             uval = container.get(ukey)
             if isinstance(uval, list):
                 for item in uval:
                     add_path(item)
+        for skey in ("workspacePath", "workspace_path", "workspaceUri", "workspace_uri"):
+            sval = container.get(skey)
+            if isinstance(sval, str):
+                add_path(sval)
+            elif isinstance(sval, list):
+                for item in sval:
+                    add_path(item)
     return out
 
 
+def _normalize_dir_field(raw):
+    if isinstance(raw, str) and raw.lstrip().lower().startswith("file:"):
+        if "\x00" in raw or "%00" in raw.lower():
+            return "\x00"
+        decoded = _decode_file_uri_path(raw)
+        return decoded if decoded else raw
+    return raw
+
+
 def _event_directories(row):
-    """转录与数据库均须核对外层、元数据与消息载荷中的显式工作目录。"""
+    """转录与数据库均须核对外层、元数据与消息载荷中的显式工作目录（兼容 `file://` URI）。"""
     detail = _mapping(row.get("data"))
     return tuple(
-        obj[key]
+        _normalize_dir_field(obj[key])
         for record in (*card_events.carriers(row), detail, _mapping(detail.get("message")))
         for obj in card_events._metadata(record)
         for key in ("cwd", "project_path", "workspacePath", "workspace_path")
@@ -897,9 +915,69 @@ def _codex_parent(header):
                           or spawn.get("parent_thread_id"))
 
 
+def _is_subagent_notification_row(row: dict, row_tag: str, row_pay: dict) -> bool:
+    if _hidden(row) or _hidden(row_pay):
+        return False
+    if row_tag == "response_item":
+        role = sanitize._text(row_pay.get("role") or row_pay.get("author")).lower()
+        if row_pay.get("type") not in ("message", None) or role not in ("user", "human"):
+            return False
+        raw = _filter_user_content_blocks(row_pay.get("content", row_pay.get("parts")), row, row_pay)
+    elif row_tag == "event_msg" and card_events.kind(row_pay) == "user_message":
+        raw = _filter_user_content_blocks(row_pay.get("message"), row, row_pay)
+    else:
+        return False
+    cleaned = [c for txt in card_events.user_texts(raw) if (c := sanitize.clean(txt))]
+    return bool(cleaned) and all(c.startswith("<subagent_notification>") for c in cleaned)
+
+
+def _bind_obs_row_turn(row: dict, row_turn: str) -> dict:
+    def _sync_dict(d: dict, depth: int = 0) -> dict:
+        if depth > 16:
+            return d
+        out: dict | None = None
+        for k in ("turn_id", "turnId"):
+            if k in d and d[k] != row_turn:
+                if out is None:
+                    out = dict(d)
+                out[k] = row_turn
+        for mk in ("metadata", "internal_chat_message_metadata_passthrough"):
+            mv = d.get(mk)
+            if isinstance(mv, dict):
+                nmv = _sync_dict(mv, depth + 1)
+                if nmv is not mv:
+                    if out is None:
+                        out = dict(d)
+                    out[mk] = nmv
+        return out if out is not None else d
+
+    obs = _sync_dict(row)
+    pay = obs.get("payload")
+    if isinstance(pay, dict):
+        npay = _sync_dict(pay)
+        if npay is not pay:
+            if obs is row:
+                obs = dict(row)
+            obs["payload"] = npay
+    ecol = obs.get("_echo_columns")
+    if isinstance(ecol, dict):
+        necol = _sync_dict(ecol)
+        if necol is not ecol:
+            if obs is row:
+                obs = dict(row)
+            obs["_echo_columns"] = necol
+    pay_after = obs.get("payload")
+    if not any(isinstance(o, dict) and any(k in o for k in ("turn_id", "turnId")) for o in (obs, pay_after)):
+        obs = {**obs, "turn_id": row_turn}
+    return obs
+
+
 def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
     """只投影可见文本、工具名和记录归属，用户事件能否采用由上层统一裁定。"""
     previous = None
+    last_raw_echo = None
+    carry_role = ""
+    carry_open_tags: list[str] = []
     inherited = None
     foreign = False
     saw_human_user = False
@@ -907,26 +985,60 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
     cards = card_events.CardTracker(meta.get("sid", ""))
     seen_inputs = {}
     issue_count = len(issues)
+    turn_seq = 0
+    explicit_ctx_turn = ""
+    active_turn = "\x00turn:0"
+    turn_has_event = False
+    turn_has_reply = False
+    turn_saw_unnumbered_env = False
+
+    def _reset_turn(new_explicit: str = "") -> None:
+        nonlocal turn_seq, explicit_ctx_turn, active_turn, turn_has_event, turn_has_reply, turn_saw_unnumbered_env
+        nonlocal previous, last_raw_echo
+        if new_explicit:
+            explicit_ctx_turn = new_explicit
+            active_turn = new_explicit
+        else:
+            turn_seq += 1
+            explicit_ctx_turn = ""
+            active_turn = f"\x00turn:{turn_seq}"
+        turn_has_event = False
+        turn_has_reply = False
+        turn_saw_unnumbered_env = False
+        previous = None
+        last_raw_echo = None
+
     for row in records:
         # 行读取器遇到损坏或过大的记录时会跳过该行并登记问题，不能再假定两行相邻。
         if len(issues) != issue_count:
             cards.reset()
+            carry_role = ""
+            carry_open_tags = []
+            _reset_turn()
             issue_count = len(issues)
         if not isinstance(row, dict):
             cards.reset()
+            carry_role = ""
+            carry_open_tags = []
+            _reset_turn()
             issues.append("invalid_event")
+            issue_count = len(issues)
             continue
         kind = row.get("type")
         header = _mapping(row.get("payload")) if kind == "session_meta" else {}
         detail = _mapping(row.get("data"))
-        directories = (header.get("cwd"), *_event_directories(row))
+        directories = (_normalize_dir_field(header.get("cwd")), *_event_directories(row))
         if _denied_cwd(directories, exclusions):
             meta["_denied"] = True
         try:
             sid = card_events.declared_session_id(row)
         except ValueError:
             cards.reset()
+            carry_role = ""
+            carry_open_tags = []
+            _reset_turn()
             issues.append("mixed_session")
+            issue_count = len(issues)
             inherited = None
             if kind == "session_meta":
                 foreign = True
@@ -935,13 +1047,19 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
             continue
         if sid and meta.setdefault("sid", sid) != sid:
             cards.reset()
-            # 父头须与原始会话目录一致。登记的项目根和 Stop 事件目录都不能充当父链证据。
+            carry_role = ""
+            carry_open_tags = []
+            _reset_turn()
+            # 父会话头记录须与原始会话目录一致。登记的项目根和 Stop 事件目录都不能充当父链证据。
+            meta_cwd = _normalize_dir_field(meta.get("cwd"))
             if (kind == "session_meta" and sid == inherited and any(directories)
-                    and all(sanitize._text(value) and meta.get("cwd") and Path(value) == Path(meta["cwd"])
+                    and all(sanitize._text(value) and sanitize._text(meta_cwd)
+                            and Path(os.path.normpath(_normalize_dir_field(value))) == Path(os.path.normpath(meta_cwd))
                             for value in directories if value)):
                 inherited = _codex_parent(header)
                 continue
             issues.append("mixed_session")
+            issue_count = len(issues)
             inherited = None
             if kind == "session_meta":
                 foreign = True
@@ -991,7 +1109,8 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
             non_subagent_fork = True
         parent_implies_subagent = bool(meta.get("parent")) and not non_subagent_fork
         if (
-            row.get("isSidechain")
+            card_events._is_truthy_flag(row.get("isSidechain"))
+            or card_events._is_truthy_flag(row.get("is_sidechain"))
             or row.get("agentId")
             or row.get("agent_id")
             or dsh_is_subagent
@@ -1033,40 +1152,156 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
             if len(seen_inputs) >= 4096:
                 seen_inputs.pop(next(iter(seen_inputs)))
             seen_inputs[key] = None
-        fallback = None if branch else echoes.observe(row)
+        row_tag = card_events.kind(row)
+        row_pay = _mapping(row.get("payload"))
+        turn_sources = (
+            row,
+            row_pay,
+            *card_events._metadata(row),
+            *card_events._metadata(row_pay),
+            _mapping(row.get("_echo_columns")),
+        )
+        has_turn_key = any(
+            isinstance(obj, dict) and any(k in obj for k in ("turn_id", "turnId"))
+            for obj in turn_sources
+        )
+        turn_raw_vals = [
+            obj[k]
+            for obj in turn_sources
+            if isinstance(obj, dict)
+            for k in ("turn_id", "turnId")
+            if k in obj and obj[k] is not None
+        ]
+        turn_vals = [
+            s
+            for v in turn_raw_vals
+            if not isinstance(v, bool) and (s := str(v).strip())
+        ]
+        row_turn = (
+            turn_vals[0]
+            if (turn_vals and len(turn_vals) == len(turn_raw_vals) and all(t == turn_vals[0] for t in turn_vals))
+            else ""
+        )
+        is_subagent_notif = not branch and _is_subagent_notification_row(row, row_tag, row_pay)
+        if row_tag == "turn_context":
+            if row_turn:
+                if row_turn != active_turn:
+                    _reset_turn(row_turn)
+            elif turn_has_event or explicit_ctx_turn:
+                _reset_turn()
+        elif not branch:
+            if row_turn and row_turn != active_turn:
+                _reset_turn(row_turn)
+            elif not has_turn_key and turn_has_reply and not is_subagent_notif and (
+                (row_tag == "response_item" and row_pay.get("role") in ("user", "human"))
+                or (row_tag == "event_msg" and card_events.kind(row_pay) == "user_message")
+            ):
+                _reset_turn()
+        obs_row = row
+        is_pure_env = False
+        if not branch and not is_subagent_notif and row_tag in ("response_item", "event_msg"):
+            if not has_turn_key:
+                if (
+                    row_tag == "response_item"
+                    and row_pay.get("role") in ("user", "human")
+                    and card_events.kind(row_pay) in ("", "message")
+                ):
+                    env_txt = echoes._single_text(row, row_pay, "content")
+                    env_m = echoes._environment.match(env_txt) if env_txt else None
+                    is_pure_env = bool(env_m and env_m.end() == len(env_txt))
+                if is_pure_env:
+                    turn_saw_unnumbered_env = True
+                elif row_tag == "response_item" or explicit_ctx_turn or not turn_saw_unnumbered_env:
+                    obs_row = {**row, "turn_id": active_turn}
+            elif row_turn:
+                obs_row = _bind_obs_row_turn(row, row_turn)
+        fallback = None if (branch or is_subagent_notif) else echoes.observe(obs_row)
+        if not branch and not is_subagent_notif and (
+            fallback is not None
+            or (row_tag == "response_item" and row_pay.get("role") in ("user", "human") and not is_pure_env)
+        ):
+            turn_has_event = True
         try:
             reply = cards.observe(row)
             if reply and reply.answer:
+                carry_role = ""
+                carry_open_tags = []
+                last_raw_echo = None
                 prefix = "" if re.match(r"^Q1[ \t]*[:：]", reply.answer) else "A1: "
                 events = [("user", "【提问卡选择】\n" + prefix + reply.answer)]
             else:
                 events = _decode(row)
         except (TypeError, ValueError, RecursionError):
+            carry_role = ""
+            carry_open_tags = []
+            _reset_turn()
             issues.append("invalid_event")
+            issue_count = len(issues)
             continue
+        cur_turn = row_turn or active_turn
         for role, text in events:
-            body = sanitize.safe_message(sanitize.clean(text, issues), issues)
+            role = "assistant" if role == "text" else role
+            if role == "user" and branch:
+                role = "agent_input"
+            if role == "user" and not branch and not has_turn_key and turn_has_reply and not is_subagent_notif:
+                _reset_turn()
+                cur_turn = active_turn
+            if not branch:
+                turn_has_event = True
+                if role in ("assistant", "tool", "receipt"):
+                    turn_has_reply = True
             if role == "tool":
+                carry_role = ""
+                carry_open_tags = []
+                last_raw_echo = None
+                body = sanitize.safe_message(sanitize.clean(text, issues), issues)
                 if not body:
                     body = "工具返回结果"
                 else:
                     tool = body if re.fullmatch(r"[\w.-]{1,100}", body) else "工具"
                     body = "调用工具: " + tool
-            elif not body:
-                continue
-            if role == "user" and branch:
-                role = "agent_input"
+            else:
+                if (
+                    role == "assistant"
+                    and kind in ("event_msg", "response_item")
+                    and last_raw_echo is not None
+                    and last_raw_echo[0] in ("event_msg", "response_item")
+                    and last_raw_echo[0] != kind
+                    and not (last_raw_echo[1] and cur_turn and last_raw_echo[1] != cur_turn)
+                    and last_raw_echo[2:] == (role, text)
+                ):
+                    last_raw_echo = None
+                    previous = None
+                    continue
+                last_raw_echo = (kind, cur_turn, role, text)
+                if role != carry_role:
+                    carry_role = role
+                    carry_open_tags = []
+                cleaned, carry_open_tags = sanitize.clean_stateful(text, carry_open_tags, issues)
+                body = sanitize.safe_message(cleaned, issues)
+                if not body:
+                    continue
             if role == "user" and body.startswith("<subagent_notification>"):
                 role = "receipt"
             if role == "user":
                 saw_human_user = True
-            if (role == "assistant" and kind in ("event_msg", "response_item") and previous and
-                    previous[0] in ("event_msg", "response_item") and previous[0] != kind and previous[1:] == (role, body)):
+            if (
+                role == "assistant"
+                and kind in ("event_msg", "response_item")
+                and previous is not None
+                and previous[0] in ("event_msg", "response_item")
+                and previous[0] != kind
+                and not (previous[1] and cur_turn and previous[1] != cur_turn)
+                and previous[2:] == (role, body)
+            ):
                 previous = None
+                last_raw_echo = None
                 continue
-            previous = (kind, role, body)
+            previous = (kind, cur_turn, role, body)
             event = (role, body, stamp, meta.get("branch", ""))
+            issue_count = len(issues)
             yield fallback, (*event, origin) if with_origin else event
+        issue_count = len(issues)
 
 
 def _open_binary(path, flags):
@@ -1304,7 +1539,7 @@ def session_doc(cfg, meta, client, events, fallback, *, extra_ids=()):
     if meta.get("parent"):
         body.append("父会话 `" + sanitize.digest('session', client, meta['parent'], '') + "`")
     for typ, text, stamp, branch in events:
-        label = {"user": "用户", "assistant": "助手", "receipt": "子代理回执",
+        label = {"user": "用户", "assistant": "助手", "text": "助手", "receipt": "子代理回执",
                  "agent_input": "子代理输入", "tool": "执行摘要"}[typ]
         time_label = stamp or row['stamp'] or '时间未知'
         body.extend(("", f"## {time_label}　{label}", ""))
@@ -1722,6 +1957,8 @@ def _opencode_visible_part(prec: dict, issues) -> tuple[str, dict] | None:
         or _opencode_flag_true(prec.get("synthetic"))
         or _opencode_flag_true(prec.get("ignored"))
         or _opencode_flag_true(prec.get("hidden"))
+        or _opencode_flag_true(prec.get("isSidechain"))
+        or _opencode_flag_true(prec.get("is_sidechain"))
     ):
         return None
     pdata = _opencode_parse_json_dict(prec.get("data"), issues)
@@ -1741,8 +1978,10 @@ def _opencode_visible_part(prec: dict, issues) -> tuple[str, dict] | None:
     return ("tool" if is_tool else "text"), pdata
 
 
-def _opencode_inline_blocks(mdata):
-    """无独立分段时，内联文字与独立文字分段共用可见性和正文类型检查。"""
+def _opencode_inline_blocks(mdata, issues=None):
+    """无独立分段时，内联分段统一复用 _opencode_visible_part 的可见性与工具名提取规则。"""
+    if card_events.opencode_hidden(mdata):
+        return
     if "text" not in mdata and "content" not in mdata:
         return
     text = mdata.get("text")
@@ -1753,13 +1992,26 @@ def _opencode_inline_blocks(mdata):
         yield "unresolved", ""
     else:
         for item in raw:
-            if (isinstance(item, dict) and "functionCall" not in item and not item.get("thought")
-                    and item.get("type", "text") in ("text", "input_text", "output_text")):
-                visible = _opencode_visible_part({"data": item, "type": "text"}, None)
-                if visible:
-                    yield visible[0], visible[1].get("text", "")
+            if isinstance(item, str):
+                yield "text", item
+                continue
+            if not isinstance(item, dict):
+                yield "unresolved", ""
+                continue
+            if card_events.opencode_hidden(item, allow_tool_role=True):
+                continue
+            ptype = sanitize._text(item.get("type")).strip().casefold()
+            prec = {"data": item, "type": ptype or ("text" if "text" in item else "")}
+            visible = _opencode_visible_part(prec, issues)
+            if visible is None:
+                continue
+            vkind, pdata = visible
+            if vkind == "unresolved":
+                yield "unresolved", ""
+            elif vkind == "tool":
+                yield "tool", card_events.opencode_tool_name(pdata) or "工具"
             else:
-                yield from _blocks([item])
+                yield "text", pdata.get("text", "")
 
 
 def _opencode_has_text(parts, mdata=None) -> bool:
@@ -1778,7 +2030,10 @@ def _opencode_extract_session_events(con, sid, msg_cols, part_cols, sess_stamp, 
     q = core.quote_sqlite_ident
     msg_want = [
         c
-        for c in ("id", "role", "type", "seq", "synthetic", "ignored", "hidden", "time_created", "time_updated", "data")
+        for c in (
+            "id", "role", "type", "seq", "synthetic", "ignored", "hidden",
+            "isSidechain", "is_sidechain", "time_created", "time_updated", "data",
+        )
         if c in msg_cols
     ]
     msg_order_parts = []
@@ -1803,6 +2058,8 @@ def _opencode_extract_session_events(con, sid, msg_cols, part_cols, sess_stamp, 
             "synthetic",
             "ignored",
             "hidden",
+            "isSidechain",
+            "is_sidechain",
             "call_id",
             "time_created",
             "time_updated",
@@ -1830,6 +2087,8 @@ def _opencode_extract_session_events(con, sid, msg_cols, part_cols, sess_stamp, 
 
     events = []
     unresolved_text = False
+    carry_role = ""
+    carry_open_tags: list[str] = []
     for mrow in msg_rows:
         mrec = dict(zip(msg_want, mrow))
         mid = sanitize._text(mrec.get("id"))
@@ -1840,7 +2099,11 @@ def _opencode_extract_session_events(con, sid, msg_cols, part_cols, sess_stamp, 
         if mdata is None:
             mdata = {}
         mpath = _mapping(mdata.get("path"))
-        raw_msg_dirs = (mpath.get("cwd"), mpath.get("root"), *_event_directories(mdata))
+        raw_msg_dirs = (
+            _normalize_dir_field(mpath.get("cwd")),
+            _normalize_dir_field(mpath.get("root")),
+            *_event_directories(mdata),
+        )
         if any(isinstance(d, str) and "\x00" in d for d in raw_msg_dirs):
             raise ValueError("invalid_directory")
         clean_msg_dirs = [
@@ -1865,22 +2128,26 @@ def _opencode_extract_session_events(con, sid, msg_cols, part_cols, sess_stamp, 
             or _opencode_flag_true(mrec.get("synthetic"))
             or _opencode_flag_true(mrec.get("ignored"))
             or _opencode_flag_true(mrec.get("hidden"))
+            or _opencode_flag_true(mrec.get("isSidechain"))
+            or _opencode_flag_true(mrec.get("is_sidechain"))
         ):
             continue
-        merged_mdata = {
-            **{k: mrec[k] for k in ("role", "type") if mrec.get(k) is not None and k not in mdata},
-            **mdata,
-        }
-        if card_events.opencode_hidden(merged_mdata) or mdata.get("summary") is True:
+        if card_events.opencode_hidden(mdata) or mdata.get("summary") is True:
             continue
-        raw_role = sanitize._text(mdata.get("role") or mrec.get("role") or mrec.get("type") or mdata.get("type")).strip().casefold()
+        col_role = sanitize._text(mrec.get("role")).strip().casefold()
+        raw_role = col_role or sanitize._text(mdata.get("role") or mrec.get("type") or mdata.get("type")).strip().casefold()
         role = {"human": "user", "model": "assistant", "agent": "assistant"}.get(raw_role, raw_role)
         if role in ("", "message") or (invalid_data and role in ("user", "assistant")):
-            # 先完成其余消息的目录排除检查。没有可见正文的坏消息不阻止保留同场有效消息。
+            # 先完成其余消息的目录排除检查。没有可见正文的无效消息不阻止保留同一会话有效消息。
+            carry_role = ""
+            carry_open_tags = []
             unresolved_text = unresolved_text or _opencode_has_text(msg_parts, mdata)
             continue
         if role not in ("user", "assistant"):
             continue
+        if role != carry_role:
+            carry_role = role
+            carry_open_tags = []
         mtime_obj = _mapping(mdata.get("time"))
         msg_stamp = sanitize._time(
             mrec.get("time_created")
@@ -1907,7 +2174,8 @@ def _opencode_extract_session_events(con, sid, msg_cols, part_cols, sess_stamp, 
                     or prec.get("time_updated")
                 ) or msg_stamp
                 if kind == "text":
-                    cleaned = sanitize.safe_message(sanitize.clean(pdata["text"], issues), issues)
+                    cleaned_raw, carry_open_tags = sanitize.clean_stateful(pdata["text"], carry_open_tags, issues)
+                    cleaned = sanitize.safe_message(cleaned_raw, issues)
                     if not cleaned:
                         continue
                     if emitted and emitted[-1][0] == role:
@@ -1916,25 +2184,30 @@ def _opencode_extract_session_events(con, sid, msg_cols, part_cols, sess_stamp, 
                     else:
                         emitted.append((role, cleaned, part_stamp, ""))
                 else:
+                    carry_open_tags = []
                     tname = card_events.opencode_tool_name(pdata)
                     clean_tool = sanitize.safe_message(sanitize.clean(tname, issues), issues) if tname else ""
                     tool_label = clean_tool if re.fullmatch(r"[\w.-]{1,100}", clean_tool) else "工具"
                     emitted.append(("tool", "调用工具: " + tool_label, part_stamp, ""))
         else:
-            for btype, btext in _opencode_inline_blocks(mdata):
+            for btype, btext in _opencode_inline_blocks(mdata, issues):
                 if btype == "unresolved":
                     unresolved_text = True
                     continue
-                cleaned = sanitize.safe_message(sanitize.clean(btext, issues), issues)
                 if btype == "tool":
+                    carry_open_tags = []
+                    cleaned = sanitize.safe_message(sanitize.clean(btext, issues), issues)
                     tool_label = cleaned if re.fullmatch(r"[\w.-]{1,100}", cleaned) else "工具"
                     emitted.append(("tool", "调用工具: " + tool_label if cleaned else "工具返回结果", msg_stamp, ""))
-                elif cleaned:
-                    if emitted and emitted[-1][0] == role:
-                        prev_role, prev_body, prev_stamp, prev_branch = emitted[-1]
-                        emitted[-1] = (prev_role, prev_body + "\n" + cleaned, prev_stamp, prev_branch)
-                    else:
-                        emitted.append((role, cleaned, msg_stamp, ""))
+                else:
+                    cleaned_raw, carry_open_tags = sanitize.clean_stateful(btext, carry_open_tags, issues)
+                    cleaned = sanitize.safe_message(cleaned_raw, issues)
+                    if cleaned:
+                        if emitted and emitted[-1][0] == role:
+                            prev_role, prev_body, prev_stamp, prev_branch = emitted[-1]
+                            emitted[-1] = (prev_role, prev_body + "\n" + cleaned, prev_stamp, prev_branch)
+                        else:
+                            emitted.append((role, cleaned, msg_stamp, ""))
         events.extend(emitted)
     if unresolved_text:
         raise ValueError("unresolved_message")
@@ -2009,8 +2282,13 @@ def _project_docs(root, cfg, issues, *, small=False):
     eff_excl = sanitize.effective_exclusions(cfg)
     if private_session_tree(root) or sanitize.is_excluded_path(root, eff_excl):
         return
-    root = sanitize.safe_path(root)
-    if not core.win_fs_path(root).is_dir():
+    try:
+        root = sanitize.safe_path(root)
+        is_dir = core.win_fs_path(root).is_dir()
+    except (OSError, ValueError):
+        issues.append("unreadable_directory")
+        return
+    if not is_dir:
         issues.append("project_unavailable")
         return
     sources = [root / '.cae/project_anchors.md', root / 'project_anchors.md']

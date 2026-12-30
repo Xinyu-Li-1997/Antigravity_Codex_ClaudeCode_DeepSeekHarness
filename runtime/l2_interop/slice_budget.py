@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""跨端与本端子代理双约束分片预算及父节点聚合上限计算器（Python 3.14 标准库）。"""
+"""跨端与本端子代理上下文窗口比例与 UTF-8 字节上限分片预检及父节点聚合上限计算器（Python 3.14 标准库）。"""
 
 from __future__ import annotations
 
@@ -33,10 +33,12 @@ except ModuleNotFoundError as _exc:
     import core  # type: ignore[no-redef]
 
 DEFAULT_TOKEN_BUDGET_RATIO: float = 0.40
+_DEFAULT_TOKEN_BUDGET_RATIO_FRAC: Fraction = Fraction(str(DEFAULT_TOKEN_BUDGET_RATIO))
 DEFAULT_MAX_RAW_UTF8_BYTES: int = 245_760  # 240 KiB
 AUDIT_MAX_RAW_UTF8_BYTES: int = 122_880  # 120 KiB
 DEFAULT_MAX_FANOUT: int = 6
 DEFAULT_MAX_RECEIPT_BYTES: int = 4096
+_MAX_FULL_STATS_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 _GLOB_BRACKET_RE = re.compile(r"\[[^\]]+\]")
 _LINE_RANGE_RE = re.compile(r"(.+)#L([1-9][0-9]*)-L([1-9][0-9]*)")
 _BLOCK_BYTES = 64 * 1024
@@ -61,8 +63,8 @@ class _Counts:
             else:
                 self.astral += 1
 
-    def weight(self) -> float:
-        return (self.ascii / 3.2 + self.bmp * 1.15 + self.astral * 3.0) * 1.35
+    def weight(self) -> Fraction:
+        return (Fraction(self.ascii, 16) * 5 + Fraction(self.bmp * 23, 20) + self.astral * 3) * Fraction(27, 20)
 
     def result(self) -> tuple[int, int, int, int]:
         return math.ceil(self.weight()), self.raw, self.ascii, self.bmp + self.astral
@@ -75,12 +77,12 @@ def estimate_tokens(text: str) -> tuple[int, int, int, int]:
 
 def _parse_file(item: str | Path) -> tuple[str, int, int | None]:
     raw = str(item)
-    if not raw.partition("#L")[0].strip():
+    if not raw.partition("#")[0].strip():
         raise ValueError("分片文件名不能为空")
-    if "#L" not in raw:
+    if "#" not in raw:
         return raw, 1, None
     match = _LINE_RANGE_RE.fullmatch(raw)
-    if not match or "#L" in match[1]:
+    if not match or "#" in match[1]:
         raise ValueError(f"分片行段格式非法: {item}")
     start, end = int(match[2]), int(match[3])
     if start > end:
@@ -89,7 +91,7 @@ def _parse_file(item: str | Path) -> tuple[str, int, int | None]:
 
 
 def _count_file(path: Path, start: int, end: int | None, counts: _Counts,
-                byte_limit: int, token_limit: int) -> None:
+                stats_byte_cap: int = _MAX_FULL_STATS_BYTES) -> bool:
     if not core.is_safe_local_path(path):
         raise ValueError(f"分片文件路径不安全: {path}")
     target = core.win_fs_path(path)
@@ -107,19 +109,32 @@ def _count_file(path: Path, start: int, end: int | None, counts: _Counts,
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     decoder = codecs.getincrementaldecoder("utf-8")()
+    pre_exceeded = counts.raw > stats_byte_cap
+    stop_decode = pre_exceeded
+    skipped_decode = False
     with os.fdopen(os.open(target, flags), "rb") as fp:
         check_identity(os.fstat(fp.fileno()))
         # 限长 readline 可能只返回行的一部分，只有读到 LF 才推进实际行号。
         read = fp.read if end is None else fp.readline
         line, last_seen = 1, 0
-        over_limit = False
         while block := read(_BLOCK_BYTES):
             last_seen = line
-            if line >= start and not over_limit:
-                counts.add(decoder.decode(block), len(block))
-                over_limit = counts.raw > byte_limit or counts.weight() > token_limit
-            # 超限即停止计量，若尚未见到终行，只核对其是否存在。
-            if over_limit and (end is None or line == end):
+            if line >= start:
+                if not stop_decode:
+                    counts.add(decoder.decode(block), len(block))
+                    if counts.raw > stats_byte_cap:
+                        stop_decode = True
+                else:
+                    counts.raw += len(block)
+                    skipped_decode = True
+            # 整文件扫描越过 16 MiB 读取块阈值后停止读取后续块并补齐真实字节数；指定行段扫描越过 16 MiB 后停止词元解码并继续扫描换行符直至目标行尾。
+            if stop_decode and end is None:
+                pos = fp.tell()
+                if pos > anchor.st_size:
+                    raise ValueError(f"分片文件读取长度发生变化: {path}")
+                if pos < anchor.st_size:
+                    counts.raw += anchor.st_size - pos
+                    skipped_decode = True
                 break
             if end is not None and block.endswith(b"\n"):
                 if line == end:
@@ -130,9 +145,11 @@ def _count_file(path: Path, start: int, end: int | None, counts: _Counts,
                 raise ValueError(f"分片文件读取长度发生变化: {path}")
             if end is not None and last_seen < end:
                 raise ValueError(f"分片行段超出文件: {path}")
+        if not pre_exceeded and not skipped_decode:
             counts.add(decoder.decode(b"", final=True), 0)
         check_identity(os.fstat(fp.fileno()))
     check_identity(target.lstat())
+    return pre_exceeded or skipped_decode
 
 
 def _has_wildcard(raw: str) -> bool:
@@ -149,39 +166,71 @@ def _is_directory(target: Path) -> bool:
 
 def has_directory_wildcard(path_spec: str | Path, *, cwd: Path | None = None) -> bool:
     """检查分片文件白名单项是否夹带通配符或直接指向目录。"""
-    raw = str(path_spec or "").partition("#L")[0].strip()
+    raw = str(path_spec or "").partition("#")[0].strip()
     return _has_wildcard(raw) or _is_directory(core.strip_win_extended_drive(cwd or Path.cwd()) / raw)
 
 
 def preflight_slice_files(
     slice_files: Sequence[str | Path] | None, *, cwd: Path | None = None,
 ) -> list[tuple[Path, int, int | None]] | None:
-    """只检查路径和行段语法。遇到目录或通配符仍核验其余项，最后返回 None。"""
+    """读取前全量校验全部参数的路径语法、词法行段顺序与目录或通配符；遇目录或通配符仍核验其余项语法，最后返回 None。"""
     base_cwd = core.strip_win_extended_drive(cwd or Path.cwd())
     wildcard_rejected = False
     files = []
     for item in slice_files or ():
-        raw = str(item or "").strip()
-        if not raw or "\x00" in raw:
+        raw_str = str(item or "")
+        if not raw_str.strip() or "\x00" in raw_str:
             raise ValueError("分片文件名不能为空，且不得含 NUL 字符")
-        if _has_wildcard(raw):
-            wildcard_rejected = True
-            continue
         name, start, end = _parse_file(item)
         name = name.strip()
+        if _has_wildcard(name):
+            wildcard_rejected = True
+            continue
         path = core.strip_win_extended_drive(base_cwd / name)
-        if name.endswith(("/", "\\")) or _is_directory(path):
+        if _is_directory(path):
             wildcard_rejected = True
             continue
         files.append((path, start, end))
     return None if wildcard_rejected else files
 
 
+def _json_float_to_fraction(raw_num: str) -> Fraction:
+    s = raw_num.strip()
+    if len(s) > 256 or "_" in s or ((m := re.search(r"[eE][+-]?(\d+)", s)) and int(m[1]) > 400):
+        raise ValueError(f"JSON 浮点字面量超出有理数转换安全范围: {raw_num!r}")
+    return Fraction(s)
+
+
+def _parse_token_budget_ratio(raw: int | float | Fraction | str) -> Fraction:
+    max_ratio = _DEFAULT_TOKEN_BUDGET_RATIO_FRAC
+    if isinstance(raw, Fraction):
+        ratio = raw
+    elif type(raw) is int:
+        ratio = Fraction(raw)
+    elif type(raw) is float:
+        if not math.isfinite(raw):
+            raise ValueError(f"token_budget_ratio 必须为有限数值: {raw!r}")
+        ratio = Fraction(str(raw))
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s or len(s) > 256 or "_" in s or ((m := re.search(r"[eE][+-]?(\d+)", s)) and int(m[1]) > 400):
+            raise ValueError(f"token_budget_ratio 格式非法: {raw!r}")
+        try:
+            ratio = Fraction(s)
+        except (ValueError, ZeroDivisionError) as exc:
+            raise ValueError(f"token_budget_ratio 格式非法: {raw!r}") from exc
+    else:
+        raise ValueError(f"token_budget_ratio 类型非法: {raw!r}")
+    if not 0 < ratio <= max_ratio:
+        raise ValueError(f"token_budget_ratio 必须在 (0, {DEFAULT_TOKEN_BUDGET_RATIO}] 区间内: {raw!r}")
+    return ratio
+
+
 def evaluate_slice_budget(
     payload_text: str = "",
     *,
     effective_net_window_tokens: int = 200_000,
-    token_budget_ratio: float = DEFAULT_TOKEN_BUDGET_RATIO,
+    token_budget_ratio: float | Fraction | str = DEFAULT_TOKEN_BUDGET_RATIO,
     audit_mode: bool = False,
     max_raw_utf8_bytes: int | None = None,
     fanout: int = 1,
@@ -192,11 +241,16 @@ def evaluate_slice_budget(
     slice_files: Sequence[str | Path] | None = None,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
-    """核验单个子代理分片的 Token 比例与原始 UTF-8 字节双约束，以及父节点扇出与单份回执体积上限。"""
+    """核验单个子代理分片的窗口比例与原始 UTF-8 字节上限，以及主会话并发子任务数与单份回执体积上限。
+
+    读取前全量校验全部参数的词法行段顺序与通配符。当初始文本超过 16 MiB 统计上限、单文件扫描因超过
+    16 MiB 读取块阈值提前停止词元解码，或当前累计字节或估算 Token 已超出业务预算而存在尚未读取的后续
+    --file 被跳过时，返回结果附加 stats_truncated=True；若全部传入文件均已完成完整统计且仅总和超限，
+    则不设 stats_truncated，命令行返回退出码 4。
+    """
     if type(effective_net_window_tokens) is not int or effective_net_window_tokens <= 0:
         raise ValueError(f"effective_net_window_tokens 必须为正整数: {effective_net_window_tokens!r}")
-    if type(token_budget_ratio) not in (int, float) or not 0 < token_budget_ratio <= DEFAULT_TOKEN_BUDGET_RATIO:
-        raise ValueError(f"token_budget_ratio 必须在 (0, {DEFAULT_TOKEN_BUDGET_RATIO}] 区间内: {token_budget_ratio!r}")
+    budget_ratio = _parse_token_budget_ratio(token_budget_ratio)
     cap = AUDIT_MAX_RAW_UTF8_BYTES if audit_mode else DEFAULT_MAX_RAW_UTF8_BYTES
     eff_max_bytes = cap if max_raw_utf8_bytes is None else max_raw_utf8_bytes
     if type(eff_max_bytes) is not int or not 0 < eff_max_bytes <= cap:
@@ -205,15 +259,19 @@ def evaluate_slice_budget(
         raise ValueError(f"max_fanout 必须为 1 到 {DEFAULT_MAX_FANOUT} 的整数")
     if type(max_receipt_bytes) is not int or not 0 <= max_receipt_bytes <= DEFAULT_MAX_RECEIPT_BYTES:
         raise ValueError(f"max_receipt_bytes 必须为 0 到 {DEFAULT_MAX_RECEIPT_BYTES} 的整数")
-    max_tokens_allowed = int(Fraction(str(token_budget_ratio)) * effective_net_window_tokens)
+    max_tokens_allowed = int(budget_ratio * effective_net_window_tokens)
 
     files = preflight_slice_files(slice_files, cwd=cwd)
     counts = _Counts(payload_text)
+    stats_truncated = counts.raw > _MAX_FULL_STATS_BYTES
     if files is not None:
         for path, start, end in files:
-            if counts.raw > eff_max_bytes or counts.weight() > max_tokens_allowed:
+            # 单文件扫描因超过 16 MiB 读取块阈值提前停止，或当前累计字节或估算 Token 已超出业务预算而存在尚未读取的后续 --file 被跳过时，附加 stats_truncated=True；若全部文件均已完整统计且仅总和超限，则不设该标志并在命令行返回退出码 4。
+            if stats_truncated or counts.raw > eff_max_bytes or counts.weight() > max_tokens_allowed:
+                stats_truncated = True
                 break
-            _count_file(path.absolute(), start, end, counts, eff_max_bytes, max_tokens_allowed)
+            if _count_file(path.absolute(), start, end, counts, _MAX_FULL_STATS_BYTES):
+                stats_truncated = True
     est_tokens, raw_utf8_bytes, ascii_bytes, non_ascii_chars = counts.result()
 
     eff_receipt_bytes = int(receipt_bytes)
@@ -239,7 +297,7 @@ def evaluate_slice_budget(
     elif not receipt_bytes_ok:
         violated_constraint = "single_receipt_bytes_cap"
 
-    return {
+    report: dict[str, Any] = {
         "within_budget": violated_constraint is None,
         "est_tokens": est_tokens,
         "raw_utf8_bytes": raw_utf8_bytes,
@@ -258,16 +316,32 @@ def evaluate_slice_budget(
         "audit_mode": bool(audit_mode),
         "violated_constraint": violated_constraint,
     }
+    if stats_truncated:
+        report["stats_truncated"] = True
+    return report
 
 
 def _default_fixture_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "l2" / "stream_and_r6_attacks.json"
+    here = Path(__file__).resolve()
+    if len(here.parents) > 2:
+        repo_cand = here.parents[2] / "tests" / "fixtures" / "l2" / "stream_and_r6_attacks.json"
+        if core.win_fs_path(repo_cand).is_file():
+            return repo_cand
+    if len(here.parents) > 1:
+        pkg_cand = here.parents[1] / "fixtures" / "stream_and_r6_attacks.json"
+        if core.win_fs_path(pkg_cand).is_file():
+            return pkg_cand
+    base = here.parents[2] if len(here.parents) > 2 else here.parent
+    return base / "tests" / "fixtures" / "l2" / "stream_and_r6_attacks.json"
 
 
 def run_self_test(fixture_path: Path | None = None) -> dict[str, Any]:
-    """加载固定测试向量校验双约束预算与父节点扇出及回执字节上限。"""
+    """加载固定测试向量校验窗口比例与字节上限预算及父节点扇出与回执体积上限。"""
     fpath = fixture_path or _default_fixture_path()
-    data = json.loads(core.read_bounded_bytes(fpath, 4 * 1024 * 1024).decode("utf-8-sig"))
+    data = json.loads(
+        core.read_bounded_bytes(fpath, 4 * 1024 * 1024).decode("utf-8-sig"),
+        parse_float=_json_float_to_fraction,
+    )
     vectors = data.get("slice_budget_vectors")
     if not isinstance(vectors, list) or not vectors:
         raise ValueError(f"未在 {fpath} 中找到非空 slice_budget_vectors")
@@ -281,11 +355,12 @@ def run_self_test(fixture_path: Path | None = None) -> dict[str, Any]:
 
         r_gen = vec.get("receipt_generator")
         r_text = (str(r_gen["repeat_unit"]) * int(r_gen["repeat_count"])) if isinstance(r_gen, dict) else None
+        raw_ratio = vec.get("token_budget_ratio", _DEFAULT_TOKEN_BUDGET_RATIO_FRAC)
 
         res = evaluate_slice_budget(
             payload,
             effective_net_window_tokens=int(vec["model_context_window_tokens"]),
-            token_budget_ratio=float(vec.get("token_budget_ratio", DEFAULT_TOKEN_BUDGET_RATIO)),
+            token_budget_ratio=raw_ratio,
             audit_mode=bool(vec.get("audit_mode", False)),
             max_raw_utf8_bytes=int(vec["max_raw_utf8_bytes"]) if "max_raw_utf8_bytes" in vec else None,
             fanout=int(vec.get("fanout", 1)),
@@ -325,7 +400,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--audit", action="store_true", help="启用独立审查模式（原始 UTF-8 字节上限收紧至 120 KiB）")
     p.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
     p.add_argument("--window-tokens", type=int, default=200_000, help="目标模型有效净上下文窗口 Token 数")
-    p.add_argument("--ratio", type=float, default=DEFAULT_TOKEN_BUDGET_RATIO, help="分片占净窗口比例上限（默认 0.40）")
+    p.add_argument("--ratio", type=str, default=str(DEFAULT_TOKEN_BUDGET_RATIO), help="分片占净窗口比例上限（默认 0.40）")
     p.add_argument("--text", default="", help="直接传入待估算的提示词或分片文本")
     p.add_argument("--file", dest="files", action="append", default=[], help="文件路径或 path#L起始行-L结束行（含首尾，可重复指定）")
     p.add_argument("--fanout", type=int, default=1, help="主会话单轮并发子任务数（上限 6）")

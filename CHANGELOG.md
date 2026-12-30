@@ -4,33 +4,32 @@
 
 ## [8.1.0] - 2026-12-29
 
-### H1 安全加固与形式化前提核验
+### 安全加固与形式化前提核验
 
-- Lean 4.36.0 原生解析器对每份源码的导入头之后最多处理 4,096 条命令，并核对输入是否耗尽。新增声明及其传递公理闭包均禁用 `Lean.ofReduceBool` 和 `Lean.trustCompiler`。加锁核验复用同一次读取的源码计算摘要并在独立目录重编，同时核对锁定目标。
-- `T0` 检查补充前提的传递依赖，防止通过辅助定义引用原前提或目标。核验器用 `whnf` 逐层拆分合取，再为每个子句核对不可删减性见证。新增命令超限和辅助定义合取两组反例，按标识、布尔值和预期结果核对全部 23 组夹具。
+- Lean 4.36.0 原生解析器增加导入头后命令条数上限、输入耗尽与禁用编译器信任公理传递闭包校验，加锁核验复用同次读取源码在独立目录重编；`T0` 增加传递依赖检查并经 `whnf` 拆分合取子句核对不可删减性，全部 23 组夹具校验详见[首页核心机制对照表](README.md#全仓核心机制对照总览表)第 `(e)` 项。
 - 历史归档按大小写不敏感方式处理 PEM、PGP、OpenSSH 私钥标记，遮蔽残缺私钥块。终态载荷先脱敏再截取，过滤隐藏内容。剥离宿主注入文本时保留有效代码块与行内代码。定时任务拒绝空白或偏离宿主默认值的状态目录。
-- 可执行文件探测剔除相对路径、当前目录及其子目录等不安全搜索项，过滤 `PATHEXT` 中的单点扩展名。WSL 入口沿用同一探测逻辑。Windows 批处理包装器同时检查可执行路径和参数中的命令元字符。
-- OpenCode 四张只读卡统一设置 `grep: deny`，核对渲染后的权限层级与取值。禁用外部 MCP 服务时同时设置 `disabled: true` 和 `enabled: false`。
+- `install.py` 与 `probe.safe_which` 可执行文件探测采用无全局环境变量改写的过滤路径列表剔除相对路径、当前工作目录及其子目录等不安全搜索项，并在 Windows 探测实现中过滤 `PATHEXT` 的单点扩展名及沿用 `probe.safe_which` 剥离当前工作目录定位 `wsl`；`install.sh` 先通过 `try_python` 直接校验预设用户目录与 `uv` 安装目录下的独立 Python 候选，再对 `PATH` 搜索候选调用 `is_safe_path_candidate` 剔除相对路径及当前工作目录与其子目录；模板条件渲染改为单遍正则替换并拦截未定义连字符占位符与空条件标签，钩子识别兼容自由线程 `python3.14t` 并保留含引号外重定向与进程替换的用户复合命令，Windows 批处理与 PowerShell 参数转义同步处理百分号 `%` 及全角弯引号。
+- OpenCode 四张只读卡统一设置 `grep: deny`，核对渲染后的权限层级与取值；禁用外部 MCP 服务时同时设置 `disabled: true` 和 `enabled: false`。`opencode.json` 在清理受管退役默认模型后，对含用户保留项、自定义字段、已改写协议值或缺失归属清单的既有配置保留供应商协议元数据，并在用户手动清空 `providers.<id>.models` 时同步清除陈旧空容器归属（具体保留条件见[首页核心机制对照表](README.md#全仓核心机制对照总览表)第 `(d)` 项）。
 
 ### 模块划分、调度与本机状态
 
-- 历史归档与检索分为 6 个平铺模块，分别负责流程控制、来源采集、记录解析、脱敏、存储及查询。跨客户端调度分为 `peer_agent.py`、`peer_overlays.py`、`peer_stream.py` 和 `peer_worktree.py` 4 个平铺模块。部署时动态枚举会话钩子的配套脚本，写入 `hooks/_lib/`。各模块职责见[架构参考](docs/architecture-and-hooks.md#一分层结构与单向无环依赖)。
-- `--prompt-file` 通过单一文件描述符限量读取 UTF-8 指令，与 `--prompt` 互斥。`--slice-file` 支持整份文件和含首尾的行段。预算按提示词与所选内容合计，流式统计原始字节和 Token，单独计入四字节字符的权重。
-- 回执默认按工作目录分组写入工作区外的本机状态目录，可用 `--receipt-dir` 指定位置。只读任务拒绝在工作目录内存放回执。会话恢复和历史归档兼容原有回执目录。退避写入的 `.final.json` 可作为终态记录。
-- **三处自动清理**。生成离线选型卡时，清理超过 24 小时未修改的旧卡。计入新卡后，最近 16 张以外的卡片还须距上次修改超过 60 秒才按数量清理。新任务启动时，流日志按 7 天、16 份、合计 32 MiB 三项限制清理，终态回执按最近 128 组保留，保护运行中任务和一小时内更新的文件。Lean 核验器在取得锁并复核目录身份后，清理超过 120 秒未更新的其他版本缓存和超过 600 秒的构建临时文件。
-- 只读任务、限域写入与 `--verify-cmd` 执行前后核对 Git 提交、符号引用、索引身份、各路径暂存状态和忽略项差异，对特殊索引标记的文件流式计算摘要。只读违规返回退出码 `1`，写入超出 `--allow-write` 白名单返回退出码 `3`。非独占共享工作树已有未提交改动，或复核时发现基线与已记录差异之外的未知并发变更，停止删除并保留已有改动。独占隔离候选仍按基线全量回滚清理，实际结果记入 `rollback_status`。
+- 历史归档与检索拆分为 6 个平铺模块，跨客户端调度拆分为 `peer_agent.py`、`peer_overlays.py`、`peer_stream.py` 和 `peer_worktree.py` 4 个平铺模块，总纲核验拆分为 `charter_check.py` 与 `charter_hygiene.py`，并将 L1 会话存储、L2 目录探测与 L3 帮助解析拆分为独立平铺辅助模块（`session_store.py`、`catalog_probe.py`、`evolve_help.py`），同时在 `core.py` 提供部署态可用的轻量 `audit-anchors` 命令行检查入口。部署时动态枚举会话钩子配套脚本写入 `hooks/_lib/`，并随 `cae-interop` 打包 `fixtures/stream_and_r6_attacks.json` 保障部署态 L2 自检独立运行；`deploy.py` 支持仅残留本机私有配置目录的原地重装、现役清单下历史 V7 哈希回收与非受管用户技能子目录跳过，`charter_check.py` 与 `charter_hygiene.py` 按八项总纲顺序逐项校验（各模块职责见[架构参考](docs/architecture-and-hooks.md#一分层结构与单向无环依赖)，八项顺序见[首页核心机制对照表](README.md#全仓核心机制对照总览表)第 `(c)` 项）。
+- 调度输入新增 `--prompt-file` 单文件描述符限量读取（与 `--prompt` 互斥），并与 `--slice-file` 合计流式核验原始字节、四字节字符加权 Token 预算及 `--fanout` 并发上限（独立审查上限 `--audit` 须显式传入）。回执默认按工作目录分组写入工作区外本机状态目录，只读任务拒绝位于任务工作目录内的回执路径，退避写入的 `.final.json` 纳入终态识别；终态回执分离 `answer_file` 完整答复路径与多分支脱敏 `summary` 摘录。`r6_verify.py` 按 CommonMark 行内链接语法剥离外部协议并校验本地文件行号引用，支持 `--require-citations` 与显式 `--cleanroom-prompt` 检查（引用语法与退出码见[首页核心机制对照表](README.md#全仓核心机制对照总览表)第 `(b)` 项与[日常使用指南](docs/workflow-guide.md#三跨客户端选型预演与受控调度)）。
+- 离线选型卡、回执流日志与终态记录以及 Lean 核验缓存三处工作区外状态目录均在非阻塞文件锁与保护窗口下按尽力方式清理（清理阈值见[恢复与清理协议](docs/architecture-and-hooks.md#会话恢复回执去重与外部状态清理协议)）。
+- `peer_worktree.py` 扩展任务与 `--verify-cmd` 前后的 Git 引用、索引身份与忽略项比对，区分只读违规、白名单越界以及共享工作树与独占候选目录回滚边界（退出码与保护条件见[首页核心机制对照表](README.md#全仓核心机制对照总览表)第 `(b)` 项）。
 
 ### 客户端协议、模型与会话恢复
 
-- Antigravity（AGY）1.6.4 与 2.0 兼容处理嵌套和扁平的终态事件，按 `agy models` 核对型号与推理挡位。识别异步看板唤醒和子会话边界，避免将系统消息记为用户输入。2.0 Swarm 看板和计划经解码、过滤与脱敏后纳入交接附件。AGY 仍注册 3 个钩子。
-- Codex 0.180.0 通过 `codex debug models` 离线发现模型。配置窗口先受型号上限约束，再按有效比例折算净窗口，缺省比例为 95%。无头调用禁用嵌套子代理，区分事件流中的告警与失败，按多步调用记录峰值输入。历史归档增加 Codex `plans/*.md`。
-- Codex 与 Claude Code 新增 `PostToolUse`，分别匹配 `request_user_input` 与 `AskUserQuestion`，记录多题答案与备注，各注册 4 个钩子。只读审查以末行 `VERDICT:` 标明结论。检出上下文有损压缩时，审查通过的结论降为 `needs_evidence`。写入越界、只读违规、分片超限、中断、超时等错误优先处理，仅在没有其他错误时返回退出码 `5`。
+- 升级五端模型发现与窗口核算：Antigravity 兼容 `1.6.4` 与 `2.0` 终态事件及 Swarm 看板附件脱敏归档并经 `agy models` 枚举型号；Codex `0.180.0` 结合 `codex debug models` 实时探测、本机缓存与配置表核算有效净窗口（禁用技能的无头调用忽略用户窗口配置）并记录单步实测输入峰值；`catalog.py` 按客户端支持范围过滤模型表，支持 Claude Code `[1m]` 后缀及 OpenCode 按供应商作用域匹配 `opencode.json` 模型 `limit` 窗口约束，并隔离保留字简称；`evolve.py` 与 `evolve_help.py` 分离核查顶层 `--help` 与无头子命令帮助声明区（识别 `Removed options:` 节与实机下线陈旧型号、保留 OpenCode `<provider>/<model>` 前缀并完整合并跨侧五端配置告警），同步更新 `template/skills/cae-interop/fleet_profile.json`（Schema v2）。
+- 强化 L1 会话恢复与历史采集分界：Codex 与 Claude Code 新增 `PostToolUse` 记录多题提问答复；`SessionStart` 支持载荷传入正整数自定义字符预算，具名会话按后三节优先配额单次注入课题基准文件，并在存在待恢复实质来源而无法装入实质内容块，或存在置顶告警回执来源但置顶告警块零条装入时取消注入并保留待恢复检查点。L1 以稳定键集合对近期候选回执去重，支持预算不足时尚未展示的回执告警项在后续普通未压缩轮次保持待报资格与完整恢复键表重建，并在状态不可持久化或转录读取失败时抑制未登记输出（恢复协议见[架构参考](docs/architecture-and-hooks.md#会话恢复回执去重与外部状态清理协议)，增量归档与 `since` 分页见[私人历史库指南](docs/private-history.md)）。
+- `peer_overlays.py` 严格区分五端无头常驻隔离参数与禁用技能追加参数（覆盖 Antigravity `--no-server`、Codex 防派生与宿主 `windows.sandbox` 白名单传递、Claude Code `--safe-mode`、DSH `0.4.0+` 插件禁用覆盖及 OpenCode 外部配置屏蔽与只读切换），并在只读角色规格与跨端审查提示词中明确 `VERDICT: APPROVE`、`VERDICT: REJECT`、`VERDICT: NEEDS_EVIDENCE` 三态裁决触发边界及主会话多轮分级收敛规程；只读调用在流中检出有损压缩且无优先错误时将通过结论降为 `needs_evidence` 并返回退出码 `5`（参数表见[日常使用指南](docs/workflow-guide.md#三跨客户端选型预演与受控调度)）；常驻全局规则（20 组合均 `<= 2,160` UTF-8 字节）与使用指南同步明确五端本端可写分片单层防嵌套派生规范（Antigravity 可写分片经 `define_subagent` 设置 `EnableWriteTools=true`、`EnableSubagentTools=false` 禁直调 `self`，配合 OpenCode `experimental.subagent_depth = 1` 及全局规则子代理禁再派生约束维持单层隔离）。
 
 ### 测试与数值验证规范
 
-- 受管源码单文件上限为 120 KiB，`CHANGELOG.md` 除外。变异测试分别限制业务测试 Python 文件总行数（7,500）和测试工具总行数（2,400），静态夹具行数单列。资产许可清单逐项核对排除文件的 SHA-256 摘要。
-- `tests/check_test_equivalence.py` 复核表驱动改写前后的用例、断言、状态隔离、`zip(strict=True)` 和变异点。通过独立进程验证行数上限处通过、超过一行时失败，检查测试类继承链、断言覆盖与变异点所在词法作用域。L2 和 L3 测试按子用例隔离临时目录和环境变量。
-- 修正离散误差估计的充分条件。相容性与分支定位确定后，采用一致的两点逆 Lipschitz 下界，或在导数满足统一 Lipschitz 条件且半径受限的球内推导该下界。补充逐点导数逆有界但映射非单射的二维反例，详见[数值验证基准](template/skills/cae-numerical/references/verification-baseline.md)。
+- 受管源码单文件上限为 `120 KiB`（`CHANGELOG.md` 除外），资产许可清单逐项核对排除文件的 SHA-256 摘要。由 `tests/run_mutation_gate.py` 统一校验业务测试（`<= 11,000` 行）与测试工具（`<= 2,800` 行）总行数维护余量（静态夹具单列）及核心安全不变量单点语义变异零幸存（具体限额见[首页](README.md#全仓核心机制对照总览表)）。
+- `tests/check_test_equivalence.py` 新增独立双树比较下的断言指纹、子用例状态隔离与单模块行数断言边界翻转校验（命令行参数与自检分工见[首页核心机制对照表](README.md#全仓核心机制对照总览表)第 `(c)` 项）。L2 和 L3 测试按子用例隔离临时目录和环境变量。
+- 修正离散误差估计与专项验证判据：结合分支定位、匹配残差阶与两点一致逆 Lipschitz 下界（或受限半径球内导数一致 Lipschitz 推导）连接相容阶与真解逼近阶，补充逐点导数逆有界而非单射的二维反例，并细化失败步独立拒绝计数、满足 LICQ 时的松弛负乘子下降方向、有理节点与代数无理节点求积区分及广义特征对零分母绝对残差回退（见[数值验证基准](template/skills/cae-numerical/references/verification-baseline.md)）；写作规范支持纯理论无实验文稿将 `active_batch_id` 记为 `N/A` 及审稿纯澄清未改项据实说明。
+- 整理 `README.md`（含 `English Overview`）、`docs/workflow-guide.md` 与 `docs/architecture-and-hooks.md` 文档职责分工：补充三层跨领域按需解耦说明、两档部署选择、核心机制对照表、不改写既有仓库文档的五步共存流程，以及[两级元更新规程与校准提示词模板](docs/workflow-guide.md#上游客户端升级与配置仓库两级元更新规程及提示词模板)。
 
 ## [8.0.1] - 2026-12-26
 

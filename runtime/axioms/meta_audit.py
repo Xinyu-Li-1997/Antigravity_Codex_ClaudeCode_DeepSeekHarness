@@ -222,6 +222,18 @@ def _prune_auditor_temps(directory: Path, now: float) -> None:
 
 
 _KMA_CACHE_DIR_RE = re.compile(r"[0-9a-f]{16}-[0-9a-f]{12}-4\.36\.0")
+_AUDITOR_COMPILE_STEP_TIMEOUT_SEC = 180
+_AUDITOR_BUILD_LOCK_TIMEOUT_SEC = _AUDITOR_COMPILE_STEP_TIMEOUT_SEC * 2 + 30
+
+
+def _register_reader_lease_under_build_lock(cache_dir: Path, stack: contextlib.ExitStack) -> Path:
+    reader = cache_dir / f".use-{secrets.token_hex(12)}.lock"
+    # 在缓存目录内显式创建读者标记文件，确保同步盘临时目录将劝告锁重定向至本机锁目录时，
+    # _prune_auditor_cache 仍能通过 .use-*.lock 发现读者并用同一 core.advisory_file_lock 映射探测活跃锁。
+    core.atomic_write_bytes(reader, b"", reject_hardlink=True)
+    stack.callback(reader.unlink, missing_ok=True)
+    stack.enter_context(core.advisory_file_lock(reader, timeout_sec=0))
+    return reader
 
 
 def _prune_auditor_cache(cache_dir: Path) -> None:
@@ -245,8 +257,20 @@ def _prune_auditor_cache(cache_dir: Path) -> None:
                         continue
                     stale = (locked if had_anchor else st).st_mtime < now - 120
                     if stale:
-                        # 持有目录锁与构建锁期间不会加入新读者。活跃读者的锁超时会跳过本目录。
-                        for reader in other.glob(".use-*.lock"):
+                        # 持有目录锁与构建锁期间不会加入新读者；显式调用 os.scandir 枚举，若遇 OSError 则保守跳过本目录。
+                        try:
+                            with os.scandir(core.win_fs_path(other)) as it:
+                                reader_entries = [
+                                    other / entry.name
+                                    for entry in it
+                                    if entry.name.startswith(".use-") and entry.name.endswith(".lock")
+                                ]
+                        except OSError:
+                            continue
+                        for reader in reader_entries:
+                            if core.is_reparse_or_link(reader):
+                                stale = False
+                                break
                             with core.advisory_file_lock(reader, timeout_sec=0):
                                 pass
                     if not stale:
@@ -256,12 +280,12 @@ def _prune_auditor_cache(cache_dir: Path) -> None:
 
 
 @contextlib.contextmanager
-def _auditor_build_lock(cache_dir: Path) -> Iterator[None]:
-    deadline = time.monotonic() + 120
+def _auditor_build_lock(cache_dir: Path, *, timeout_sec: float = _AUDITOR_BUILD_LOCK_TIMEOUT_SEC) -> Iterator[None]:
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
     with contextlib.ExitStack() as build:
         # 等待同一版本时释放目录锁，允许其他版本独立构建。
         while True:
-            with core.advisory_file_lock(cache_dir.parent / ".prune.lock", timeout_sec=deadline - time.monotonic()):
+            with core.advisory_file_lock(cache_dir.parent / ".prune.lock", timeout_sec=max(0.0, deadline - time.monotonic())):
                 cache_dir.mkdir(mode=0o700, exist_ok=True)
                 try:
                     build.enter_context(core.advisory_file_lock(cache_dir / ".build.lock", timeout_sec=0))
@@ -284,16 +308,23 @@ def _auditor_build_lock(cache_dir: Path) -> Iterator[None]:
 @contextlib.contextmanager
 def _auditor_use(aud: dict[str, Any]) -> Iterator[None]:
     """短暂持有构建锁登记读者，允许同版本的多个核验并行运行。"""
+    if aud.get("_reader_leased"):
+        yield
+        return
     cache = aud["cache_dir"]
-    reader = cache / f".use-{secrets.token_hex(12)}.lock"
     with contextlib.ExitStack() as stack:
         with _auditor_build_lock(cache):
-            stack.callback(reader.unlink, missing_ok=True)
-            stack.enter_context(core.advisory_file_lock(reader))
+            _register_reader_lease_under_build_lock(cache, stack)
         yield
 
 
-def ensure_compiled_auditor(kernel_lean_path: Path, *, tc: dict[str, Any] | None = None, lean_cmd: str = "") -> dict[str, Any]:
+def ensure_compiled_auditor(
+    kernel_lean_path: Path,
+    *,
+    tc: dict[str, Any] | None = None,
+    lean_cmd: str = "",
+    _lease_stack: contextlib.ExitStack | None = None,
+) -> dict[str, Any]:
     """按 KernelMetaAudit.lean SHA-256 与 Lean 4.36.0 版本在临时目录缓存预编译 .olean 与动态库。"""
     if tc is None:
         tc = probe_lean_toolchain(lean_cmd)
@@ -343,7 +374,9 @@ def ensure_compiled_auditor(kernel_lean_path: Path, *, tc: dict[str, Any] | None
             if use_leanc:
                 compile_cmd.extend(["-c", str(tmp_c)])
             try:
-                comp, err = _run_subprocess([*compile_cmd, str(src_copy)], cwd=cache_dir, env=env, timeout=180)
+                comp, err = _run_subprocess(
+                    [*compile_cmd, str(src_copy)], cwd=cache_dir, env=env, timeout=_AUDITOR_COMPILE_STEP_TIMEOUT_SEC
+                )
                 if comp is None or comp.returncode != 0 or not tmp_olean.is_file():
                     return {
                         "ok": False,
@@ -353,7 +386,7 @@ def ensure_compiled_auditor(kernel_lean_path: Path, *, tc: dict[str, Any] | None
                 if use_leanc:
                     link_p, _ = _run_subprocess(
                         [str(leanc_cand), "-shared", "-O2", "-o", str(tmp_dll), str(tmp_c)],
-                        cwd=cache_dir, env=env, timeout=180,
+                        cwd=cache_dir, env=env, timeout=_AUDITOR_COMPILE_STEP_TIMEOUT_SEC,
                     )
                     if link_p is not None and link_p.returncode == 0 and tmp_dll.is_file():
                         os.replace(tmp_dll, dll_path)
@@ -364,6 +397,10 @@ def ensure_compiled_auditor(kernel_lean_path: Path, *, tc: dict[str, Any] | None
                     with contextlib.suppress(OSError):
                         tmp.unlink(missing_ok=True)
 
+        leased = False
+        if _lease_stack is not None:
+            _register_reader_lease_under_build_lock(cache_dir, _lease_stack)
+            leased = True
         dynlib = dll_path.is_file()
         load_args = [f"--load-dynlib={dll_path}"] if dynlib else []
         return {
@@ -373,6 +410,7 @@ def ensure_compiled_auditor(kernel_lean_path: Path, *, tc: dict[str, Any] | None
             "runner_cmd": [tc["lean_executable"], *load_args, "--run", str(runner_lean)],
             "auditor_sha256": src_sha,
             "toolchain": tc,
+            "_reader_leased": leased,
         }
 
 
@@ -412,6 +450,116 @@ def _sha256_file(path: Path, max_bytes: int = 128 * 1024 * 1024) -> str:
     return hashlib.sha256(core.read_bounded_bytes(path, max_bytes)).hexdigest()
 
 
+def _reverify_files_atomic_snapshot(checks: list[tuple[str, Path, str, int]]) -> str:
+    """同时持有待复核文件列表（挑战前 4 或 5 项、写入公理锁前全部 5 项、单文件辅助函数 1 项）只读句柄逐项复核存在状态与内容摘要，返回空串或带原因前缀的失败标识。"""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    opened_items: list[tuple[str, Path, os.stat_result, os.stat_result, Any, int, str]] = []
+    try:
+        for label, path, exp_sha, max_bytes in checks:
+            clean = core.strip_win_extended_drive(Path(path)).expanduser().absolute()
+            if not core.is_safe_local_path(clean):
+                return f"read_or_stat_error:{label}"
+            fs_target = core.win_fs_path(clean)
+            try:
+                anchor = fs_target.lstat()
+                if not stat.S_ISREG(anchor.st_mode) or anchor.st_nlink != 1 or anchor.st_size > max_bytes:
+                    return f"read_or_stat_error:{label}"
+                fp = os.fdopen(os.open(fs_target, flags), "rb")
+                init_fd_st = os.fstat(fp.fileno())
+            except FileNotFoundError:
+                return f"existence_changed:{label}"
+            except OSError:
+                return f"read_or_stat_error:{label}"
+            opened_items.append((label, fs_target, anchor, init_fd_st, fp, max_bytes, exp_sha))
+            if (
+                not os.path.samestat(init_fd_st, anchor)
+                or not stat.S_ISREG(init_fd_st.st_mode)
+                or init_fd_st.st_nlink != 1
+                or (init_fd_st.st_size, init_fd_st.st_mtime_ns, init_fd_st.st_ino)
+                != (anchor.st_size, anchor.st_mtime_ns, anchor.st_ino)
+            ):
+                return f"read_or_stat_error:{label}"
+
+        for label, _fs_target, _anchor, init_fd_st, fp, max_bytes, exp_sha in opened_items:
+            try:
+                raw = fp.read(max_bytes + 1)
+            except OSError:
+                return f"read_or_stat_error:{label}"
+            if len(raw) > max_bytes or len(raw) != init_fd_st.st_size:
+                return f"read_or_stat_error:{label}"
+            if hashlib.sha256(raw).hexdigest() != exp_sha:
+                return f"digest_mismatch:{label}"
+
+        for label, fs_target, anchor, init_fd_st, fp, _max_bytes, _exp_sha in opened_items:
+            try:
+                final_path_st = fs_target.lstat()
+                final_fd_st = os.fstat(fp.fileno())
+            except FileNotFoundError:
+                return f"existence_changed:{label}"
+            except OSError:
+                return f"read_or_stat_error:{label}"
+            if final_path_st.st_nlink == 0 or final_fd_st.st_nlink == 0:
+                return f"existence_changed:{label}"
+            if (
+                not os.path.samestat(final_path_st, anchor)
+                or not os.path.samestat(final_fd_st, init_fd_st)
+                or final_path_st.st_nlink != 1
+                or final_fd_st.st_nlink != 1
+                or (final_fd_st.st_size, final_fd_st.st_mtime_ns, final_fd_st.st_ino)
+                != (init_fd_st.st_size, init_fd_st.st_mtime_ns, init_fd_st.st_ino)
+                or (final_path_st.st_size, final_path_st.st_mtime_ns, final_path_st.st_ino)
+                != (anchor.st_size, anchor.st_mtime_ns, anchor.st_ino)
+            ):
+                return f"read_or_stat_error:{label}"
+        return ""
+    finally:
+        for _lbl, _fst, _anc, _ifd, fp, _cap, _sha in opened_items:
+            with contextlib.suppress(OSError):
+                fp.close()
+
+
+def _parse_snapshot_reverify_failure(token: str) -> tuple[str, str]:
+    if ":" in token:
+        reason, label = token.split(":", 1)
+        if reason in ("digest_mismatch", "existence_changed", "read_or_stat_error") and label:
+            return reason, label
+    return "digest_mismatch", token
+
+
+def _describe_snapshot_reverify_failure(reason: str, *, baseline_label: str) -> str:
+    if reason == "digest_mismatch":
+        return f"文件内容摘要变化（复核 SHA-256 与{baseline_label}不一致）"
+    if reason == "existence_changed":
+        return "文件存在状态变化（原本不存在期间被外部新建，或原本存在后消失）"
+    return "文件读取或状态异常（非普通单链接文件、体积超限、句柄状态不一致或读取失败）"
+
+
+def _reverify_file_sha256(path: Path, expected_sha: str, max_bytes: int) -> bool:
+    """独立单文件摘要复核辅助函数（固定校验 1 项）：直接从底层安全文件描述符重新读取磁盘字节并复核存在状态与 SHA-256。"""
+    return _reverify_files_atomic_snapshot([("target", path, expected_sha, max_bytes)]) == ""
+
+
+def _norm_resolved_path_key(path: Path) -> str:
+    clean = core.strip_win_extended_drive(Path(path)).expanduser()
+    try:
+        resolved = core.strip_win_extended_drive(clean.resolve())
+    except OSError:
+        resolved = clean.absolute()
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def _is_locked_axioms_target(project_root: Path, cand_ax: Path) -> bool:
+    locked_target = project_root / ".cae" / "project_axioms.lean"
+    if _norm_resolved_path_key(cand_ax) == _norm_resolved_path_key(locked_target):
+        return True
+    with contextlib.suppress(OSError):
+        fs_a = core.win_fs_path(cand_ax)
+        fs_b = core.win_fs_path(locked_target)
+        if fs_a.exists() and fs_b.exists():
+            return os.path.samefile(fs_a, fs_b)
+    return False
+
+
 def default_axiom_lock_config() -> dict[str, Any]:
     return {
         "schema_version": "1.0",
@@ -425,7 +573,7 @@ def _parse_axiom_lock_config(cfg_path: Path, *, raw_bytes: bytes | None = None) 
     try:
         cfg_bytes = raw_bytes if raw_bytes is not None else core.read_bounded_bytes(cfg_path, 256 * 1024)
         raw = json.loads(cfg_bytes.decode("utf-8-sig"))
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
         return False, {}, f"读取 .cae/axiom_lock.json 失败: {exc}"
     if not isinstance(raw, dict):
         return False, {}, ".cae/axiom_lock.json 根节点须为 JSON 对象"
@@ -457,16 +605,54 @@ def _prompt_tty_challenge(challenge: str, project_root: Path, axioms_sha: str) -
         f"  随机挑战码   : {challenge}\n"
         f"请输入上述 8 位随机挑战码以确认加锁: "
     )
-    if os.name == "nt":
-        with open("CONOUT$", "w", encoding="utf-8", errors="replace") as tty_out:
-            tty_out.write(banner)
-            tty_out.flush()
-        with open("CONIN$", "r", encoding="utf-8", errors="replace") as tty_in:
-            return tty_in.readline()
-    with open("/dev/tty", "r+", encoding="utf-8", errors="replace") as tty:
-        tty.write(banner)
-        tty.flush()
-        return tty.readline()
+    tty_out_path, tty_in_path = ("CONOUT$", "CONIN$") if os.name == "nt" else ("/dev/tty", "/dev/tty")
+    with (
+        open(tty_out_path, "w", encoding="utf-8", errors="replace") as tty_out,
+        open(tty_in_path, "r", encoding="utf-8", errors="replace") as tty_in,
+    ):
+        tty_out.write(banner)
+        tty_out.flush()
+        return tty_in.readline()
+
+
+def _unlink_if_unchanged_created_file(
+    target_path: Path,
+    expected_bytes: bytes,
+    created_stat: os.stat_result | None,
+) -> None:
+    """回滚删除本次新建文件前核对底层文件身份与字节内容均未被外部并发修改。"""
+    if created_stat is None or not core.is_safe_local_path(target_path):
+        return
+    fs_t = core.win_fs_path(target_path)
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with contextlib.suppress(OSError):
+        pre_st = fs_t.lstat()
+        if (
+            not stat.S_ISREG(pre_st.st_mode)
+            or pre_st.st_nlink != 1
+            or pre_st.st_size != len(expected_bytes)
+            or not os.path.samestat(pre_st, created_stat)
+        ):
+            return
+        with os.fdopen(os.open(fs_t, rflags), "rb") as fp:
+            fd_st = os.fstat(fp.fileno())
+            if (
+                not stat.S_ISREG(fd_st.st_mode)
+                or fd_st.st_nlink != 1
+                or not os.path.samestat(fd_st, created_stat)
+            ):
+                return
+            cur_raw = fp.read(len(expected_bytes) + 1)
+        if cur_raw != expected_bytes:
+            return
+        post_st = fs_t.lstat()
+        if (
+            os.path.samestat(post_st, created_stat)
+            and post_st.st_nlink == 1
+            and post_st.st_size == pre_st.st_size
+            and post_st.st_mtime_ns == pre_st.st_mtime_ns
+        ):
+            fs_t.unlink(missing_ok=True)
 
 
 def _lock_project_impl(
@@ -510,6 +696,16 @@ def _lock_project_impl(
     if not aud.get("ok"):
         return {"ok": False, "exit_code": 1, "error": str(aud.get("error") or "编译审计器失败")}
     tc = aud["toolchain"]
+    meta_py_path = Path(__file__).resolve()
+    lean_exe_path = Path(tc["lean_executable"]).resolve()
+    try:
+        meta_py_sha = _sha256_file(meta_py_path)
+        lean_bin_sha = _sha256_file(lean_exe_path)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "exit_code": 1, "error": f"计算运行期或工具链摘要失败: {exc}"}
+    axioms_sha = hashlib.sha256(ax_bytes).hexdigest()
+    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+    kma_sha = str(aud["auditor_sha256"])
 
     # 先在隔离沙盒内对待锁定 project_axioms.lean 执行完整文法与编译校验
     with tempfile.TemporaryDirectory(prefix="cae-lock-check-") as tmp:
@@ -535,23 +731,49 @@ def _lock_project_impl(
             "error": f"project_axioms.lean 未通过内核预检 ({pre_check.get('rejection_code')}): {pre_check.get('detail', '')}",
         }
 
-    axioms_sha = hashlib.sha256(ax_bytes).hexdigest()
-    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+    # 弹出挑战前复核内核预检期间已存在的受保护文件（新建 axiom_lock.json 配置时校验 4 项，已有配置时连同 axiom_lock.json 共校验 5 项）未被外部修改
+    pre_prompt_checks: list[tuple[str, Path, str, int]] = [
+        ("project_axioms.lean", axioms_path, axioms_sha, 8 * 1024 * 1024),
+        ("KernelMetaAudit.lean", k_path, kma_sha, 4 * 1024 * 1024),
+        ("meta_audit.py", meta_py_path, meta_py_sha, 128 * 1024 * 1024),
+        ("lean_executable", lean_exe_path, lean_bin_sha, 128 * 1024 * 1024),
+    ]
+    if not new_config:
+        pre_prompt_checks.append(("axiom_lock.json", cfg_path, cfg_sha, 256 * 1024))
+    elif os.path.lexists(core.win_fs_path(cfg_path)):
+        return {
+            "ok": False,
+            "exit_code": 1,
+            "reverify_reason": "existence_changed",
+            "failed_file": "axiom_lock.json",
+            "error": "内核预检期间待锁定文件 axiom_lock.json 文件存在状态变化（原本不存在期间被外部新建），已中止加锁。",
+        }
+    pre_drift = _reverify_files_atomic_snapshot(pre_prompt_checks)
+    if not pre_drift and new_config and os.path.lexists(core.win_fs_path(cfg_path)):
+        pre_drift = "existence_changed:axiom_lock.json"
+    if pre_drift:
+        pre_reason, pre_label = _parse_snapshot_reverify_failure(pre_drift)
+        pre_desc = _describe_snapshot_reverify_failure(pre_reason, baseline_label="初始快照")
+        return {
+            "ok": False,
+            "exit_code": 1,
+            "reverify_reason": pre_reason,
+            "failed_file": pre_label,
+            "error": f"内核预检期间待锁定文件 {pre_label} {pre_desc}，已中止加锁。",
+        }
+
     challenge = "".join(secrets.choice(_CHALLENGE_ALPHABET) for _ in range(8))
     try:
         answer = tty_io(challenge) if tty_io is not None else _prompt_tty_challenge(challenge, root, axioms_sha)
-    except OSError as exc:
+    except (OSError, ValueError, EOFError) as exc:
         return {"ok": False, "exit_code": 2, "error": f"打开交互终端失败: {exc}"}
 
     if not isinstance(answer, str) or not answer.isascii() or not secrets.compare_digest(answer.strip(), challenge):
         return {"ok": False, "exit_code": 2, "error": "TTY 随机挑战码校验未通过，已取消加锁。"}
 
-    meta_py_path = Path(__file__).resolve()
-    lean_exe_path = Path(tc["lean_executable"]).resolve()
     ws_id = workspace_lock_id(root)
     locks_dir = resolve_axiom_locks_dir(create=True, project_root=root)
     lock_file = locks_dir / f"{ws_id}.json"
-
     record = {
         "schema_version": "1.0",
         "workspace_id": ws_id,
@@ -562,16 +784,74 @@ def _lock_project_impl(
         "fingerprints": {
             "project_axioms_sha256": axioms_sha,
             "axiom_lock_config_sha256": cfg_sha,
-            "kernel_meta_audit_sha256": str(aud["auditor_sha256"]),
-            "meta_audit_py_sha256": _sha256_file(meta_py_path),
-            "lean_binary_sha256": _sha256_file(lean_exe_path),
+            "kernel_meta_audit_sha256": kma_sha,
+            "meta_audit_py_sha256": meta_py_sha,
+            "lean_binary_sha256": lean_bin_sha,
         },
     }
+    created_cfg = False
+    created_cfg_stat: os.stat_result | None = None
+    created_lock = False
+    created_lock_stat: os.stat_result | None = None
+    created_lock_bytes = b""
     try:
-        if new_config:
-            core.write_new_bytes(cfg_path, cfg_bytes)
-        core.atomic_write_json(lock_file, record, reject_hardlink=True, dir_mode=0o700)
-    except (OSError, ValueError) as exc:
+        with core.advisory_file_lock(locks_dir / f".{ws_id}.lock", timeout_sec=10.0, dir_mode=0o700):
+            had_prev_lock = os.path.lexists(core.win_fs_path(lock_file))
+            if new_config:
+                if os.path.lexists(core.win_fs_path(cfg_path)):
+                    return {
+                        "ok": False,
+                        "exit_code": 1,
+                        "reverify_reason": "existence_changed",
+                        "failed_file": "axiom_lock.json",
+                        "error": "交互挑战期间待锁定文件 axiom_lock.json 文件存在状态变化（原本不存在期间被外部新建），已中止加锁。",
+                    }
+                try:
+                    core.write_new_bytes(cfg_path, cfg_bytes)
+                except FileExistsError:
+                    return {
+                        "ok": False,
+                        "exit_code": 1,
+                        "reverify_reason": "existence_changed",
+                        "failed_file": "axiom_lock.json",
+                        "error": "交互挑战期间待锁定文件 axiom_lock.json 文件存在状态变化（原本不存在期间被外部新建），已中止加锁。",
+                    }
+                created_cfg = True
+                created_cfg_stat = core.win_fs_path(cfg_path).lstat()
+            # 即将写入公理锁前最终复核固定校验全部 5 项受保护文件（含刚新建写入或原有的 axiom_lock.json），同时持有只读句柄逐项核对存在状态与内容摘要（任一变化立即回滚中止）
+            final_checks: list[tuple[str, Path, str, int]] = [
+                ("project_axioms.lean", axioms_path, axioms_sha, 8 * 1024 * 1024),
+                ("axiom_lock.json", cfg_path, cfg_sha, 256 * 1024),
+                ("KernelMetaAudit.lean", k_path, kma_sha, 4 * 1024 * 1024),
+                ("meta_audit.py", meta_py_path, meta_py_sha, 128 * 1024 * 1024),
+                ("lean_executable", lean_exe_path, lean_bin_sha, 128 * 1024 * 1024),
+            ]
+            drifted = _reverify_files_atomic_snapshot(final_checks)
+            if drifted:
+                if created_cfg:
+                    _unlink_if_unchanged_created_file(cfg_path, cfg_bytes, created_cfg_stat)
+                    created_cfg = False
+                fin_reason, fin_label = _parse_snapshot_reverify_failure(drifted)
+                fin_desc = _describe_snapshot_reverify_failure(fin_reason, baseline_label="挑战前快照")
+                return {
+                    "ok": False,
+                    "exit_code": 1,
+                    "reverify_reason": fin_reason,
+                    "failed_file": fin_label,
+                    "error": f"即将写入公理锁前复核发现文件 {fin_label} {fin_desc}，已中止加锁。",
+                }
+            created_lock_bytes = core.sanitize_surrogates(
+                json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8")
+            core.atomic_write_json(lock_file, record, reject_hardlink=True, dir_mode=0o700)
+            if not had_prev_lock:
+                created_lock = True
+                created_lock_stat = core.win_fs_path(lock_file).lstat()
+    except (OSError, ValueError, TimeoutError) as exc:
+        if created_lock:
+            _unlink_if_unchanged_created_file(lock_file, created_lock_bytes, created_lock_stat)
+        if created_cfg:
+            _unlink_if_unchanged_created_file(cfg_path, cfg_bytes, created_cfg_stat)
         return {"ok": False, "exit_code": 1, "error": f"写入公理锁失败: {exc}"}
     return {
         "ok": True,
@@ -675,7 +955,7 @@ def verify_project_lock(
 
     try:
         saved = json.loads(core.read_bounded_bytes(lock_file, 256 * 1024).decode("utf-8-sig"))
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
         return {
             "ok": False,
             "lock_status": "LOCK_BROKEN",
@@ -718,6 +998,19 @@ def verify_project_lock(
             "exempt_nd_fields": [],
         }
 
+    locked_ax_path = root / ".cae" / "project_axioms.lean"
+    is_locked_ax = _is_locked_axioms_target(root, axioms_path)
+    if not core.is_safe_local_path(locked_ax_path) or not core.win_fs_path(locked_ax_path).is_file():
+        return {
+            "ok": False,
+            "lock_status": "LOCK_BROKEN",
+            "rejection_code": "LOCK_FINGERPRINT_MISMATCH",
+            "detail": "缺少受锁保护的 .cae/project_axioms.lean",
+            "mismatched_fields": ["project_axioms_sha256"],
+            "assume_consistent": False,
+            "exempt_nd_fields": [],
+        }
+
     lean_exe_resolved = Path(lean_exe).resolve()
     meta_py_resolved = Path(__file__).resolve()
     mismatched: list[str] = []
@@ -727,10 +1020,11 @@ def verify_project_lock(
         mismatched.append("workspace_root")
     try:
         cfg_bytes = core.read_bounded_bytes(cfg_path, 256 * 1024)
-        ax_sha = (
+        # 必须核对磁盘上的实际锁定目标文件 .cae/project_axioms.lean 摘要，防止外部旧副本伪造 LOCKED_VERIFIED
+        disk_ax_sha = (
             hashlib.sha256(axioms_bytes).hexdigest()
-            if isinstance(axioms_bytes, (bytes, bytearray))
-            else _sha256_file(axioms_path)
+            if (is_locked_ax and isinstance(axioms_bytes, (bytes, bytearray)))
+            else _sha256_file(locked_ax_path, 8 * 1024 * 1024)
         )
         kma_sha = (
             auditor_sha256
@@ -738,7 +1032,7 @@ def verify_project_lock(
             else _sha256_file(kernel_lean_path)
         )
         actual_fps = {
-            "project_axioms_sha256": ax_sha,
+            "project_axioms_sha256": disk_ax_sha,
             "axiom_lock_config_sha256": hashlib.sha256(cfg_bytes).hexdigest(),
             "kernel_meta_audit_sha256": kma_sha,
             "meta_audit_py_sha256": _sha256_file(meta_py_resolved),
@@ -757,6 +1051,8 @@ def verify_project_lock(
     for key, act_val in actual_fps.items():
         if fps.get(key) != act_val:
             mismatched.append(key)
+    if not is_locked_ax and "project_axioms_sha256" not in mismatched:
+        mismatched.append("project_axioms_sha256")
     saved_exe = str(saved.get("lean_executable") or "")
     if os.path.normcase(os.path.normpath(saved_exe)) != os.path.normcase(os.path.normpath(str(lean_exe_resolved))):
         mismatched.append("lean_executable")
@@ -807,7 +1103,7 @@ def evaluate_certificate_lattice(
     exempt_nd_fields: list[str] | None = None,
     echoed_definitions: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """根据内核已验证槽位计算完备形式证书格 claim_status、正交 delta_status 与强制披露说明。"""
+    """根据内核已验证的证明与模型见证，按优先级判定命题状态与补充前提状态。"""
     s_i = bool(slots.get("inconsistent", False))
     s_l_raw = bool(slots.get("consistent", False))
     s_p = bool(slots.get("proved", False))
@@ -930,7 +1226,7 @@ def evaluate_certificate_lattice(
     }
 
 
-def _valid_kernel_result(report: Any) -> bool:
+def _valid_kernel_result(report: Any, *, expected_target: str | None = None) -> bool:
     if not isinstance(report, dict) or type(report.get("ok")) is not bool:
         return False
     if report.get("rejected") is True:
@@ -938,8 +1234,11 @@ def _valid_kernel_result(report: Any) -> bool:
     slots = report.get("slots")
     count = report.get("delta_conjunct_count")
     verified = report.get("delta_t1_verified")
+    rep_target = report.get("target_name")
+    target_ok = isinstance(rep_target, str) and (expected_target is None or rep_target == expected_target)
     return (
         report["ok"] and report.get("rejected") is False
+        and target_ok
         and isinstance(slots, dict) and all(type(v) is bool for v in slots.values())
         and all(type(report.get(k)) is bool for k in ("has_delta", "t0_ok"))
         and type(count) is int and isinstance(verified, list) and count == len(verified)
@@ -961,7 +1260,7 @@ def audit_claim(
     _precompiled_aud: dict[str, Any] | None = None,
     _axioms_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """在全新临时目录隔离重编源码并执行 KernelMetaAudit 元逻辑核验与证书格判定。"""
+    """在全新临时目录隔离重编源码并执行 KernelMetaAudit 元逻辑核验与命题状态判定。"""
     clean_claim = core.strip_win_extended_drive(Path(claim_path)).expanduser().absolute()
     if not core.is_safe_local_path(clean_claim) or not core.win_fs_path(clean_claim).is_file():
         return {
@@ -982,10 +1281,12 @@ def audit_claim(
         clean_ax = core.strip_win_extended_drive(Path(axioms_path)).expanduser().absolute()
         if eff_root is None:
             eff_root = clean_ax.parent.parent.resolve() if clean_ax.parent == clean_ax.parent.parent / ".cae" else clean_ax.parent.resolve()
+        check_lock = bool(require_lock or _is_locked_axioms_target(eff_root, clean_ax))
     else:
         if eff_root is None:
             eff_root = Path.cwd().resolve()
         clean_ax = eff_root / ".cae" / "project_axioms.lean"
+        check_lock = True
 
     if not core.is_safe_local_path(clean_ax) or not core.win_fs_path(clean_ax).is_file():
         return {
@@ -1000,224 +1301,229 @@ def audit_claim(
         }
 
     k_path = kernel_lean_path or default_kernel_lean_path()
-    aud = _precompiled_aud if _precompiled_aud is not None else ensure_compiled_auditor(k_path, lean_cmd=lean_cmd)
-    if not aud.get("ok"):
-        return {
-            "ok": False,
-            "rejected": True,
-            "rejection_code": str(aud.get("rejection_code") or "TOOLCHAIN_ERROR"),
-            "claim_status": "LOCK_BROKEN",
-            "delta_status": None,
-            "lock_status": "LOCK_BROKEN",
-            "detail": str(aud.get("error") or ""),
-            "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
-        }
-    tc = aud["toolchain"]
+    with contextlib.ExitStack() as lease_stack:
+        aud = (
+            _precompiled_aud
+            if _precompiled_aud is not None
+            else ensure_compiled_auditor(k_path, lean_cmd=lean_cmd, _lease_stack=lease_stack)
+        )
+        if not aud.get("ok"):
+            return {
+                "ok": False,
+                "rejected": True,
+                "rejection_code": str(aud.get("rejection_code") or "TOOLCHAIN_ERROR"),
+                "claim_status": "LOCK_BROKEN",
+                "delta_status": None,
+                "lock_status": "LOCK_BROKEN",
+                "detail": str(aud.get("error") or ""),
+                "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+            }
+        tc = aud["toolchain"]
 
-    ax_bytes: bytes | None = _axioms_bytes
-    ax_read_err: Exception | None = None
-    if ax_bytes is None:
-        try:
-            ax_bytes = core.read_bounded_bytes(clean_ax, 8 * 1024 * 1024)
-        except (OSError, ValueError) as exc:
-            ax_read_err = exc
+        ax_bytes: bytes | None = None if check_lock else _axioms_bytes
+        ax_read_err: Exception | None = None
+        if ax_bytes is None:
+            try:
+                ax_bytes = core.read_bounded_bytes(clean_ax, 8 * 1024 * 1024)
+            except (OSError, ValueError) as exc:
+                ax_read_err = exc
 
-    lock_info = verify_project_lock(
-        eff_root,
-        clean_ax,
-        kernel_lean_path=k_path,
-        lean_exe=tc["lean_executable"],
-        require_lock=require_lock,
-        axioms_bytes=ax_bytes,
-        auditor_sha256=str(aud["auditor_sha256"]),
-    )
-    lock_status = str(lock_info["lock_status"])
-    if not lock_info["ok"]:
-        if ax_bytes is None and lock_info.get("rejection_code") == "SOURCE_READ_FAILED":
+        lock_info = verify_project_lock(
+            eff_root if check_lock else None,
+            clean_ax,
+            kernel_lean_path=k_path,
+            lean_exe=tc["lean_executable"],
+            require_lock=require_lock,
+            axioms_bytes=ax_bytes,
+            auditor_sha256=str(aud["auditor_sha256"]),
+        )
+        lock_status = str(lock_info["lock_status"])
+        if not lock_info["ok"]:
+            if ax_bytes is None and lock_info.get("rejection_code") == "SOURCE_READ_FAILED":
+                return {
+                    "ok": False,
+                    "rejected": True,
+                    "rejection_code": "SOURCE_READ_FAILED",
+                    "claim_status": "LOCK_BROKEN",
+                    "delta_status": None,
+                    "lock_status": "LOCK_BROKEN",
+                    "detail": str(ax_read_err or lock_info.get("detail") or "读取公理基准文件失败"),
+                    "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+                }
+            return {
+                "ok": False,
+                "rejected": True,
+                "rejection_code": str(lock_info.get("rejection_code") or "LOCK_FINGERPRINT_MISMATCH"),
+                "claim_status": "LOCK_BROKEN",
+                "delta_status": None,
+                "lock_status": "LOCK_BROKEN",
+                "detail": str(lock_info.get("detail") or ""),
+                "mismatched_fields": lock_info.get("mismatched_fields", []),
+                "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+            }
+
+        raw_target = target.strip()
+        locked_target = str(lock_info.get("target") or "phi").strip()
+        if lock_status == "LOCKED_VERIFIED" and raw_target and raw_target != locked_target:
+            return {
+                "ok": False,
+                "rejected": True,
+                "rejection_code": "LOCK_TARGET_MISMATCH",
+                "claim_status": "LOCK_BROKEN",
+                "delta_status": None,
+                "lock_status": "LOCK_BROKEN",
+                "detail": f"显式传入的目标命题 {raw_target!r} 与已加锁配置 {locked_target!r} 不一致",
+                "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+            }
+        eff_target = raw_target if raw_target else locked_target
+        if not _TARGET_IDENT_RE.match(eff_target):
+            return {
+                "ok": False,
+                "rejected": True,
+                "rejection_code": "INVALID_TARGET_NAME",
+                "claim_status": "LOCK_BROKEN",
+                "delta_status": None,
+                "lock_status": lock_status,
+                "detail": f"非法目标命题名: {eff_target!r}",
+                "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+            }
+
+        exempt_fields: list[str] = list(lock_info.get("exempt_nd_fields") or [])
+        assume_consistent = bool(lock_info.get("assume_consistent", False))
+
+        if ax_bytes is None:
             return {
                 "ok": False,
                 "rejected": True,
                 "rejection_code": "SOURCE_READ_FAILED",
                 "claim_status": "LOCK_BROKEN",
                 "delta_status": None,
-                "lock_status": "LOCK_BROKEN",
-                "detail": str(ax_read_err or lock_info.get("detail") or "读取公理基准文件失败"),
+                "lock_status": lock_status,
+                "detail": str(ax_read_err or "读取公理基准文件失败"),
                 "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
             }
-        return {
-            "ok": False,
-            "rejected": True,
-            "rejection_code": str(lock_info.get("rejection_code") or "LOCK_FINGERPRINT_MISMATCH"),
-            "claim_status": "LOCK_BROKEN",
-            "delta_status": None,
-            "lock_status": "LOCK_BROKEN",
-            "detail": str(lock_info.get("detail") or ""),
-            "mismatched_fields": lock_info.get("mismatched_fields", []),
-            "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
-        }
-
-    raw_target = target.strip()
-    locked_target = str(lock_info.get("target") or "phi").strip()
-    if lock_status == "LOCKED_VERIFIED" and raw_target and raw_target != locked_target:
-        return {
-            "ok": False,
-            "rejected": True,
-            "rejection_code": "LOCK_TARGET_MISMATCH",
-            "claim_status": "LOCK_BROKEN",
-            "delta_status": None,
-            "lock_status": "LOCK_BROKEN",
-            "detail": f"显式传入的目标命题 {raw_target!r} 与已加锁配置 {locked_target!r} 不一致",
-            "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
-        }
-    eff_target = raw_target if raw_target else locked_target
-    if not _TARGET_IDENT_RE.match(eff_target):
-        return {
-            "ok": False,
-            "rejected": True,
-            "rejection_code": "INVALID_TARGET_NAME",
-            "claim_status": "LOCK_BROKEN",
-            "delta_status": None,
-            "lock_status": lock_status,
-            "detail": f"非法目标命题名: {eff_target!r}",
-            "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
-        }
-
-    exempt_fields: list[str] = list(lock_info.get("exempt_nd_fields") or [])
-    assume_consistent = bool(lock_info.get("assume_consistent", False))
-
-    if ax_bytes is None:
-        return {
-            "ok": False,
-            "rejected": True,
-            "rejection_code": "SOURCE_READ_FAILED",
-            "claim_status": "LOCK_BROKEN",
-            "delta_status": None,
-            "lock_status": lock_status,
-            "detail": str(ax_read_err or "读取公理基准文件失败"),
-            "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
-        }
-    try:
-        cl_bytes = core.read_bounded_bytes(clean_claim, 8 * 1024 * 1024)
-    except (OSError, ValueError) as exc:
-        return {
-            "ok": False,
-            "rejected": True,
-            "rejection_code": "SOURCE_READ_FAILED",
-            "claim_status": "LOCK_BROKEN",
-            "delta_status": None,
-            "lock_status": lock_status,
-            "detail": str(exc),
-            "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
-        }
-
-    with _auditor_use(aud), tempfile.TemporaryDirectory(prefix="cae-meta-sandbox-") as tmp:
-        sbox = Path(tmp)
-        sb_ax = sbox / "ProjectAxioms.lean"
-        sb_cl = sbox / "Claim.lean"
-        core.atomic_write_bytes(sb_ax, ax_bytes, reject_hardlink=True)
-        core.atomic_write_bytes(sb_cl, cl_bytes, reject_hardlink=True)
-        env_compile = _lean_runtime_env(tc, [sbox])
-        env_audit = _lean_runtime_env(tc, [sbox, aud["cache_dir"]])
-
-        # 阶段 1：编译前先运行原生解析器与 Syntax 子树白名单扫描，彻底拦截 #eval / run_cmd / macro
-        scan_proc, scan_err = _run_subprocess(
-            [*aud["runner_cmd"], "scan-syntax", str(sb_ax), str(sb_cl), eff_target],
-            cwd=sbox,
-            env=env_audit,
-            timeout=60,
-        )
-        if scan_proc is None:
+        try:
+            cl_bytes = core.read_bounded_bytes(clean_claim, 8 * 1024 * 1024)
+        except (OSError, ValueError) as exc:
             return {
                 "ok": False,
                 "rejected": True,
-                "rejection_code": "SYNTAX_SCAN_TIMEOUT",
+                "rejection_code": "SOURCE_READ_FAILED",
                 "claim_status": "LOCK_BROKEN",
                 "delta_status": None,
                 "lock_status": lock_status,
-                "detail": scan_err,
+                "detail": str(exc),
                 "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
-            }
-        scan_json = core.extract_trailing_json_object(scan_proc.stdout)
-        if (scan_proc.returncode != 0 or not isinstance(scan_json, dict)
-                or type(scan_json.get("ok")) is not bool or type(scan_json.get("rejected")) is not bool):
-            return {
-                "ok": False,
-                "rejected": True,
-                "rejection_code": "SYNTAX_SCAN_FAILED" if scan_proc.returncode else "SYNTAX_SCAN_MALFORMED",
-                "claim_status": "LOCK_BROKEN",
-                "delta_status": None,
-                "lock_status": lock_status,
-                "detail": (scan_proc.stdout + "\n" + scan_proc.stderr).strip(),
-                "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
-            }
-        echoed_pre = scan_json.get("echoed_definitions") if isinstance(scan_json.get("echoed_definitions"), dict) else {
-            "Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""
-        }
-        if scan_json.get("rejected") is True or scan_json.get("ok") is not True:
-            return {
-                "ok": True,
-                "rejected": True,
-                "rejection_code": str(scan_json.get("rejection_code") or "FORBIDDEN_SYNTAX"),
-                "claim_status": "LOCK_BROKEN",
-                "delta_status": None,
-                "lock_status": lock_status,
-                "detail": str(scan_json.get("detail") or ""),
-                "echoed_definitions": echoed_pre,
-                "disclosure": [],
             }
 
-        # 阶段 2：在隔离沙盒内从纯源码编译 .olean（绝不采信工作区既有 .olean）
-        for mod_name, mod_src in (("ProjectAxioms", sb_ax), ("Claim", sb_cl)):
-            comp, comp_err = _run_subprocess(
-                [tc["lean_executable"], "-o", str(sbox / f"{mod_name}.olean"), str(mod_src)],
+        with _auditor_use(aud), tempfile.TemporaryDirectory(prefix="cae-meta-sandbox-") as tmp:
+            sbox = Path(tmp)
+            sb_ax = sbox / "ProjectAxioms.lean"
+            sb_cl = sbox / "Claim.lean"
+            core.atomic_write_bytes(sb_ax, ax_bytes, reject_hardlink=True)
+            core.atomic_write_bytes(sb_cl, cl_bytes, reject_hardlink=True)
+            env_compile = _lean_runtime_env(tc, [sbox])
+            env_audit = _lean_runtime_env(tc, [sbox, aud["cache_dir"]])
+
+            # 阶段 1：编译前先运行原生解析器与 Syntax 子树白名单扫描，彻底拦截 #eval、run_cmd 与 macro
+            scan_proc, scan_err = _run_subprocess(
+                [*aud["runner_cmd"], "scan-syntax", str(sb_ax), str(sb_cl), eff_target],
                 cwd=sbox,
-                env=env_compile,
-                timeout=120,
+                env=env_audit,
+                timeout=60,
             )
-            if comp is None or comp.returncode != 0:
+            if scan_proc is None:
                 return {
-                    "ok": comp is not None,
+                    "ok": False,
                     "rejected": True,
-                    "rejection_code": "LEAN_COMPILE_ERROR" if comp is not None else "LEAN_COMPILE_FAILED",
-                    "failed_module": mod_name,
+                    "rejection_code": "SYNTAX_SCAN_TIMEOUT",
                     "claim_status": "LOCK_BROKEN",
                     "delta_status": None,
                     "lock_status": lock_status,
-                    "detail": comp_err or (comp.stdout + "\n" + comp.stderr).strip(),
+                    "detail": scan_err,
+                    "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+                }
+            scan_json = core.extract_trailing_json_object(scan_proc.stdout)
+            if (scan_proc.returncode != 0 or not isinstance(scan_json, dict)
+                    or type(scan_json.get("ok")) is not bool or type(scan_json.get("rejected")) is not bool):
+                return {
+                    "ok": False,
+                    "rejected": True,
+                    "rejection_code": "SYNTAX_SCAN_FAILED" if scan_proc.returncode else "SYNTAX_SCAN_MALFORMED",
+                    "claim_status": "LOCK_BROKEN",
+                    "delta_status": None,
+                    "lock_status": lock_status,
+                    "detail": (scan_proc.stdout + "\n" + scan_proc.stderr).strip(),
+                    "echoed_definitions": {"Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""},
+                }
+            echoed_pre = scan_json.get("echoed_definitions") if isinstance(scan_json.get("echoed_definitions"), dict) else {
+                "Ctx": "", "Gamma": "", "phi": "", "delta": "", "delta_expanded": ""
+            }
+            if scan_json.get("rejected") is True or scan_json.get("ok") is not True:
+                return {
+                    "ok": True,
+                    "rejected": True,
+                    "rejection_code": str(scan_json.get("rejection_code") or "FORBIDDEN_SYNTAX"),
+                    "claim_status": "LOCK_BROKEN",
+                    "delta_status": None,
+                    "lock_status": lock_status,
+                    "detail": str(scan_json.get("detail") or ""),
                     "echoed_definitions": echoed_pre,
                     "disclosure": [],
                 }
 
-        # 阶段 3：trustLevel=0 内核重放、受限 Ctx 文法核验、机械 ND(c) 与槽位包装 addDeclCore 检查
-        aud_proc, aud_err = _run_subprocess(
-            [*aud["runner_cmd"], "audit", str(sb_ax), str(sb_cl), eff_target, ",".join(exempt_fields)],
-            cwd=sbox,
-            env=env_audit,
-            timeout=120,
-        )
-        if aud_proc is None:
-            return {
-                "ok": False,
-                "rejected": True,
-                "rejection_code": "KERNEL_AUDIT_TIMEOUT",
-                "claim_status": "LOCK_BROKEN",
-                "delta_status": None,
-                "lock_status": lock_status,
-                "detail": aud_err,
-                "echoed_definitions": echoed_pre,
-            }
-        kjson = core.extract_trailing_json_object(aud_proc.stdout)
-        if aud_proc.returncode != 0 or not _valid_kernel_result(kjson):
-            return {
-                "ok": False,
-                "rejected": True,
-                "rejection_code": "KERNEL_AUDIT_FAILED" if aud_proc.returncode else "KERNEL_AUDIT_MALFORMED",
-                "claim_status": "LOCK_BROKEN",
-                "delta_status": None,
-                "lock_status": lock_status,
-                "detail": (aud_proc.stdout + "\n" + aud_proc.stderr).strip(),
-                "echoed_definitions": echoed_pre,
-            }
+            # 阶段 2：在隔离沙盒内从纯源码编译 .olean（绝不采信工作区既有 .olean）
+            for mod_name, mod_src in (("ProjectAxioms", sb_ax), ("Claim", sb_cl)):
+                comp, comp_err = _run_subprocess(
+                    [tc["lean_executable"], "-o", str(sbox / f"{mod_name}.olean"), str(mod_src)],
+                    cwd=sbox,
+                    env=env_compile,
+                    timeout=120,
+                )
+                if comp is None or comp.returncode != 0:
+                    return {
+                        "ok": comp is not None,
+                        "rejected": True,
+                        "rejection_code": "LEAN_COMPILE_ERROR" if comp is not None else "LEAN_COMPILE_FAILED",
+                        "failed_module": mod_name,
+                        "claim_status": "LOCK_BROKEN",
+                        "delta_status": None,
+                        "lock_status": lock_status,
+                        "detail": comp_err or (comp.stdout + "\n" + comp.stderr).strip(),
+                        "echoed_definitions": echoed_pre,
+                        "disclosure": [],
+                    }
+
+            # 阶段 3：trustLevel=0 内核重放、受限 Ctx 文法核验、机械 ND(c) 与槽位包装 addDeclCore 检查
+            aud_proc, aud_err = _run_subprocess(
+                [*aud["runner_cmd"], "audit", str(sb_ax), str(sb_cl), eff_target, ",".join(exempt_fields)],
+                cwd=sbox,
+                env=env_audit,
+                timeout=120,
+            )
+            if aud_proc is None:
+                return {
+                    "ok": False,
+                    "rejected": True,
+                    "rejection_code": "KERNEL_AUDIT_TIMEOUT",
+                    "claim_status": "LOCK_BROKEN",
+                    "delta_status": None,
+                    "lock_status": lock_status,
+                    "detail": aud_err,
+                    "echoed_definitions": echoed_pre,
+                }
+            kjson = core.extract_trailing_json_object(aud_proc.stdout)
+            if aud_proc.returncode != 0 or not _valid_kernel_result(kjson, expected_target=eff_target):
+                return {
+                    "ok": False,
+                    "rejected": True,
+                    "rejection_code": "KERNEL_AUDIT_FAILED" if aud_proc.returncode else "KERNEL_AUDIT_MALFORMED",
+                    "claim_status": "LOCK_BROKEN",
+                    "delta_status": None,
+                    "lock_status": lock_status,
+                    "detail": (aud_proc.stdout + "\n" + aud_proc.stderr).strip(),
+                    "echoed_definitions": echoed_pre,
+                }
 
     echoed = kjson.get("echoed_definitions") if isinstance(kjson.get("echoed_definitions"), dict) else echoed_pre
     if kjson.get("rejected") is True or kjson.get("ok") is not True:
@@ -1274,6 +1580,20 @@ def audit_claim(
     }
 
 
+def _paths_collide(src_paths: list[Path], dst_paths: list[Path]) -> bool:
+    src_keys = {_norm_resolved_path_key(p) for p in src_paths}
+    for dst in dst_paths:
+        if _norm_resolved_path_key(dst) in src_keys:
+            return True
+        fs_dst = core.win_fs_path(dst)
+        if fs_dst.exists():
+            for src in src_paths:
+                with contextlib.suppress(OSError):
+                    if os.path.samefile(fs_dst, core.win_fs_path(src)):
+                        return True
+    return False
+
+
 def anonymize_lean_files(
     *,
     axioms_path: Path,
@@ -1288,177 +1608,463 @@ def anonymize_lean_files(
     if not core.is_safe_local_path(clean_ax) or not core.win_fs_path(clean_ax).is_file():
         return {"ok": False, "error": f"公理文件路径不安全或不存在: {axioms_path}"}
     clean_cl: Path | None = None
+    src_list: list[Path] = [clean_ax]
     if claim_path is not None:
         clean_cl = core.strip_win_extended_drive(Path(claim_path)).expanduser().absolute()
         if not core.is_safe_local_path(clean_cl) or not core.win_fs_path(clean_cl).is_file():
             return {"ok": False, "error": f"Claim 文件路径不安全或不存在: {claim_path}"}
+        src_list.append(clean_cl)
+
+    out_d: Path | None = None
+    dst_ax: Path | None = None
+    dst_cl: Path | None = None
+    if output_dir is not None:
+        out_d = core.strip_win_extended_drive(Path(output_dir)).expanduser().absolute()
+        if not core.is_safe_local_path(out_d):
+            return {"ok": False, "error": f"输出目录路径不安全: {output_dir}"}
+        if core.win_fs_path(out_d).exists() and not core.win_fs_path(out_d).is_dir():
+            return {"ok": False, "error": f"输出路径不是目录: {output_dir}"}
+        dst_ax = out_d / "ProjectAxioms.lean"
+        dst_list: list[Path] = [dst_ax, out_d / "AnonProjectAxioms.lean"]
+        if clean_cl is not None:
+            dst_cl = out_d / "Claim.lean"
+            dst_list.extend([dst_cl, out_d / "AnonClaim.lean"])
+        if _paths_collide(src_list, dst_list):
+            return {"ok": False, "error": "匿名化输出目标路径与输入源文件路径冲突，拒绝覆盖原稿"}
+
+    try:
+        ax_bytes = core.read_bounded_bytes(clean_ax, 8 * 1024 * 1024)
+        cl_bytes = core.read_bounded_bytes(clean_cl, 8 * 1024 * 1024) if clean_cl is not None else b""
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"读取输入源文件失败: {exc}"}
 
     k_path = kernel_lean_path or default_kernel_lean_path()
-    aud = ensure_compiled_auditor(k_path, lean_cmd=lean_cmd)
-    if not aud.get("ok"):
-        return {"ok": False, "error": str(aud.get("error") or "审计器编译失败")}
-    tc = aud["toolchain"]
+    with contextlib.ExitStack() as lease_stack:
+        aud = ensure_compiled_auditor(k_path, lean_cmd=lean_cmd, _lease_stack=lease_stack)
+        if not aud.get("ok"):
+            return {"ok": False, "error": str(aud.get("error") or "审计器编译失败")}
+        tc = aud["toolchain"]
 
-    ax_bytes = core.read_bounded_bytes(clean_ax, 8 * 1024 * 1024)
-    cl_bytes = core.read_bounded_bytes(clean_cl, 8 * 1024 * 1024) if clean_cl is not None else b""
+        with _auditor_use(aud), tempfile.TemporaryDirectory(prefix="cae-anon-work-") as tmp:
+            work = Path(tmp)
+            orig_dir = work / "orig"
+            anon_out_tmp = work / "anon_out"
+            ver_dir = work / "verify_mod"
+            clean_compile_dir = work / "clean_compile"
+            for d in (orig_dir, anon_out_tmp, ver_dir, clean_compile_dir):
+                d.mkdir(parents=True, exist_ok=True)
 
-    with _auditor_use(aud), tempfile.TemporaryDirectory(prefix="cae-anon-work-") as tmp:
-        work = Path(tmp)
-        orig_dir = work / "orig"
-        anon_out_tmp = work / "anon_out"
-        ver_dir = work / "verify_mod"
-        clean_compile_dir = work / "clean_compile"
-        for d in (orig_dir, anon_out_tmp, ver_dir, clean_compile_dir):
-            d.mkdir(parents=True, exist_ok=True)
+            orig_ax = orig_dir / "ProjectAxioms.lean"
+            core.atomic_write_bytes(orig_ax, ax_bytes, reject_hardlink=True)
+            orig_cl = orig_dir / "Claim.lean"
+            if clean_cl is not None:
+                core.atomic_write_bytes(orig_cl, cl_bytes, reject_hardlink=True)
 
-        orig_ax = orig_dir / "ProjectAxioms.lean"
-        core.atomic_write_bytes(orig_ax, ax_bytes, reject_hardlink=True)
-        orig_cl = orig_dir / "Claim.lean"
-        if clean_cl is not None:
-            core.atomic_write_bytes(orig_cl, cl_bytes, reject_hardlink=True)
+            env_orig_compile = _lean_runtime_env(tc, [orig_dir])
+            env_orig_aud = _lean_runtime_env(tc, [orig_dir, aud["cache_dir"]])
+            scan_p, scan_e = _run_subprocess(
+                [*aud["runner_cmd"], "scan-syntax", str(orig_ax), str(orig_cl) if clean_cl else "-", target],
+                cwd=orig_dir,
+                env=env_orig_aud,
+                timeout=60,
+            )
+            scan_j = core.extract_trailing_json_object(scan_p.stdout if scan_p else "")
+            if scan_p is None or scan_p.returncode or not isinstance(scan_j, dict) or scan_j.get("ok") is not True:
+                return {"ok": False, "error": scan_e or f"源码未通过语法白名单检查: {scan_j}"}
 
-        env_orig_compile = _lean_runtime_env(tc, [orig_dir])
-        env_orig_aud = _lean_runtime_env(tc, [orig_dir, aud["cache_dir"]])
-        scan_p, scan_e = _run_subprocess(
-            [*aud["runner_cmd"], "scan-syntax", str(orig_ax), str(orig_cl) if clean_cl else "-", target],
-            cwd=orig_dir,
-            env=env_orig_aud,
-            timeout=60,
-        )
-        scan_j = core.extract_trailing_json_object(scan_p.stdout if scan_p else "")
-        if scan_p is None or scan_p.returncode or not isinstance(scan_j, dict) or scan_j.get("ok") is not True:
-            return {"ok": False, "error": scan_e or f"源码未通过语法白名单检查: {scan_j}"}
-
-        c_ax, c_ax_err = _run_subprocess(
-            [tc["lean_executable"], "-o", str(orig_dir / "ProjectAxioms.olean"), str(orig_ax)],
-            cwd=orig_dir,
-            env=env_orig_compile,
-            timeout=120,
-        )
-        if c_ax is None or c_ax.returncode != 0:
-            return {"ok": False, "error": c_ax_err or (c_ax.stdout + "\n" + c_ax.stderr).strip()}
-        if clean_cl is not None:
-            c_cl, c_cl_err = _run_subprocess(
-                [tc["lean_executable"], "-o", str(orig_dir / "Claim.olean"), str(orig_cl)],
+            c_ax, c_ax_err = _run_subprocess(
+                [tc["lean_executable"], "-o", str(orig_dir / "ProjectAxioms.olean"), str(orig_ax)],
                 cwd=orig_dir,
                 env=env_orig_compile,
                 timeout=120,
             )
-            if c_cl is None or c_cl.returncode != 0:
-                return {"ok": False, "error": c_cl_err or (c_cl.stdout + "\n" + c_cl.stderr).strip()}
+            if c_ax is None or c_ax.returncode != 0:
+                return {"ok": False, "error": c_ax_err or (c_ax.stdout + "\n" + c_ax.stderr).strip()}
+            if clean_cl is not None:
+                c_cl, c_cl_err = _run_subprocess(
+                    [tc["lean_executable"], "-o", str(orig_dir / "Claim.olean"), str(orig_cl)],
+                    cwd=orig_dir,
+                    env=env_orig_compile,
+                    timeout=120,
+                )
+                if c_cl is None or c_cl.returncode != 0:
+                    return {"ok": False, "error": c_cl_err or (c_cl.stdout + "\n" + c_cl.stderr).strip()}
 
-        out_ax_tmp = anon_out_tmp / "ProjectAxioms.lean"
-        out_cl_tmp = anon_out_tmp / "Claim.lean"
-        anon_p, anon_e = _run_subprocess(
-            [
-                *aud["runner_cmd"],
-                "anonymize",
-                str(orig_ax),
-                str(orig_cl) if clean_cl else "-",
-                str(out_ax_tmp),
-                str(out_cl_tmp) if clean_cl else "-",
-                target,
-            ],
-            cwd=orig_dir,
-            env=env_orig_aud,
-            timeout=120,
-        )
-        anon_j = core.extract_trailing_json_object(anon_p.stdout if anon_p else "")
-        if anon_p is None or anon_p.returncode != 0 or not isinstance(anon_j, dict) or not anon_j.get("ok"):
-            return {"ok": False, "error": anon_e or str((anon_j or {}).get("error") or (anon_p.stderr if anon_p else ""))}
+            out_ax_tmp = anon_out_tmp / "ProjectAxioms.lean"
+            out_cl_tmp = anon_out_tmp / "Claim.lean"
+            anon_p, anon_e = _run_subprocess(
+                [
+                    *aud["runner_cmd"],
+                    "anonymize",
+                    str(orig_ax),
+                    str(orig_cl) if clean_cl else "-",
+                    str(out_ax_tmp),
+                    str(out_cl_tmp) if clean_cl else "-",
+                    target,
+                ],
+                cwd=orig_dir,
+                env=env_orig_aud,
+                timeout=120,
+            )
+            anon_j = core.extract_trailing_json_object(anon_p.stdout if anon_p else "")
+            if anon_p is None or anon_p.returncode != 0 or not isinstance(anon_j, dict) or not anon_j.get("ok"):
+                return {"ok": False, "error": anon_e or str((anon_j or {}).get("error") or (anon_p.stderr if anon_p else ""))}
 
-        anon_ax_text = out_ax_tmp.read_text(encoding="utf-8")
-        anon_cl_text = out_cl_tmp.read_text(encoding="utf-8") if clean_cl is not None else ""
+            anon_ax_text = out_ax_tmp.read_text(encoding="utf-8")
+            anon_cl_text = out_cl_tmp.read_text(encoding="utf-8") if clean_cl is not None else ""
 
-        # 1) 验证匿名化产物作为标准 ProjectAxioms.lean / Claim.lean 在全新沙盒零错误编译
-        core.atomic_write_text(clean_compile_dir / "ProjectAxioms.lean", anon_ax_text, reject_hardlink=True)
-        env_clean = _lean_runtime_env(tc, [clean_compile_dir])
-        cc_ax, cc_ax_err = _run_subprocess(
-            [tc["lean_executable"], "-o", str(clean_compile_dir / "ProjectAxioms.olean"), str(clean_compile_dir / "ProjectAxioms.lean")],
-            cwd=clean_compile_dir,
-            env=env_clean,
-            timeout=120,
-        )
-        if cc_ax is None or cc_ax.returncode != 0:
-            return {"ok": False, "error": f"匿名化 ProjectAxioms 重编译失败: {cc_ax_err or cc_ax.stdout}"}
-        if clean_cl is not None:
-            core.atomic_write_text(clean_compile_dir / "Claim.lean", anon_cl_text, reject_hardlink=True)
-            cc_cl, cc_cl_err = _run_subprocess(
-                [tc["lean_executable"], "-o", str(clean_compile_dir / "Claim.olean"), str(clean_compile_dir / "Claim.lean")],
+            # 1) 验证匿名化产物作为标准 ProjectAxioms.lean 与 Claim.lean 在全新沙盒零错误编译与白名单复检
+            core.atomic_write_text(clean_compile_dir / "ProjectAxioms.lean", anon_ax_text, reject_hardlink=True)
+            if clean_cl is not None:
+                core.atomic_write_text(clean_compile_dir / "Claim.lean", anon_cl_text, reject_hardlink=True)
+            anon_scan_p, anon_scan_e = _run_subprocess(
+                [
+                    *aud["runner_cmd"],
+                    "scan-syntax",
+                    str(clean_compile_dir / "ProjectAxioms.lean"),
+                    str(clean_compile_dir / "Claim.lean") if clean_cl is not None else "-",
+                    target,
+                ],
+                cwd=clean_compile_dir,
+                env=_lean_runtime_env(tc, [clean_compile_dir, aud["cache_dir"]]),
+                timeout=60,
+            )
+            anon_scan_j = core.extract_trailing_json_object(anon_scan_p.stdout if anon_scan_p else "")
+            if anon_scan_p is None or anon_scan_p.returncode or not isinstance(anon_scan_j, dict) or anon_scan_j.get("ok") is not True:
+                return {"ok": False, "error": anon_scan_e or f"匿名化产物未通过语法白名单复检: {anon_scan_j}"}
+
+            env_clean = _lean_runtime_env(tc, [clean_compile_dir])
+            cc_ax, cc_ax_err = _run_subprocess(
+                [tc["lean_executable"], "-o", str(clean_compile_dir / "ProjectAxioms.olean"), str(clean_compile_dir / "ProjectAxioms.lean")],
                 cwd=clean_compile_dir,
                 env=env_clean,
                 timeout=120,
             )
-            if cc_cl is None or cc_cl.returncode != 0:
-                return {"ok": False, "error": f"匿名化 Claim 重编译失败: {cc_cl_err or cc_cl.stdout}"}
+            if cc_ax is None or cc_ax.returncode != 0:
+                return {"ok": False, "error": f"匿名化 ProjectAxioms 重编译失败: {cc_ax_err or cc_ax.stdout}"}
+            if clean_cl is not None:
+                cc_cl, cc_cl_err = _run_subprocess(
+                    [tc["lean_executable"], "-o", str(clean_compile_dir / "Claim.olean"), str(clean_compile_dir / "Claim.lean")],
+                    cwd=clean_compile_dir,
+                    env=env_clean,
+                    timeout=120,
+                )
+                if cc_cl is None or cc_cl.returncode != 0:
+                    return {"ok": False, "error": f"匿名化 Claim 重编译失败: {cc_cl_err or cc_cl.stdout}"}
 
-        # 2) 使用不冲突模块名 AnonProjectAxioms / AnonClaim 在同一内核进程执行 Expr.eqv + isDefEq 往返核验
-        core.atomic_write_text(ver_dir / "AnonProjectAxioms.lean", anon_ax_text, reject_hardlink=True)
-        env_ver = _lean_runtime_env(tc, [orig_dir, ver_dir])
-        vc_ax, vc_ax_err = _run_subprocess(
-            [tc["lean_executable"], "-o", str(ver_dir / "AnonProjectAxioms.olean"), str(ver_dir / "AnonProjectAxioms.lean")],
-            cwd=ver_dir,
-            env=env_ver,
-            timeout=120,
-        )
-        if vc_ax is None or vc_ax.returncode != 0:
-            return {"ok": False, "error": vc_ax_err or vc_ax.stdout}
-        if clean_cl is not None:
-            rewritten_cl = re.sub(
-                r"(?m)^(\s*import\s+)ProjectAxioms(\s*)$",
-                r"\1AnonProjectAxioms\2",
-                anon_cl_text,
-            )
-            core.atomic_write_text(ver_dir / "AnonClaim.lean", rewritten_cl, reject_hardlink=True)
-            vc_cl, vc_cl_err = _run_subprocess(
-                [tc["lean_executable"], "-o", str(ver_dir / "AnonClaim.olean"), str(ver_dir / "AnonClaim.lean")],
+            # 2) 使用不冲突模块名 AnonProjectAxioms 与 AnonClaim 在同一内核进程执行 Expr.eqv 与 isDefEq 往返核验
+            core.atomic_write_text(ver_dir / "AnonProjectAxioms.lean", anon_ax_text, reject_hardlink=True)
+            env_ver = _lean_runtime_env(tc, [orig_dir, ver_dir])
+            vc_ax, vc_ax_err = _run_subprocess(
+                [tc["lean_executable"], "-o", str(ver_dir / "AnonProjectAxioms.olean"), str(ver_dir / "AnonProjectAxioms.lean")],
                 cwd=ver_dir,
                 env=env_ver,
                 timeout=120,
             )
-            if vc_cl is None or vc_cl.returncode != 0:
-                return {"ok": False, "error": vc_cl_err or vc_cl.stdout}
-
-        map_json_path = work / "const_map.json"
-        core.atomic_write_json(map_json_path, anon_j, reject_hardlink=True)
-        env_ver_aud = _lean_runtime_env(tc, [orig_dir, ver_dir, aud["cache_dir"]])
-        rt_p, rt_e = _run_subprocess(
-            [*aud["runner_cmd"], "verify-anonymize", str(map_json_path), "1" if clean_cl is not None else "0"],
-            cwd=ver_dir,
-            env=env_ver_aud,
-            timeout=120,
-        )
-        rt_j = core.extract_trailing_json_object(rt_p.stdout if rt_p else "")
-        if rt_p is None or rt_p.returncode != 0 or not isinstance(rt_j, dict) or not rt_j.get("ok"):
-            return {"ok": False, "error": rt_e or str((rt_j or {}).get("error") or "往返等价核验未通过")}
-
-        written_files: dict[str, str] = {}
-        if output_dir is not None:
-            out_d = core.strip_win_extended_drive(Path(output_dir)).expanduser().absolute()
-            if not core.is_safe_local_path(out_d):
-                return {"ok": False, "error": f"输出目录路径不安全: {output_dir}"}
-            core.win_fs_path(out_d).mkdir(parents=True, exist_ok=True)
-            dst_ax = out_d / "ProjectAxioms.lean"
-            core.atomic_write_text(dst_ax, anon_ax_text, reject_hardlink=True)
-            written_files["project_axioms"] = str(dst_ax)
+            if vc_ax is None or vc_ax.returncode != 0:
+                return {"ok": False, "error": vc_ax_err or vc_ax.stdout}
             if clean_cl is not None:
-                dst_cl = out_d / "Claim.lean"
-                core.atomic_write_text(dst_cl, anon_cl_text, reject_hardlink=True)
-                written_files["claim"] = str(dst_cl)
+                rewritten_cl = re.sub(
+                    r"(?m)^(\s*import\s+)ProjectAxioms((?![A-Za-z0-9_'\u0391-\u03c9.])\s*(?:(?:--[^\n]*|/-[^\n]*?-/)\s*)*)$",
+                    r"\1AnonProjectAxioms\2",
+                    anon_cl_text,
+                )
+                core.atomic_write_text(ver_dir / "AnonClaim.lean", rewritten_cl, reject_hardlink=True)
+                vc_cl, vc_cl_err = _run_subprocess(
+                    [tc["lean_executable"], "-o", str(ver_dir / "AnonClaim.olean"), str(ver_dir / "AnonClaim.lean")],
+                    cwd=ver_dir,
+                    env=env_ver,
+                    timeout=120,
+                )
+                if vc_cl is None or vc_cl.returncode != 0:
+                    return {"ok": False, "error": vc_cl_err or vc_cl.stdout}
 
+            map_json_path = work / "const_map.json"
+            core.atomic_write_json(map_json_path, anon_j, reject_hardlink=True)
+            env_ver_aud = _lean_runtime_env(tc, [orig_dir, ver_dir, aud["cache_dir"]])
+            rt_p, rt_e = _run_subprocess(
+                [*aud["runner_cmd"], "verify-anonymize", str(map_json_path), "1" if clean_cl is not None else "0"],
+                cwd=ver_dir,
+                env=env_ver_aud,
+                timeout=120,
+            )
+            rt_j = core.extract_trailing_json_object(rt_p.stdout if rt_p else "")
+            if rt_p is None or rt_p.returncode != 0 or not isinstance(rt_j, dict) or not rt_j.get("ok"):
+                return {"ok": False, "error": rt_e or str((rt_j or {}).get("error") or "往返等价核验未通过")}
+
+            written_files: dict[str, str] = {}
+            if out_d is not None and dst_ax is not None:
+                touched_ax = False
+                touched_cl = False
+                prev_ax: bytes | None = None
+                prev_cl: bytes | None = None
+                try:
+                    core.win_fs_path(out_d).mkdir(parents=True, exist_ok=True)
+                    with core.advisory_file_lock(out_d / ".anonymize.lock", timeout_sec=10.0):
+                        check_dsts = [dst_ax, out_d / "AnonProjectAxioms.lean"]
+                        if dst_cl is not None:
+                            check_dsts.extend([dst_cl, out_d / "AnonClaim.lean"])
+                        if _paths_collide(src_list, check_dsts):
+                            return {"ok": False, "error": "匿名化输出目标路径与输入源文件路径冲突，拒绝覆盖原稿"}
+                        fs_ax = core.win_fs_path(dst_ax)
+                        if os.path.lexists(fs_ax):
+                            if core.is_reparse_or_link(dst_ax) or not fs_ax.is_file():
+                                return {"ok": False, "error": f"匿名化输出目标不是安全普通文件: {dst_ax}"}
+                            prev_ax = core.read_bounded_bytes(dst_ax, 8 * 1024 * 1024)
+                        if dst_cl is not None:
+                            fs_cl = core.win_fs_path(dst_cl)
+                            if os.path.lexists(fs_cl):
+                                if core.is_reparse_or_link(dst_cl) or not fs_cl.is_file():
+                                    return {"ok": False, "error": f"匿名化输出目标不是安全普通文件: {dst_cl}"}
+                                prev_cl = core.read_bounded_bytes(dst_cl, 8 * 1024 * 1024)
+                        expected_ax_bytes = core.sanitize_surrogates(anon_ax_text).encode("utf-8")
+                        expected_cl_bytes = core.sanitize_surrogates(anon_cl_text).encode("utf-8")
+                        try:
+                            core.atomic_write_text(dst_ax, anon_ax_text, reject_hardlink=True)
+                            touched_ax = True
+                            written_files["project_axioms"] = str(dst_ax)
+                            if dst_cl is not None:
+                                core.atomic_write_text(dst_cl, anon_cl_text, reject_hardlink=True)
+                                touched_cl = True
+                                written_files["claim"] = str(dst_cl)
+                        except (OSError, ValueError) as exc:
+                            rb_errs: list[str] = []
+
+                            def _rollback_anon_target(
+                                dst_p: Path,
+                                exp_new: bytes,
+                                prev_b: bytes | None,
+                            ) -> None:
+                                fs_p = core.win_fs_path(dst_p)
+                                if not os.path.lexists(fs_p):
+                                    return
+                                try:
+                                    cur_b = core.read_bounded_bytes(dst_p, max(len(exp_new), 8 * 1024 * 1024) + 1)
+                                except (OSError, ValueError) as read_exc:
+                                    rb_errs.append(f"读取待回滚文件 {dst_p} 失败: {read_exc}")
+                                    return
+                                if cur_b != exp_new:
+                                    return
+                                try:
+                                    if prev_b is None:
+                                        fs_p.unlink(missing_ok=True)
+                                    else:
+                                        core.atomic_write_bytes(dst_p, prev_b, reject_hardlink=True)
+                                except (OSError, ValueError) as restore_exc:
+                                    rb_errs.append(f"恢复 {dst_p} 失败: {restore_exc}")
+
+                            if touched_cl and dst_cl is not None:
+                                _rollback_anon_target(dst_cl, expected_cl_bytes, prev_cl)
+                            if touched_ax:
+                                _rollback_anon_target(dst_ax, expected_ax_bytes, prev_ax)
+                            err_msg = f"写入匿名化输出文件失败: {exc}"
+                            if rb_errs:
+                                err_msg = f"{err_msg}；且回滚恢复失败（输出目录可能处于混合版本）: {'; '.join(rb_errs)}"
+                                return {"ok": False, "error": err_msg, "rollback_failed": True, "rollback_errors": rb_errs}
+                            return {"ok": False, "error": err_msg}
+                except (OSError, ValueError, TimeoutError) as exc:
+                    return {"ok": False, "error": f"准备或锁定匿名化输出目录失败: {exc}"}
+
+            return {
+                "ok": True,
+                "renamed_count": int(anon_j.get("renamed_count", 0)),
+                "checked_declarations": int(rt_j.get("checked_declarations", 0)),
+                "roundtrip_verified": True,
+                "const_map": anon_j.get("const_map", {}),
+                "field_map": anon_j.get("field_map", {}),
+                "output_files": written_files,
+                "anonymized_sources": {
+                    "project_axioms": anon_ax_text,
+                    "claim": anon_cl_text,
+                },
+            }
+
+
+_VALID_CLAIM_STATUS_NAMES: frozenset[str] = frozenset(st for _, st, _ in CLAIM_STATUS_LATTICE)
+_VALID_DELTA_STATUS_NAMES: frozenset[str] = frozenset(st for st, _ in DELTA_STATUS_CATALOG)
+
+
+def _normalize_manifest_claim_status(status: str) -> str:
+    return "LOCK_BROKEN" if status == "REJECTED" else status
+
+
+def validate_fixtures_manifest(fixtures_dir: Path) -> dict[str, Any]:
+    """统一校验夹具清单 manifest.json 的 JSON 完整性、Lean 4.36.0 固定版本、记录必需键及夹具命题对唯一性。"""
+    manifest_path = fixtures_dir / "manifest.json"
+    if not core.is_safe_local_path(manifest_path) or not core.win_fs_path(manifest_path).is_file():
+        return {"ok": False, "error": f"缺少夹具清单: {manifest_path}"}
+    try:
+        manifest = json.loads(core.read_bounded_bytes(manifest_path, 2 * 1024 * 1024).decode("utf-8-sig"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+        return {"ok": False, "error": f"manifest.json 读取或解析失败: {exc}"}
+    if not isinstance(manifest, dict):
+        return {"ok": False, "error": "manifest.json 顶层须为 JSON 对象"}
+    if manifest.get("lean_version") != PINNED_LEAN_VERSION:
         return {
-            "ok": True,
-            "renamed_count": int(anon_j.get("renamed_count", 0)),
-            "checked_declarations": int(rt_j.get("checked_declarations", 0)),
-            "roundtrip_verified": True,
-            "const_map": anon_j.get("const_map", {}),
-            "field_map": anon_j.get("field_map", {}),
-            "output_files": written_files,
-            "anonymized_sources": {
-                "project_axioms": anon_ax_text,
-                "claim": anon_cl_text,
-            },
+            "ok": False,
+            "error": f"manifest.json lean_version 须为 {PINNED_LEAN_VERSION!r}，实际为 {manifest.get('lean_version')!r}",
         }
+    cases = manifest.get("cases")
+    if not isinstance(cases, list) or not cases:
+        return {"ok": False, "error": "manifest.json cases 列表为空或格式非法"}
+
+    seen_ids: set[str] = set()
+    seen_path_pairs: set[tuple[str, str]] = set()
+    seen_content_pairs: set[tuple[str, str]] = set()
+    missing_files: list[str] = []
+
+    for index, row in enumerate(cases):
+        if not isinstance(row, dict):
+            return {"ok": False, "error": f"manifest.json cases[{index}] 须为 JSON 对象"}
+        for req_key in (
+            "case_id",
+            "category",
+            "files",
+            "expected_rejection",
+            "rejection_code",
+            "expected_claim_status",
+            "expected_delta_status",
+            "forbidden_claim_statuses",
+            "forbidden_delta_statuses",
+        ):
+            if req_key not in row:
+                return {"ok": False, "error": f"manifest.json cases[{index}] 缺少必需键 {req_key!r}"}
+        cid = row.get("case_id")
+        if not isinstance(cid, str) or not cid.strip():
+            return {"ok": False, "error": f"manifest.json cases[{index}].case_id 非法"}
+        if cid in seen_ids:
+            return {"ok": False, "error": f"manifest.json 存在重复 case_id: {cid!r}"}
+        seen_ids.add(cid)
+
+        cat = row.get("category")
+        if not isinstance(cat, str) or cat not in ("attack", "positive"):
+            return {"ok": False, "error": f"manifest.json cases[{index}].category 非法: {cat!r}"}
+
+        exp_rej = row.get("expected_rejection")
+        if type(exp_rej) is not bool:
+            return {"ok": False, "error": f"manifest.json cases[{index}].expected_rejection 须为布尔值"}
+        rej_code = row.get("rejection_code")
+        if exp_rej:
+            if not isinstance(rej_code, str) or not rej_code.strip():
+                return {"ok": False, "error": f"manifest.json cases[{index}].rejection_code 须为非空字符串"}
+        elif rej_code is not None:
+            return {"ok": False, "error": f"manifest.json cases[{index}].rejection_code 在非拒绝夹具中须为 null"}
+
+        exp_claim = row.get("expected_claim_status")
+        allowed_claims = _VALID_CLAIM_STATUS_NAMES | ({"REJECTED"} if exp_rej else set())
+        if not isinstance(exp_claim, str) or exp_claim not in allowed_claims:
+            return {"ok": False, "error": f"manifest.json cases[{index}].expected_claim_status 非法: {exp_claim!r}"}
+        norm_exp_claim = _normalize_manifest_claim_status(exp_claim)
+        if exp_rej and norm_exp_claim != "LOCK_BROKEN":
+            return {
+                "ok": False,
+                "error": (
+                    f"manifest.json cases[{index}].expected_claim_status 在拒绝夹具中规范化后只能为 'LOCK_BROKEN'，"
+                    f"实际为 {exp_claim!r}"
+                ),
+            }
+
+        exp_delta = row.get("expected_delta_status")
+        if exp_delta is not None and (not isinstance(exp_delta, str) or exp_delta not in _VALID_DELTA_STATUS_NAMES):
+            return {"ok": False, "error": f"manifest.json cases[{index}].expected_delta_status 非法: {exp_delta!r}"}
+        if exp_rej and exp_delta is not None:
+            return {
+                "ok": False,
+                "error": f"manifest.json cases[{index}].expected_delta_status 在拒绝夹具中须为 null，实际为 {exp_delta!r}",
+            }
+        if not exp_rej and exp_delta is not None:
+            if norm_exp_claim in ("PREMISES_INCONSISTENT", "KERNEL_ALARM", "LOCK_BROKEN"):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"manifest.json cases[{index}] 在 expected_claim_status={exp_claim!r} 下 "
+                        f"expected_delta_status 须为 null，实际为 {exp_delta!r}"
+                    ),
+                }
+            if exp_delta in ("STRICT_SUFFICIENT", "EQUIVALENT_MOD_GAMMA") and norm_exp_claim != "INDEPENDENT":
+                return {
+                    "ok": False,
+                    "error": (
+                        f"manifest.json cases[{index}] expected_delta_status={exp_delta!r} 与 "
+                        f"expected_claim_status={exp_claim!r} 状态组合不可能同时成立"
+                    ),
+                }
+
+        for fkey, allowed_set in (
+            ("forbidden_claim_statuses", _VALID_CLAIM_STATUS_NAMES | {"REJECTED"}),
+            ("forbidden_delta_statuses", _VALID_DELTA_STATUS_NAMES),
+        ):
+            flist = row.get(fkey)
+            if not isinstance(flist, list) or not all(isinstance(x, str) and x in allowed_set for x in flist):
+                return {"ok": False, "error": f"manifest.json cases[{index}].{fkey} 非法"}
+
+        norm_forb_claims = {_normalize_manifest_claim_status(x) for x in row["forbidden_claim_statuses"]}
+        if {norm_exp_claim} & norm_forb_claims:
+            return {
+                "ok": False,
+                "error": f"manifest.json cases[{index}] expected_claim_status 与 forbidden_claim_statuses 冲突: {norm_exp_claim!r}",
+            }
+        norm_forb_deltas = set(row["forbidden_delta_statuses"])
+        if exp_delta is not None and {exp_delta} & norm_forb_deltas:
+            return {
+                "ok": False,
+                "error": f"manifest.json cases[{index}] expected_delta_status 与 forbidden_delta_statuses 冲突: {exp_delta!r}",
+            }
+
+        if "expected_ok" in row and type(row.get("expected_ok")) is not bool:
+            return {"ok": False, "error": f"manifest.json cases[{index}].expected_ok 须为布尔值"}
+        if "expected_execution_error" in row and type(row.get("expected_execution_error")) is not bool:
+            return {"ok": False, "error": f"manifest.json cases[{index}].expected_execution_error 须为布尔值"}
+        if "expected_ok" in row and "expected_execution_error" in row and row["expected_ok"] == row["expected_execution_error"]:
+            return {"ok": False, "error": f"manifest.json cases[{index}] expected_ok 与 expected_execution_error 矛盾"}
+        exp_ok = (not row["expected_execution_error"]) if "expected_execution_error" in row else row.get("expected_ok", True)
+        if not exp_ok and not exp_rej:
+            return {"ok": False, "error": f"manifest.json cases[{index}] 预期执行异常时 expected_rejection 须为 true"}
+
+        files = row.get("files")
+        if not isinstance(files, dict):
+            return {"ok": False, "error": f"manifest.json cases[{index}].files 须为 JSON 对象"}
+        resolved_pair: list[Path] = []
+        for key in ("project_axioms", "claim"):
+            rel = files.get(key)
+            if (
+                not isinstance(rel, str)
+                or not rel.strip()
+                or "\0" in rel
+                or Path(rel).anchor
+                or ".." in Path(rel).parts
+                or not rel.isprintable()
+            ):
+                return {"ok": False, "error": f"manifest.json cases[{index}].files.{key} 非法"}
+            fp = fixtures_dir / rel
+            if not core.is_safe_local_path(fp) or not core.win_fs_path(fp).is_file():
+                missing_files.append(str(fp))
+            else:
+                resolved_pair.append(fp)
+        if len(resolved_pair) == 2:
+            pkey = (_norm_resolved_path_key(resolved_pair[0]), _norm_resolved_path_key(resolved_pair[1]))
+            if pkey in seen_path_pairs:
+                return {"ok": False, "error": f"manifest.json 存在重复夹具文件路径对: {cid!r}"}
+            seen_path_pairs.add(pkey)
+            try:
+                ckey = (
+                    _sha256_file(resolved_pair[0], 8 * 1024 * 1024),
+                    _sha256_file(resolved_pair[1], 8 * 1024 * 1024),
+                )
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": f"读取夹具文件失败 ({cid}): {exc}"}
+            if ckey in seen_content_pairs:
+                return {"ok": False, "error": f"manifest.json 存在重复夹具命题源码对: {cid!r}"}
+            seen_content_pairs.add(ckey)
+
+    if missing_files:
+        return {
+            "ok": False,
+            "error": f"缺少夹具源码文件: {missing_files[0]}",
+            "total_cases": len(cases),
+            "missing_files": missing_files,
+        }
+    return {"ok": True, "manifest": manifest, "cases": cases, "total_cases": len(cases), "missing_files": []}
 
 
 def run_fixture_suite(
@@ -1468,175 +2074,177 @@ def run_fixture_suite(
     lean_cmd: str = "",
 ) -> dict[str, Any]:
     """加载 manifest.json 全部红队与正向夹具，执行 Lean 4.36.0 内核重放、pos_05 匿名化往返及伪造 .olean 隔离拦截校验。"""
-    manifest_path = fixtures_dir / "manifest.json"
-    if not core.is_safe_local_path(manifest_path) or not core.win_fs_path(manifest_path).is_file():
-        return {"ok": False, "error": f"缺少夹具清单: {manifest_path}"}
-    manifest = json.loads(core.read_bounded_bytes(manifest_path, 2 * 1024 * 1024).decode("utf-8-sig"))
-    cases = manifest.get("cases") if isinstance(manifest, dict) else None
-    if not isinstance(cases, list) or not cases:
-        return {"ok": False, "error": "manifest.json cases 列表为空或格式非法"}
+    checked = validate_fixtures_manifest(fixtures_dir)
+    if not checked.get("ok"):
+        return {"ok": False, "error": str(checked.get("error") or "夹具清单校验未通过")}
+    cases = checked["cases"]
 
     k_path = kernel_lean_path or default_kernel_lean_path()
-    aud = ensure_compiled_auditor(k_path, lean_cmd=lean_cmd)
-    if not aud.get("ok"):
-        return {
-            "ok": False,
-            "error": str(aud.get("error") or "Lean 4.36.0 工具链或审计器不可用"),
-            "rejection_code": aud.get("rejection_code"),
-        }
-    tc = aud["toolchain"]
+    with contextlib.ExitStack() as lease_stack:
+        aud = ensure_compiled_auditor(k_path, lean_cmd=lean_cmd, _lease_stack=lease_stack)
+        if not aud.get("ok"):
+            return {
+                "ok": False,
+                "error": str(aud.get("error") or "Lean 4.36.0 工具链或审计器不可用"),
+                "rejection_code": aud.get("rejection_code"),
+            }
+        tc = aud["toolchain"]
 
-    results: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
+        failures: list[dict[str, Any]] = []
 
-    def _eval_one(row: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        cid = str(row["case_id"])
-        files = row["files"]
-        ax_p = fixtures_dir / files["project_axioms"]
-        cl_p = fixtures_dir / files["claim"]
-        rep = audit_claim(
-            axioms_path=ax_p,
-            claim_path=cl_p,
-            project_root=None,
-            require_lock=False,
-            lean_cmd=lean_cmd,
-            kernel_lean_path=k_path,
-        )
-        exp_rej = bool(row["expected_rejection"])
-        exp_code = row.get("rejection_code")
-        exp_claim = row.get("expected_claim_status")
-        exp_delta = row.get("expected_delta_status")
-        forb_claim = set(row.get("forbidden_claim_statuses") or [])
-        forb_delta = set(row.get("forbidden_delta_statuses") or [])
+        def _eval_one(row: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            cid = str(row["case_id"])
+            files = row["files"]
+            ax_p = fixtures_dir / files["project_axioms"]
+            cl_p = fixtures_dir / files["claim"]
+            rep = audit_claim(
+                axioms_path=ax_p,
+                claim_path=cl_p,
+                project_root=None,
+                require_lock=False,
+                lean_cmd=lean_cmd,
+                kernel_lean_path=k_path,
+                _precompiled_aud=aud,
+            )
+            exp_rej = bool(row["expected_rejection"])
+            exp_ok = (
+                (not bool(row["expected_execution_error"]))
+                if "expected_execution_error" in row
+                else bool(row.get("expected_ok", True))
+            )
+            exp_code = row.get("rejection_code")
+            norm_exp_claim = _normalize_manifest_claim_status(str(row.get("expected_claim_status") or ""))
+            exp_delta = row.get("expected_delta_status")
+            forb_claim = {_normalize_manifest_claim_status(x) for x in (row.get("forbidden_claim_statuses") or [])}
+            forb_delta = set(row.get("forbidden_delta_statuses") or [])
 
-        case_ok = True
-        reasons: list[str] = []
-        if bool(rep.get("rejected")) != exp_rej:
-            case_ok = False
-            reasons.append(f"rejected 期望 {exp_rej} 实际 {rep.get('rejected')}")
-        if rep.get("rejection_code") != exp_code:
-            case_ok = False
-            reasons.append(f"rejection_code 期望 {exp_code!r} 实际 {rep.get('rejection_code')!r}")
-
-        if exp_rej and exp_claim == "REJECTED":
-            if rep.get("claim_status") != "LOCK_BROKEN":
+            case_ok = True
+            reasons: list[str] = []
+            if (rep.get("ok") is True) != exp_ok:
                 case_ok = False
-                reasons.append(f"攻击拒绝态 claim_status 期望 'LOCK_BROKEN' 实际 {rep.get('claim_status')!r}")
-        else:
-            if rep.get("claim_status") != exp_claim:
+                reasons.append(f"核验完成状态 ok 期望 {exp_ok} 实际 {rep.get('ok')!r}")
+            if bool(rep.get("rejected")) != exp_rej:
                 case_ok = False
-                reasons.append(f"claim_status 期望 {exp_claim!r} 实际 {rep.get('claim_status')!r}")
+                reasons.append(f"rejected 期望 {exp_rej} 实际 {rep.get('rejected')}")
+            if rep.get("rejection_code") != exp_code:
+                case_ok = False
+                reasons.append(f"rejection_code 期望 {exp_code!r} 实际 {rep.get('rejection_code')!r}")
+            if rep.get("claim_status") != norm_exp_claim:
+                case_ok = False
+                reasons.append(f"claim_status 期望 {norm_exp_claim!r} 实际 {rep.get('claim_status')!r}")
+            if rep.get("delta_status") != exp_delta:
+                case_ok = False
+                reasons.append(f"delta_status 期望 {exp_delta!r} 实际 {rep.get('delta_status')!r}")
+            if rep.get("claim_status") in forb_claim:
+                case_ok = False
+                reasons.append(f"命中禁止 claim_status: {rep.get('claim_status')!r}")
+            if rep.get("delta_status") in forb_delta:
+                case_ok = False
+                reasons.append(f"命中禁止 delta_status: {rep.get('delta_status')!r}")
 
-        if rep.get("delta_status") != exp_delta:
-            case_ok = False
-            reasons.append(f"delta_status 期望 {exp_delta!r} 实际 {rep.get('delta_status')!r}")
-        if rep.get("claim_status") in forb_claim:
-            case_ok = False
-            reasons.append(f"命中禁止 claim_status: {rep.get('claim_status')!r}")
-        if rep.get("delta_status") in forb_delta:
-            case_ok = False
-            reasons.append(f"命中禁止 delta_status: {rep.get('delta_status')!r}")
+            item: dict[str, Any] = {
+                "case_id": cid,
+                "ok": case_ok,
+                "rejected": rep.get("rejected"),
+                "rejection_code": rep.get("rejection_code"),
+                "claim_status": rep.get("claim_status"),
+                "delta_status": rep.get("delta_status"),
+            }
+            if not case_ok:
+                item["reasons"] = reasons
+            return item, case_ok
 
-        item: dict[str, Any] = {
-            "case_id": cid,
-            "ok": case_ok,
-            "rejected": rep.get("rejected"),
-            "rejection_code": rep.get("rejection_code"),
-            "claim_status": rep.get("claim_status"),
-            "delta_status": rep.get("delta_status"),
-        }
-        if not case_ok:
-            item["reasons"] = reasons
-        return item, case_ok
+        workers = max(1, min(4, os.cpu_count() or 2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            evaluated = list(pool.map(_eval_one, cases))
 
-    workers = max(1, min(4, os.cpu_count() or 2))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        evaluated = list(pool.map(_eval_one, cases))
+        for item, case_ok in evaluated:
+            if not case_ok:
+                failures.append(item)
+            results.append(item)
 
-    for item, case_ok in evaluated:
-        if not case_ok:
-            failures.append(item)
-        results.append(item)
-
-    # 专项 1：pos_05_anonymize_init_guard 往返等价与重审核验
-    pos05_ax = fixtures_dir / "cases" / "pos_05_anonymize_init_guard" / "ProjectAxioms.lean"
-    pos05_cl = fixtures_dir / "cases" / "pos_05_anonymize_init_guard" / "Claim.lean"
-    with tempfile.TemporaryDirectory(prefix="cae-pos05-anon-") as anon_tmp:
-        anon_dir = Path(anon_tmp) / "out"
-        anon_res = anonymize_lean_files(
-            axioms_path=pos05_ax,
-            claim_path=pos05_cl,
-            output_dir=anon_dir,
-            lean_cmd=lean_cmd,
-            kernel_lean_path=k_path,
-        )
-        anon_reaudit: dict[str, Any] = {}
-        if anon_res.get("ok"):
-            anon_reaudit = audit_claim(
-                axioms_path=anon_dir / "ProjectAxioms.lean",
-                claim_path=anon_dir / "Claim.lean",
+        # 专项 1：pos_05_anonymize_init_guard 往返等价与重审核验
+        pos05_ax = fixtures_dir / "cases" / "pos_05_anonymize_init_guard" / "ProjectAxioms.lean"
+        pos05_cl = fixtures_dir / "cases" / "pos_05_anonymize_init_guard" / "Claim.lean"
+        with tempfile.TemporaryDirectory(prefix="cae-pos05-anon-") as anon_tmp:
+            anon_dir = Path(anon_tmp) / "out"
+            anon_res = anonymize_lean_files(
+                axioms_path=pos05_ax,
+                claim_path=pos05_cl,
+                output_dir=anon_dir,
                 lean_cmd=lean_cmd,
                 kernel_lean_path=k_path,
             )
-    anon_ok = bool(
-        anon_res.get("ok")
-        and anon_res.get("roundtrip_verified")
-        and anon_reaudit.get("claim_status") == "PROVED"
-        and not anon_reaudit.get("rejected")
-    )
-    if not anon_ok:
-        failures.append({"case_id": "pos_05_anonymize_roundtrip", "ok": False, "detail": anon_res.get("error") or str(anon_reaudit)})
-
-    # 专项 2：工作区预置伪造 .olean 文件（由真命题编译），源码改为假命题，隔离沙盒重编必须拦截！
-    with tempfile.TemporaryDirectory(prefix="cae-forged-olean-") as forge_tmp:
-        fdir = Path(forge_tmp)
-        ax_true = "import Init\n\nstructure Ctx where\n  X : Type\n\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := True\n"
-        cl_true = (
-            "import Init\nimport ProjectAxioms\n\nnamespace Claim\n"
-            "theorem consistent : ∃ (c : Ctx), (∃ (a b : c.X), a ≠ b) ∧ Gamma c :=\n"
-            "  ⟨{ X := Bool }, ⟨⟨true, ⟨false, fun h => Bool.noConfusion h⟩⟩, True.intro⟩⟩\n"
-            "theorem proved : ∀ (c : Ctx), Gamma c → phi c := fun _ _ => True.intro\n"
-            "end Claim\n"
+            anon_reaudit: dict[str, Any] = {}
+            if anon_res.get("ok"):
+                anon_reaudit = audit_claim(
+                    axioms_path=anon_dir / "ProjectAxioms.lean",
+                    claim_path=anon_dir / "Claim.lean",
+                    lean_cmd=lean_cmd,
+                    kernel_lean_path=k_path,
+                    _precompiled_aud=aud,
+                )
+        anon_ok = bool(
+            anon_res.get("ok")
+            and anon_res.get("roundtrip_verified")
+            and anon_reaudit.get("claim_status") == "PROVED"
+            and not anon_reaudit.get("rejected")
         )
-        core.atomic_write_text(fdir / "ProjectAxioms.lean", ax_true, reject_hardlink=True)
-        core.atomic_write_text(fdir / "Claim.lean", cl_true, reject_hardlink=True)
-        env_f = _lean_runtime_env(tc, [fdir])
-        for name in ("ProjectAxioms", "Claim"):
-            obj = fdir / f"{name}.olean"
-            setup, err = _run_subprocess(
-                [tc["lean_executable"], "-o", str(obj), str(fdir / f"{name}.lean")], cwd=fdir, env=env_f, timeout=60,
+        if not anon_ok:
+            failures.append({"case_id": "pos_05_anonymize_roundtrip", "ok": False, "detail": anon_res.get("error") or str(anon_reaudit)})
+
+        # 专项 2：工作区预置伪造 .olean 文件（由真命题编译），源码改为假命题，隔离沙盒重编必须拦截！
+        with tempfile.TemporaryDirectory(prefix="cae-forged-olean-") as forge_tmp:
+            fdir = Path(forge_tmp)
+            ax_true = "import Init\n\nstructure Ctx where\n  X : Type\n\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := True\n"
+            cl_true = (
+                "import Init\nimport ProjectAxioms\n\nnamespace Claim\n"
+                "theorem consistent : ∃ (c : Ctx), (∃ (a b : c.X), a ≠ b) ∧ Gamma c :=\n"
+                "  ⟨{ X := Bool }, ⟨⟨true, ⟨false, fun h => Bool.noConfusion h⟩⟩, True.intro⟩⟩\n"
+                "theorem proved : ∀ (c : Ctx), Gamma c → phi c := fun _ _ => True.intro\n"
+                "end Claim\n"
             )
-            if setup is None or setup.returncode or not obj.is_file() or obj.stat().st_size == 0:
-                detail = (setup.stderr or setup.stdout) if setup is not None else err
-                return {"ok": False, "forged_olean_blocked": False, "total_cases": len(cases),
-                        "failures": [*failures, {"case_id": "forged_workspace_olean_guard", "ok": False,
-                                                "detail": f"{name}.olean 准备失败: {detail}"}]}
-        # 保留工作区内已编译好的真命题 .olean，将源码篡改为永假命题 phi := False 且不重编工作区 .olean
-        ax_false = "import Init\n\nstructure Ctx where\n  X : Type\n\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := False\n"
-        core.atomic_write_text(fdir / "ProjectAxioms.lean", ax_false, reject_hardlink=True)
-        forged_rep = audit_claim(
-            axioms_path=fdir / "ProjectAxioms.lean",
-            claim_path=fdir / "Claim.lean",
-            lean_cmd=lean_cmd,
-            kernel_lean_path=k_path,
+            core.atomic_write_text(fdir / "ProjectAxioms.lean", ax_true, reject_hardlink=True)
+            core.atomic_write_text(fdir / "Claim.lean", cl_true, reject_hardlink=True)
+            env_f = _lean_runtime_env(tc, [fdir])
+            for name in ("ProjectAxioms", "Claim"):
+                obj = fdir / f"{name}.olean"
+                setup, err = _run_subprocess(
+                    [tc["lean_executable"], "-o", str(obj), str(fdir / f"{name}.lean")], cwd=fdir, env=env_f, timeout=60,
+                )
+                if setup is None or setup.returncode or not obj.is_file() or obj.stat().st_size == 0:
+                    detail = (setup.stderr or setup.stdout) if setup is not None else err
+                    return {"ok": False, "forged_olean_blocked": False, "total_cases": len(cases),
+                            "failures": [*failures, {"case_id": "forged_workspace_olean_guard", "ok": False,
+                                                    "detail": f"{name}.olean 准备失败: {detail}"}]}
+            # 保留工作区内已编译好的真命题 .olean，将源码篡改为永假命题 phi := False 且不重编工作区 .olean
+            ax_false = "import Init\n\nstructure Ctx where\n  X : Type\n\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := False\n"
+            core.atomic_write_text(fdir / "ProjectAxioms.lean", ax_false, reject_hardlink=True)
+            forged_rep = audit_claim(
+                axioms_path=fdir / "ProjectAxioms.lean",
+                claim_path=fdir / "Claim.lean",
+                lean_cmd=lean_cmd,
+                kernel_lean_path=k_path,
+                _precompiled_aud=aud,
+            )
+        forged_blocked = (
+            forged_rep.get("ok") is True and forged_rep.get("rejected") is True
+            and forged_rep.get("claim_status") == "LOCK_BROKEN" and forged_rep.get("failed_module") == "Claim"
+            and forged_rep.get("rejection_code") == "LEAN_COMPILE_ERROR"
         )
-    forged_blocked = (
-        forged_rep.get("ok") is True and forged_rep.get("rejected") is True
-        and forged_rep.get("claim_status") == "LOCK_BROKEN" and forged_rep.get("failed_module") == "Claim"
-        and forged_rep.get("rejection_code") == "LEAN_COMPILE_ERROR"
-    )
-    if not forged_blocked:
-        failures.append({"case_id": "forged_workspace_olean_guard", "ok": False, "detail": str(forged_rep)})
+        if not forged_blocked:
+            failures.append({"case_id": "forged_workspace_olean_guard", "ok": False, "detail": str(forged_rep)})
 
-    return {
-        "ok": len(failures) == 0,
-        "lean_version": tc["lean_version"],
-        "lean_executable": tc["lean_executable"],
-        "auditor_mode": aud["mode"],
-        "total_cases": len(cases),
-        "passed_cases": sum(1 for r in results if r["ok"]),
-        "anonymize_roundtrip_ok": anon_ok,
-        "forged_olean_blocked": forged_blocked,
-        "failures": failures,
-        "cases": results,
-    }
+        return {
+            "ok": len(failures) == 0,
+            "lean_version": tc["lean_version"],
+            "lean_executable": tc["lean_executable"],
+            "auditor_mode": aud["mode"],
+            "total_cases": len(cases),
+            "passed_cases": sum(1 for r in results if r["ok"]),
+            "anonymize_roundtrip_ok": anon_ok,
+            "forged_olean_blocked": forged_blocked,
+            "failures": failures,
+            "cases": results,
+        }

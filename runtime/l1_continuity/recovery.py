@@ -1,10 +1,9 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""会话原话增量记录、四节结构化保活课题基准、污染与否决回执置顶告警及压缩后静默上下文恢复。"""
+"""会话原话增量记录、两阶段预写提交、四节课题基准的结构化保留、有损压缩与审查否决回执置顶告警及压缩后静默上下文恢复。"""
 
 from __future__ import annotations
 
-import codecs
 import contextlib
 import datetime
 import hashlib
@@ -13,248 +12,79 @@ import os
 import re
 import stat
 import sys
-import threading
-import weakref
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable
 
 sys.dont_write_bytecode = True
 
 try:
     from runtime.l0_core import core
-    from runtime.l1_continuity import transcript
+    from runtime.l1_continuity import session_store, transcript
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
         raise
-    from _lib import core, transcript  # type: ignore[no-redef]
+    from _lib import core, session_store, transcript  # type: ignore[no-redef]
+
+DEFAULT_ANCHOR_BUDGET = session_store.DEFAULT_ANCHOR_BUDGET
+RECEIPT_ALERT_MARKER = session_store.RECEIPT_ALERT_MARKER
+REDACTED_SECRET_TOKEN = session_store.REDACTED_SECRET_TOKEN
+_ANCHOR_PREFIX = session_store._ANCHOR_PREFIX
+_CURSOR_PERSIST_STRIDE = session_store._CURSOR_PERSIST_STRIDE
+_HEX16_RE = session_store._HEX16_RE
+_MAX_ALERTED_KEYS = session_store._MAX_ALERTED_KEYS
+_NON_TERMINAL_RECEIPT_TOKENS = session_store._NON_TERMINAL_RECEIPT_TOKENS
+_PHASE_STATE_BYTES = session_store._PHASE_STATE_BYTES
+_REJECT_VERDICT_TOKENS = session_store._REJECT_VERDICT_TOKENS
+_alert_item_key = session_store._alert_item_key
+_anchor_prefix = session_store._anchor_prefix
+_anon_receipt_hex = session_store._anon_receipt_hex
+_classify_anchor_section_role = session_store._classify_anchor_section_role
+_clean_receipt_summary = session_store._clean_receipt_summary
+_extract_explicit_receipts = session_store._extract_explicit_receipts
+_has_receipt_body_text = session_store._has_receipt_body_text
+_is_terminal_receipt = session_store._is_terminal_receipt
+_load_phase_anchor_state_with_status = session_store._load_phase_anchor_state_with_status
+_mask_user_records = session_store._mask_user_records
+_normalize_alerted_keys = session_store._normalize_alerted_keys
+_normalize_receipt_dict = session_store._normalize_receipt_dict
+_password_colon_value = session_store._password_colon_value
+_password_token_end = session_store._password_token_end
+_phase_anchor_file = session_store._phase_anchor_file
+_phase_anchor_lock_file = session_store._phase_anchor_lock_file
+_prevent_frontmatter_setext_h2 = session_store._prevent_frontmatter_setext_h2
+_receipt_alert_badges = session_store._receipt_alert_badges
+_receipt_rank = session_store._receipt_rank
+_resolve_phase_anchor_file = session_store._resolve_phase_anchor_file
+_resolve_session_file = session_store._resolve_session_file
+_resolve_user_words_file = session_store._resolve_user_words_file
+_session_file = session_store._session_file
+_short_receipt_id = session_store._short_receipt_id
+_tail_clip = session_store._tail_clip
+_truncate_section_tail_with_lines = session_store._truncate_section_tail_with_lines
+_user_words_file = session_store._user_words_file
+_user_words_lock_file = session_store._user_words_lock_file
+build_top_receipt_alert = session_store.build_top_receipt_alert
+format_project_anchors = session_store.format_project_anchors
+load_phase_anchor_state = session_store.load_phase_anchor_state
+load_project_anchors = session_store.load_project_anchors
+load_recent_receipt_objects = session_store.load_recent_receipt_objects
+mask_sensitive_user_text = session_store.mask_sensitive_user_text
+phase_anchor_lock = session_store.phase_anchor_lock
+save_phase_anchor_state = session_store.save_phase_anchor_state
 
 DEFAULT_TOTAL_BUDGET = 8000
 DEFAULT_ITEM_BUDGET = 1400
-DEFAULT_ANCHOR_BUDGET = 2048
 CONTEXT_TOKEN_ADVISORY_THRESHOLD = 360_000
 TOTAL_TOOL_STEPS_ADVISORY_THRESHOLD = 400
 SESSION_HEALTH_MARKER = "<!-- user-guard:session-health -->"
-RECEIPT_ALERT_MARKER = "<!-- user-guard:receipt-alert -->"
 COORDINATOR_DUTY_REMINDER = (
-    "压缩后主会话须保持统筹调度与原文件行号复核职责，禁止亲自循环编辑大文件或跑重型回归，优先拆为 <= 40% 净窗口短分片委派子代理。"
+    "压缩后主会话须保持统筹调度与原文件行号复核职责，禁止亲自循环编辑大文件或执行重型回归测试，优先拆为 <= 40% 净窗口短分片委派子代理。"
 )
-REDACTED_SECRET_TOKEN = "<REDACTED_SECRET>"
-_CURSOR_PERSIST_STRIDE = 16384
-_PHASE_STATE_BYTES = 64 * 1024
+_UNSET: Any = object()
 _CONSTRAINT_HINT_RE = re.compile(r"(?:不要|严禁|禁止|必须|务必|别|注意|一并|所有|全部|不是|不能|不得|？|\?)")
-_PEM_KEY_BLOCK_RE = re.compile(
-    r"-----BEGIN[ \t]+(?P<label>(?:[A-Z0-9][A-Z0-9-]*[ \t]+)*PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?)-----"
-    r".*?(?:(?P<end>-----END[ \t]+(?P=label)-----)|\Z)",
-    re.I | re.S,
-)
-_BEARER_TOKEN_RE = re.compile(r"(\bBearer[ \t]+)[A-Za-z0-9._~+/=-]{16,}", re.I | re.ASCII)
-_STD_SECRET_TOKEN_RE = re.compile(
-    r"(?:"
-    r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{16,}"
-    r"|(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9_]{20,}"
-    r"|(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}"
-    r"|(?<![A-Za-z0-9_])AIza[A-Za-z0-9_-]{20,}"
-    r"|(?<![A-Za-z0-9_])AKIA[A-Z0-9]{16,32}(?![A-Za-z0-9_])"
-    r"|(?<![A-Za-z0-9_])ya29\.[A-Za-z0-9_-][A-Za-z0-9_.-]{14,}[A-Za-z0-9_-]"
-    r")"
-)
-_URL_USERINFO_PASS_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]{1,15}://[^/\s:@\"'`<>]+:)"
-    r"(?!<REDACTED_SECRET>@)([^\s\"'`<>/#?]+)"
-    r"(@[A-Za-z0-9.\[\]-]+)"
-)
-_PASSWD_KV_RE = re.compile(
-    r"((?:[\"']?(?:密码|口令)|(?<![A-Za-z0-9_])[\"']?(?:password|passwd))(?![A-Za-z0-9_])[\"']?"
-    r"[ \t]*(?:[：:]|=(?!=))[ \t]*)"
-    r"(?!<REDACTED_SECRET>|[\"']<REDACTED_SECRET>[\"'])"
-    r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[A-Za-z_][A-Za-z0-9_.]*\([^()\r\n]*\)|[^\s\"',;})\]>，。；！？、]+|[\"'])",
-    re.I,
-)
-_PASSWORD_COLON_RE = re.compile(r"(?:password|passwd)[ \t]*:[ \t]*", re.I)
-_PASSWORD_QUOTED_RE = re.compile(r"""(?:"[^"\r\n]*"?|'[^'\r\n]*'?|`[^`\r\n]*`?)""")
-_PASSWORD_VALUE_END_RE = re.compile(r"[\s,;})\]>，。；！？、]|\Z")
-_PYTHON_TYPE = r"(?:str|bytes|int|float|bool|(?:typing\.)?Any|None|Path)"
-_PYTHON_UNION = rf"{_PYTHON_TYPE}(?: \| {_PYTHON_TYPE})*"
-_PYTHON_GENERIC_RE = re.compile(
-    r"(?:(?:typing|collections\.abc)\.)?"
-    r"(?:Optional|Union|Literal|Annotated|Final|ClassVar|Sequence|Mapping|Iterable|Callable|list|dict|set|tuple|frozenset)"
-)
-_PYTHON_ARGUMENT = rf"(?:{_PYTHON_UNION}|\.\.\.)"
-_PYTHON_ARGUMENTS_RE = re.compile(rf"{_PYTHON_ARGUMENT}(?: , {_PYTHON_ARGUMENT})*")
-_PYTHON_LITERAL = r"""(?:True|False|None|-?[0-9]+|"[^"\r\n]*"|'[^'\r\n]*')"""
-_PYTHON_LITERALS_RE = re.compile(rf"{_PYTHON_LITERAL}(?: , {_PYTHON_LITERAL})*")
-_PYTHON_COLON_VALUE_RE = re.compile(rf"""{_PYTHON_UNION}(?: = (?:None|\.\.\.|""|''))?""")
-_COLON_PART_RE = re.compile(
-    r"""[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[\[\],|=]|[^\s"'\[\],|=;})>，。；！？、`]+)"""
-)
-_PYTHON_TYPE_END_RE = re.compile(r"[ \t]*(?:[,)\r\n]|\Z)|[ \t]+#")
-_INLINE_TYPE_END_RE = re.compile(r"`(?=\s|[,.;:!?，。；：！？、)\]}]|\Z)")
-_PROSE_TYPE_EXAMPLE_RE = re.compile(
-    rf"(?<=类型(?:注解|标注)[ \t])(?:password|passwd)[ \t]*:[ \t]*{_PYTHON_TYPE}(?=[ \t]+[\u4e00-\u9fff])"
-)
-_RECEIPT_STEM_RE = re.compile(r"^\d{8}_\d{6}_([A-Za-z0-9_-]+)_([A-Za-z0-9_-]+)$")
-_HELD_PHASE_LOCKS = threading.local()
-_PHASE_THREAD_LOCKS_GUARD = threading.Lock()
-_PHASE_THREAD_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
-
-_SECRET_PARAM = r"(?:password|passwd|api[_-]?key|(?:client[_-])?secret|(?:access[_-])?token)"
-_URL_QUERY_SECRET_RE = re.compile(rf"([?&]{_SECRET_PARAM}=)[^\s&#\"'`<>]+", re.I)
-_CLI_PASSWD_ARG_RE = re.compile(
-    rf"((?:(?<![A-Za-z0-9_-])sshpass[ \t]+-p|(?<![A-Za-z0-9_-])--{_SECRET_PARAM})(?:[ \t]+|=))"
-    r"(?!<REDACTED_SECRET>|[\"']<REDACTED_SECRET>[\"'])"
-    r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"',;})\]>]+)",
-    re.I,
-)
-_EXPECT_SEND_PASS_RE = re.compile(
-    r"(\bsend(?:[ \t]+--)?[ \t]+)"
-    r"(\"[^\"\r\n]*\\r\"|'[^'\r\n]*\\r')",
-    re.I,
-)
+_TURN_KEY_RE = re.compile(r"(?:[0-9a-f]{64}|step:[0-9a-f]{59})")
 _LEGACY_VETO_SUMMARY_RE = re.compile(r"(?:暂不建议封版|不建议封版|审查否决|阻断放行|未通过审查)")
 _LEGACY_NEEDS_EVIDENCE_RE = re.compile(r"待补证据")
-
-_SEC1_HEADING_RE = re.compile(r"^(?:一[、.\s]|1[、.\s)]|modeling_premises\b)", re.I)
-_SEC2_HEADING_RE = re.compile(r"^(?:二[、.\s]|2[、.\s)]|active_batch\b)", re.I)
-_SEC3_HEADING_RE = re.compile(r"^(?:三[、.\s]|3[、.\s)]|pending_parameters\b)", re.I)
-_SEC4_HEADING_RE = re.compile(r"^(?:四[、.\s]|4[、.\s)]|rejected_branches\b)", re.I)
-
-_REJECT_VERDICT_TOKENS = frozenset({
-    "REJECT",
-    "REVIEW_REJECTED",
-    "VETOED",
-    "REJECTED",
-    "REJECTED_SCOPE_VIOLATION",
-    "REJECTED_VERIFY_FAILED",
-})
-
-
-def _password_token_end(match: re.Match[str], parsed_end: int, inline: bool) -> int:
-    """跨过已解析的类型前缀和引号内的空白，只保留词元末尾未配对的句读。"""
-    text, pos = match.string, match.start(2)
-    end = pos
-    closing = {"(": ")", "[": "]", "{": "}"}
-    brackets: list[str] = []
-    while pos < len(text):
-        char = text[pos]
-        if char in "\r\n" or (pos >= parsed_end and char.isspace() and not inline):
-            break
-        if char == "`" and inline:
-            inline = False
-        elif quoted := _PASSWORD_QUOTED_RE.match(text, pos):
-            # 缺少闭合引号时，匹配一直延伸到本行末尾。
-            pos = end = quoted.end()
-            continue
-        elif char in closing:
-            brackets.append(closing[char])
-        elif char in ")]}":
-            if not brackets or brackets[-1] != char:
-                pos += 1
-                continue
-            brackets.pop()
-        elif char in ",;，。；！？、" or char.isspace():
-            pos += 1
-            continue
-        pos += 1
-        end = pos
-    return end
-
-
-def _password_colon_value(match: re.Match[str], inline: bool) -> tuple[int, bool]:
-    """确定完整值的末尾，逐层核对泛型参数后再核对联合类型和默认值。"""
-    text, end = match.string, match.start(2)
-    parts: list[str] = []
-    stack: list[tuple[str, list[str]]] = []
-    valid = True
-    while token := _COLON_PART_RE.match(text, end):
-        word = token[1]
-        if not stack:
-            if word in (",", "]"):
-                break
-            if token.start(1) > end and word not in ("|", "=", "[") and parts[-1] not in ("|", "="):
-                break
-        end = token.end()
-        if word == "[":
-            name = parts.pop() if parts else ""
-            # Callable 的首个参数可以是方括号包围的参数类型列表。
-            if not _PYTHON_GENERIC_RE.fullmatch(name) and not (not name and stack and stack[-1][0] == "Callable"):
-                valid = False
-            stack.append((name.rsplit(".", 1)[-1], parts))
-            parts = []
-        elif word == "]":
-            args = " ".join(parts)
-            name, parts = stack.pop()
-            rule = _PYTHON_LITERALS_RE if name == "Literal" else _PYTHON_ARGUMENTS_RE
-            if (name or args) and not rule.fullmatch(args):
-                valid = False
-            # 已核对的泛型在外层只占一个类型位置。
-            parts.append("Any")
-        else:
-            parts.append(word)
-    start = match.start()
-    if valid and not stack and _PYTHON_COLON_VALUE_RE.fullmatch(" ".join(parts)):
-        if inline:
-            if _INLINE_TYPE_END_RE.match(text, end):
-                return end, True
-        elif _PYTHON_TYPE_END_RE.match(text, end) or _PROSE_TYPE_EXAMPLE_RE.match(text, start):
-            return end, True
-    # 运算符后的未闭合引号和反引号不会被类型解析器接收。
-    if stack or (parts and parts[-1] in ("|", "=")):
-        while end < len(text) and text[end] in " \t":
-            end += 1
-    return _password_token_end(match, max(end, match.end()), inline), False
-
-
-def mask_sensitive_user_text(text: str) -> str:
-    """按单条记录或单个字段脱敏，未闭合私钥只掩蔽到本字符串末尾。"""
-    if not isinstance(text, str) or not text:
-        return ""
-    out = _PEM_KEY_BLOCK_RE.sub(
-        lambda m: REDACTED_SECRET_TOKEN + ("" if m["end"] else "[UNCLOSED_PRIVATE_KEY]"), text
-    )
-    out = _BEARER_TOKEN_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}", out)
-    out = _CLI_PASSWD_ARG_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}", out)
-    out = _URL_USERINFO_PASS_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}\3", out)
-    out = _URL_QUERY_SECRET_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}", out)
-    out = _STD_SECRET_TOKEN_RE.sub(REDACTED_SECRET_TOKEN, out)
-    out = _EXPECT_SEND_PASS_RE.sub(rf'\1"{REDACTED_SECRET_TOKEN}\\r"', out)
-
-    def _replace_kv(match: re.Match[str]) -> str:
-        prefix, raw_val = match.group(1), match.group(2)
-        tail = ""
-        while raw_val and (
-            raw_val[-1] in ",;"
-            or (raw_val[-1] == "}" and "{" not in raw_val)
-            or (raw_val[-1] == "]" and "[" not in raw_val)
-            or (raw_val[-1] == ")" and "(" not in raw_val)
-        ):
-            tail = raw_val[-1] + tail
-            raw_val = raw_val[:-1]
-        if not raw_val:
-            return match.group(0)
-        if len(raw_val) >= 2 and raw_val[0] in ('"', "'") and raw_val[-1] == raw_val[0]:
-            qch = raw_val[0]
-            inner = raw_val[1:-1]
-            if not inner or inner == REDACTED_SECRET_TOKEN:
-                return match.group(0)
-            return f"{prefix}{qch}{REDACTED_SECRET_TOKEN}{qch}{tail}"
-        if "(" in raw_val and raw_val.endswith(")"):
-            return match.group(0)
-        return f"{prefix}{REDACTED_SECRET_TOKEN}{tail}"
-
-    chunks: list[str] = []
-    pos = 0
-    while match := _PASSWD_KV_RE.search(out, pos):
-        chunks.append(out[pos:match.start()])
-        inline = match.start() > 0 and out[match.start() - 1] == "`"
-        if _PASSWORD_COLON_RE.fullmatch(match[1]) and match[2][0] not in "\"'":
-            pos, annotation = _password_colon_value(match, inline)
-            chunks.append(out[match.start():pos] if annotation else match[1] + REDACTED_SECRET_TOKEN)
-        else:
-            pos = match.end()
-            if match[2] in ('"', "'") or "`" in match[2] or not _PASSWORD_VALUE_END_RE.match(out, pos):
-                pos = _password_token_end(match, pos, inline)
-            chunks.append(_replace_kv(match) if pos == match.end() else match[1] + REDACTED_SECRET_TOKEN)
-    return "".join(chunks) + out[pos:]
 
 
 def _clip(text: str, limit: int, ratio: float = 0.55) -> str:
@@ -270,29 +100,255 @@ def _clip(text: str, limit: int, ratio: float = 0.55) -> str:
     return text[:head] + marker + text[-(room - head) :]
 
 
-def _tail_clip(text: str, limit: int) -> str:
-    if limit <= 0:
+def _is_pid_alive(pid: Any) -> bool:
+    """跨平台只读检测进程 PID 是否仍在运行（不向目标进程发送控制信号）。"""
+    if type(pid) is not int or pid <= 0 or pid > 0x7FFFFFFF:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_proc, wait, close_h = kernel32.OpenProcess, kernel32.WaitForSingleObject, kernel32.CloseHandle
+        open_proc.argtypes, open_proc.restype = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE
+        wait.argtypes, wait.restype = (wintypes.HANDLE, wintypes.DWORD), wintypes.DWORD
+        close_h.argtypes, close_h.restype = (wintypes.HANDLE,), wintypes.BOOL
+        handle = open_proc(0x00100000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            return wait(handle, 0) == 258
+        finally:
+            close_h(handle)
+
+    with contextlib.suppress(OSError):
+        for ln in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.startswith("State:"):
+                return "\tZ" not in ln and " Z " not in ln
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _classify_receipt_status(data: dict[str, Any], raw_summary: str) -> str:
+    """分列调用失败、技术裁定、自检和回滚，不从退出码推定采用结果。"""
+    verdict = str(data.get("verdict") or "").strip().lower()
+    rev_tok = str(data.get("review_decision_token") or "").strip().upper()
+    error, code, process_code, vcode = (
+        data.get("error_code"), data.get("exit_code"), data.get("process_exit_code"), data.get("verify_exit_code"),
+    )
+    states: list[str] = []
+    if verdict == "rejected_scope_violation" or data.get("scope_violation"):
+        states.append("越界已拒绝")
+    if (
+        data.get("timed_out") is True
+        or verdict in ("rejected_timeout_dirty", "rejected_timeout")
+        or error == "timeout"
+        or ("timed_out" not in data and code == 124)
+    ):
+        states.append("超时")
+    if type(code) is not int:
+        states.append("退出码未知")
+    elif code:
+        states.append(f"退出码 {code}")
+    elif process_code is not None and (type(process_code) is not int or process_code != 0):
+        states.append("进程异常")
+    elif error or verdict in ("failed_process", "stopped_quota_or_auth"):
+        states.append("调用失败")
+    if data.get("cleanup_status") in ("failed", "missing_conversation_id", "missing_session_id", "pending"):
+        states.append("清理未确认")
+    if type(vcode) is int and vcode != 0:
+        states.append(f"自检失败 rc={vcode}")
+    elif verdict == "rejected_verify_failed":
+        states.append("自检失败")
+    elif (data.get("verify_cmd") or vcode is not None) and type(vcode) is not int:
+        states.append("自检结果未知")
+    rollback = data.get("rollback_status")
+    if rollback == "rolled_back":
+        states.append("已回滚")
+    elif rollback == "not_attempted_shared":
+        states.append("共享目录未回滚")
+    elif rollback == "partial_failed":
+        states.append("回滚未完成")
+    elif rollback not in ("not_required", None):
+        states.append("回滚未确认")
+
+    verdict_u = str(data.get("verdict") or "").strip().upper()
+    text = str(data.get("final_text") or data.get("summary") or raw_summary)
+    parsed_tok = core.parse_terminal_verdict(text)
+    explicit = data.get("review_decision_explicit")
+    if explicit is None:
+        if parsed_tok is not None and not rev_tok:
+            rev_tok = parsed_tok
+        explicit = parsed_tok == "APPROVE" if rev_tok == "APPROVE" else (parsed_tok is not None)
+    use_legacy_summary = (
+        "review_decision_explicit" not in data
+        and parsed_tok is None
+        and not verdict
+        and rev_tok not in ("APPROVE", "REJECT", "NEEDS_EVIDENCE")
+    )
+    if (
+        verdict_u in _REJECT_VERDICT_TOKENS
+        or rev_tok == "REJECT"
+        or parsed_tok == "REJECT"
+        or (use_legacy_summary and _LEGACY_VETO_SUMMARY_RE.search(raw_summary))
+    ):
+        states.append("审查否决")
+    elif (
+        verdict == "needs_evidence"
+        or rev_tok == "NEEDS_EVIDENCE"
+        or parsed_tok == "NEEDS_EVIDENCE"
+        or (use_legacy_summary and _LEGACY_NEEDS_EVIDENCE_RE.search(raw_summary))
+    ):
+        states.append("待补证据")
+    if states:
+        base_status = "，".join(states)
+    elif rev_tok == "APPROVE" and explicit is True and verdict in ("", "review_approved"):
+        base_status = "审查通过"
+    elif verdict in ("verified_pending_review", "accepted_verified") and vcode == 0:
+        base_status = "自检通过，待审查"
+    elif verdict in ("pending_review", "accepted_pending_review"):
+        base_status = "待审查"
+    else:
+        base_status = "调用完成，未裁定"
+    if bool(data.get("compaction_detected", False)) and not raw_summary.lstrip().startswith("[COMPACTED"):
+        return f"{base_status}，含内部有损压缩"
+    return base_status
+
+
+def _format_receipts_section(
+    receipts: list[dict[str, Any]], orphan_lines: list[str], *, max_items: int = 5, max_chars: int = 1600,
+) -> str:
+    if max_chars <= 0 or max_items <= 0:
         return ""
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - 1)].rstrip() + "…"
+    rendered_items: list[str] = []
+    for data in receipts:
+        target = mask_sensitive_user_text(str(data.get("target") or data.get("client") or data.get("preset") or "subagent"))
+        rid = _short_receipt_id(mask_sensitive_user_text(str(data.get("receipt_id") or "unknown-receipt")))
+        raw_status = str(data.get("status") or "").strip().lower()
+        if raw_status in ("running", "started"):
+            pid = data.get("pid")
+            status = "运行中" if _is_pid_alive(pid) else "中断未完成"
+            raw_summary = str(data.get("summary") or "").strip() or (f"pid={pid}" if type(pid) is int else "未写入终态回执")
+        else:
+            raw_summary = str(data.get("summary") or data.get("error_detail") or data.get("final_text") or "").strip()
+            status = _classify_receipt_status(data, raw_summary)
+        summary = _tail_clip(mask_sensitive_user_text(raw_summary).replace("\n", " "), 240)
+        rendered_items.append(f"- [{target}] {rid} ({status}): {summary}")
+    for orphan in orphan_lines:
+        masked_orp = mask_sensitive_user_text(orphan)
+        m_orp = re.match(r"^(- \[[^\]]*\] )(.+?)( \([^)]*\): 流日志 )(\S+)$", masked_orp)
+        if m_orp:
+            masked_orp = f"{m_orp.group(1)}{_short_receipt_id(m_orp.group(2))}{m_orp.group(3)}{_short_receipt_id(m_orp.group(4))}"
+        rendered_items.append(masked_orp)
+    if not rendered_items:
+        return ""
+    lines, used = ["### 近期子代理回执"], len("### 近期子代理回执")
+    for item in rendered_items:
+        if len(lines) - 1 >= max_items:
+            break
+        if used + len(item) + 1 > max_chars:
+            continue
+        lines.append(item)
+        used += len(item) + 1
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
-def _session_file(path: Path) -> Path:
-    """严格隔离会话文件名，在 Windows 同名异大小写冲突时自动派生独立哈希文件名。"""
-    if os.name != "nt" or not core.is_safe_local_path(path.parent):
-        return path
-    separate = path.with_name("~" + hashlib.sha256(path.name.encode()).hexdigest() + path.suffix)
-    if core.win_fs_path(separate).exists():
-        return separate
-    fs = core.win_fs_path(path)
-    if fs.exists() and core.is_safe_local_path(path) and fs.resolve().name != path.name:
-        return separate
-    return path
+def _cursor_snapshot(act: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "scan_offset": int(act.get("scan_offset", 0)),
+        "file_size": int(act.get("file_size", 0)),
+        "user_turn_count": int(act.get("user_turn_count", 0)),
+        "substantive_user_turns": int(act.get("substantive_user_turns", 0)),
+        "turn_tool_steps": int(act.get("turn_tool_steps", 0)),
+        "total_tool_steps": int(act.get("total_tool_steps", 0)),
+        "checkpoint_count": int(act.get("checkpoint_count", 0)),
+        "latest_context_tokens": int(act.get("latest_context_tokens", 0)),
+        "latest_checkpoint_step": int(act.get("latest_checkpoint_step", -1)),
+        "last_user_digest": str(act.get("last_user_digest") or ""),
+        "seen_user_step_keys": list(act.get("seen_user_step_keys") or []),
+        "latest_user_step": int(act.get("latest_user_step", -1)),
+        "unindexed_user_input": bool(act.get("unindexed_user_input")),
+        "pending_cards": list(act.get("pending_cards") or []),
+        "pending_card_session": act.get("pending_card_session", ""),
+        "file_id": str(act.get("file_id") or ""),
+        "mtime_ns": int(act.get("mtime_ns", 0)),
+        "ctime_ns": int(act.get("ctime_ns", 0)),
+        "boundary_digest": str(act.get("boundary_digest") or ""),
+        "chain_digest": str(act.get("chain_digest") or ""),
+        **({"seen_trimmed": True} if act.get("seen_trimmed") else {}),
+    }
 
 
-def _user_words_file(state_dir: Path, session_id: str) -> Path:
-    return _session_file(state_dir / "user-words" / f"{session_id}.jsonl")
+def _pending_user_words_path(target: Path) -> Path:
+    return Path(f"{target}.pending")
+
+
+def _read_verified_regular_bytes(path: Path, *, use_path_open: bool = False) -> bytes | None:
+    """安全读取单链接普通文件完整字节；文件缺失返回 None，任何符号链接、硬链接或读写错误均抛 OSError。"""
+    fs_path = core.win_fs_path(path)
+    try:
+        st = fs_path.lstat()
+    except OSError as exc:
+        if transcript._is_missing_path_error(exc):
+            return None
+        raise
+    if transcript._is_unsafe_link_or_reparse_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise OSError("非独立安全普通文件")
+    if use_path_open:
+        with fs_path.open("rb") as fp:
+            opened = os.fstat(fp.fileno())
+            if not os.path.samestat(st, opened) or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                raise OSError("文件身份校验失败")
+            return fp.read()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with transcript._open_binary(fs_path, flags) as fp:
+        opened = os.fstat(fp.fileno())
+        if not os.path.samestat(st, opened) or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise OSError("文件身份校验失败")
+        return fp.read()
+
+
+def _inspect_pending_user_words(state_dir: Path, session_id: str, target: Path) -> tuple[str, bytes]:
+    """核查 <target>.pending 与 phase_anchor.committed_uw_sha256 的两阶段提交一致性。"""
+    pending_path = _pending_user_words_path(target)
+    fs_pend = core.win_fs_path(pending_path)
+    if os.path.lexists(fs_pend):
+        with contextlib.suppress(FileNotFoundError):
+            if fs_pend.resolve(strict=True).name != pending_path.name:
+                return "none", b""
+    pending_bytes = _read_verified_regular_bytes(pending_path)
+    if pending_bytes is None:
+        return "none", b""
+    st_pa, state_ok = _load_phase_anchor_state_with_status(state_dir, session_id)
+    if not state_ok:
+        raise OSError("存在暂存原话文件但阶段状态无法读取")
+    committed_sha = str(st_pa.get("committed_uw_sha256") or "")
+    if committed_sha and hashlib.sha256(pending_bytes).hexdigest() == committed_sha:
+        return "committed", pending_bytes
+    return "orphan", b""
+
+
+def _promote_pending_file(pending_path: Path, target: Path) -> None:
+    """在会话锁内将已确证提交的 .pending 暂存文件原子晋升至正式原话文件。"""
+    fs_target = core.win_fs_path(target)
+    try:
+        st_t: os.stat_result | None = fs_target.lstat()
+    except OSError as exc:
+        if not transcript._is_missing_path_error(exc):
+            raise
+        st_t = None
+    if st_t is not None and (
+        transcript._is_unsafe_link_or_reparse_stat(st_t) or not stat.S_ISREG(st_t.st_mode) or st_t.st_nlink != 1
+    ):
+        raise OSError("正式原话目标非安全普通文件")
+    os.replace(core.win_fs_path(pending_path), fs_target)
 
 
 def _read_last_recorded_user_word(path: Path, turn_key: str = "") -> str | None:
@@ -342,714 +398,423 @@ def _read_last_recorded_user_word(path: Path, turn_key: str = "") -> str | None:
     return None
 
 
+def _parse_user_word_lines(raw_lines: Iterable[bytes]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and isinstance(row.get("content"), str) and row["content"].strip():
+            item: dict[str, Any] = {"content": row["content"], "timestamp": str(row.get("timestamp") or "")}
+            tk = row.get("turn_key")
+            if isinstance(tk, str) and _TURN_KEY_RE.fullmatch(tk):
+                item["turn_key"] = tk
+                ident = (tk, item["content"])
+                if ident in seen:
+                    continue
+                seen.add(ident)
+            if row.get("fallback") is True:
+                item["fallback"] = True
+            records.append(item)
+    return records
+
+
+def _encode_user_word_record(rec: dict[str, Any], default_ts: str) -> bytes:
+    entry: dict[str, Any] = {
+        "content": str(rec.get("content") or ""),
+        "timestamp": str(rec.get("timestamp") or default_ts),
+    }
+    tk = str(rec.get("turn_key") or "")
+    if tk:
+        entry["turn_key"] = tk
+    if rec.get("fallback") is True:
+        entry["fallback"] = True
+    line = core.sanitize_surrogates(json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(line) > core.CODEX_META_MAX_LINE_BYTES:
+        raise ValueError("本轮原话超出可读记录上限")
+    return line
+
+
+def _is_duplicate_prompt_record(records: list[dict[str, Any]], cleaned: str, turn_key: str) -> bool:
+    if turn_key:
+        return any(r.get("turn_key") == turn_key and r.get("content") == cleaned for r in records)
+    return bool(records and records[-1].get("content") == cleaned)
+
+
+def _can_upgrade_fallback_record(local_rec: dict[str, Any], tx_text: str, tx_key: str) -> bool:
+    """判断本机尚未对齐的 fallback 原话能否原位升级为后续正式转录事件（防换档间隙同文双记）。"""
+    if local_rec.get("fallback") is not True or local_rec.get("content") != tx_text:
+        return False
+    lk = str(local_rec.get("turn_key") or "")
+    tk = str(tx_key or "")
+    if not lk or not tk or lk == tk:
+        return True
+    return lk.startswith("step:") != tk.startswith("step:")
+
+
+def _unpack_prompt_item(item: tuple[Any, ...]) -> tuple[str, str, bool]:
+    if len(item) >= 3:
+        return str(item[0]), str(item[1]), bool(item[2])
+    return str(item[0]), str(item[1]), False
+
+
+def _merge_prompt_records(
+    records: list[dict[str, Any]],
+    prepared: list[tuple[str, str, bool]],
+    now_iso: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """按转录真实先后顺序对齐升级本地 fallback 记录与去重追加，返回 (merged_records, tail_only_added, reordered_or_upgraded)。"""
+    tx_items = [(c, tk) for c, tk, is_fb in prepared if not is_fb]
+    fb_items = [(c, tk) for c, tk, is_fb in prepared if is_fb]
+    reordered = False
+    tail_added: list[dict[str, Any]] = []
+
+    if tx_items:
+        tx_to_local: dict[int, int] = {}
+        local_to_tx: dict[int, int] = {}
+        for j, (c, tk) in enumerate(tx_items):
+            if not tk:
+                continue
+            for i, rec in enumerate(records):
+                if i not in local_to_tx and rec.get("turn_key") == tk and rec.get("content") == c:
+                    tx_to_local[j] = i
+                    local_to_tx[i] = j
+                    break
+        floor = 0
+        for j, (c, tk) in enumerate(tx_items):
+            if j in tx_to_local:
+                floor = max(floor, tx_to_local[j] + 1)
+                continue
+            hit_idx: int | None = None
+            for idx_range in (range(floor, len(records)), range(0, min(floor, len(records)))):
+                for i in idx_range:
+                    if i not in local_to_tx and _can_upgrade_fallback_record(records[i], c, tk):
+                        hit_idx = i
+                        break
+                if hit_idx is not None:
+                    break
+            if hit_idx is None and not tk and j == 0 and records and (len(records) - 1) not in local_to_tx:
+                if records[-1].get("content") == c:
+                    hit_idx = len(records) - 1
+            if hit_idx is not None:
+                tx_to_local[j] = hit_idx
+                local_to_tx[hit_idx] = j
+                if hit_idx >= floor:
+                    floor = hit_idx + 1
+
+        if not tx_to_local:
+            cur_list = list(records)
+            for c, tk in tx_items:
+                if _is_duplicate_prompt_record(cur_list, c, tk):
+                    continue
+                entry: dict[str, Any] = {"content": c, "timestamp": now_iso}
+                if tk:
+                    entry["turn_key"] = tk
+                cur_list.append(entry)
+                tail_added.append(entry)
+            records = cur_list
+        else:
+            reordered = True
+            buckets: dict[int, list[dict[str, Any]]] = {}
+            last_bound = -1
+            for i, rec in enumerate(records):
+                if i in local_to_tx:
+                    last_bound = max(last_bound, local_to_tx[i])
+                else:
+                    buckets.setdefault(last_bound, []).append(dict(rec))
+            merged: list[dict[str, Any]] = list(buckets.get(-1, ()))
+            for j, (c, tk) in enumerate(tx_items):
+                if j in tx_to_local:
+                    upgraded_rec = dict(records[tx_to_local[j]])
+                    upgraded_rec.pop("fallback", None)
+                    if tk:
+                        upgraded_rec["turn_key"] = tk
+                    if not upgraded_rec.get("timestamp") and now_iso:
+                        upgraded_rec["timestamp"] = now_iso
+                    merged.append(upgraded_rec)
+                elif not _is_duplicate_prompt_record(merged, c, tk):
+                    new_rec: dict[str, Any] = {"content": c, "timestamp": now_iso}
+                    if tk:
+                        new_rec["turn_key"] = tk
+                    merged.append(new_rec)
+                merged.extend(buckets.get(j, ()))
+            records = merged
+
+    for c, tk in fb_items:
+        if _is_duplicate_prompt_record(records, c, tk):
+            continue
+        fb_entry: dict[str, Any] = {"content": c, "timestamp": now_iso, "fallback": True}
+        if tk:
+            fb_entry["turn_key"] = tk
+        records = [*records, fb_entry]
+        tail_added.append(fb_entry)
+
+    return records, tail_added, reordered
+
+
+def _merge_prepared_prompts(
+    existing_bytes: bytes,
+    records: list[dict[str, Any]],
+    prepared: list[tuple[str, str, bool]],
+    now_iso: str,
+) -> tuple[bytes, bool]:
+    """合并待提交原话列表（支持 fallback 按转录真实先后顺序升级与去重追加），返回 (new_bytes, changed)。"""
+    merged_records, tail_added, reordered = _merge_prompt_records(records, prepared, now_iso)
+    records[:] = merged_records
+    if reordered:
+        encoded_all = b"".join(_encode_user_word_record(r, now_iso) for r in records)
+        return encoded_all, encoded_all != existing_bytes
+    if not tail_added:
+        return existing_bytes, False
+    added_lines = [_encode_user_word_record(r, now_iso) for r in tail_added]
+    prefix = existing_bytes + (b"" if not existing_bytes or existing_bytes.endswith(b"\n") else b"\n")
+    return prefix + b"".join(added_lines), True
+
+
+def append_user_prompts_batch(
+    state_dir: Path,
+    session_id: str,
+    items: list[tuple[Any, ...]],
+    *,
+    _rollback_token: list[tuple[bool, bytes]] | None = None,
+) -> bool:
+    """在单次文件锁与原子替换事务内批量去重追加用户原话，写入失败保证零部分提交。"""
+    if not items:
+        return True
+    if not transcript.valid_session_id(session_id):
+        return False
+    prepared = [
+        (c, tk, is_fb)
+        for raw_item in items
+        for raw_txt, tk, is_fb in (_unpack_prompt_item(raw_item),)
+        if (c := mask_sensitive_user_text(transcript.clean_user_text(raw_txt)))
+    ]
+    if not prepared:
+        return True
+    try:
+        with phase_anchor_lock(state_dir, session_id):
+            with core.advisory_file_lock(_user_words_lock_file(state_dir, session_id), timeout_sec=1.5, dir_mode=0o700):
+                target = _resolve_user_words_file(state_dir, session_id)
+                if target is None:
+                    return False
+                pending_path = _pending_user_words_path(target)
+                p_kind, p_bytes = _inspect_pending_user_words(state_dir, session_id, target)
+                if p_kind == "committed":
+                    _promote_pending_file(pending_path, target)
+                    raw_existing: bytes | None = p_bytes
+                else:
+                    if p_kind == "orphan":
+                        core.win_fs_path(pending_path).unlink(missing_ok=True)
+                    raw_existing = _read_verified_regular_bytes(target, use_path_open=True)
+                existed = raw_existing is not None
+                existing_bytes = raw_existing or b""
+                records = _parse_user_word_lines(existing_bytes.split(b"\n"))
+                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+                new_bytes, changed = _merge_prepared_prompts(existing_bytes, records, prepared, now_iso)
+                if not changed:
+                    return True
+                core.atomic_write_bytes(target, new_bytes, reject_hardlink=True, dir_mode=0o700)
+                if _rollback_token is not None:
+                    _rollback_token.append((existed, existing_bytes))
+                return True
+    except (TimeoutError, OSError, ValueError):
+        return False
+
+
+def _commit_session_turn(
+    state_dir: Path,
+    sid: str,
+    pending_prompts: list[tuple[str, str, bool]],
+    st: dict[str, Any],
+    *,
+    need_state_save: bool,
+) -> bool:
+    """执行两阶段 .pending 预写与 phase_anchor 提交：状态写失败时本轮新增内容不写入正式文件（若存在上一轮已提交未晋升的合法暂存则按序恢复晋升）。"""
+    if not pending_prompts:
+        return save_phase_anchor_state(state_dir, sid, st) if need_state_save else True
+    if not transcript.valid_session_id(sid):
+        return False
+    prepared = [
+        (c, tk, is_fb)
+        for text, tk, is_fb in pending_prompts
+        if (c := mask_sensitive_user_text(transcript.clean_user_text(text)))
+    ]
+    if not prepared:
+        pending_prompts.clear()
+        return save_phase_anchor_state(state_dir, sid, st) if need_state_save else True
+    try:
+        with phase_anchor_lock(state_dir, sid):
+            with core.advisory_file_lock(_user_words_lock_file(state_dir, sid), timeout_sec=1.5, dir_mode=0o700):
+                target = _resolve_user_words_file(state_dir, sid)
+                if target is None:
+                    return False
+                pending_path = _pending_user_words_path(target)
+                p_kind, p_bytes = _inspect_pending_user_words(state_dir, sid, target)
+                if p_kind == "committed":
+                    _promote_pending_file(pending_path, target)
+                    existing_bytes = p_bytes
+                else:
+                    if p_kind == "orphan":
+                        with contextlib.suppress(OSError):
+                            core.win_fs_path(pending_path).unlink(missing_ok=True)
+                    existing_bytes = _read_verified_regular_bytes(target, use_path_open=True) or b""
+                records = _parse_user_word_lines(existing_bytes.split(b"\n"))
+                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+                new_bytes, changed = _merge_prepared_prompts(existing_bytes, records, prepared, now_iso)
+                if not changed:
+                    pending_prompts.clear()
+                    return save_phase_anchor_state(state_dir, sid, st) if need_state_save else True
+
+                core.atomic_write_bytes(pending_path, new_bytes, reject_hardlink=True, dir_mode=0o700)
+                uw_sha = hashlib.sha256(new_bytes).hexdigest()
+                prev_sha = st.get("committed_uw_sha256", "")
+                st["committed_uw_sha256"] = uw_sha
+
+                if not save_phase_anchor_state(state_dir, sid, st):
+                    st["committed_uw_sha256"] = prev_sha
+                    with contextlib.suppress(OSError):
+                        core.win_fs_path(pending_path).unlink(missing_ok=True)
+                    return False
+
+                with contextlib.suppress(OSError):
+                    _promote_pending_file(pending_path, target)
+                pending_prompts.clear()
+                return True
+    except (TimeoutError, OSError, ValueError):
+        return False
+
+
 def append_user_prompt(state_dir: Path, session_id: str, text: str, *, turn_key: str = "") -> bool:
     """首次独占创建，已有日志只追加；不同轮次同文凭 turn_key 保留。"""
     cleaned = mask_sensitive_user_text(transcript.clean_user_text(text))
     if not cleaned or not transcript.valid_session_id(session_id):
         return False
-    lock_file = state_dir / "user-words" / f".{session_id}.lock"
-    with core.advisory_file_lock(lock_file, timeout_sec=1.5, dir_mode=0o700):
-        target = core.strip_win_extended_drive(_user_words_file(state_dir, session_id)).expanduser().absolute()
-        fs_target = core.win_fs_path(target)
-        entry: dict[str, str] = {
-            "content": cleaned,
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        }
-        if turn_key:
-            entry["turn_key"] = turn_key
-        line = core.sanitize_surrogates(json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
-        if len(line) > core.CODEX_META_MAX_LINE_BYTES:
-            raise ValueError("本轮原话超出可读记录上限")
-        if not core.is_safe_local_path(target):
-            raise ValueError("原话文件路径不安全")
-        try:
-            st = fs_target.lstat()
-        except FileNotFoundError:
-            core.write_new_bytes(target, line, dir_mode=0o700)
-            return True
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            raise ValueError("原话文件须为独立普通文件")
-        last = _read_last_recorded_user_word(target, turn_key)
-        if last is None:
-            records = load_recorded_user_words(state_dir, session_id)
-            last = next(
-                (item["content"] for item in reversed(records) if not turn_key or item.get("turn_key") == turn_key),
-                "",
-            )
-        if last == cleaned:
-            return False
-        flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        with transcript._open_binary(fs_target, flags, "r+b") as fp:
-            opened = os.fstat(fp.fileno())
-            if not os.path.samestat(st, opened) or opened.st_nlink != 1 or opened.st_size != st.st_size:
-                raise ValueError("追加前原话文件已变化")
-            if st.st_size:
-                fp.seek(-1, os.SEEK_END)
-                if fp.read(1) != b"\n":
-                    line = b"\n" + line
-            if fp.write(line) != len(line):
-                raise OSError("原话追加不完整")
-            fp.flush()
-    return True
+    try:
+        with phase_anchor_lock(state_dir, session_id):
+            with core.advisory_file_lock(_user_words_lock_file(state_dir, session_id), timeout_sec=1.5, dir_mode=0o700):
+                target = _resolve_user_words_file(state_dir, session_id)
+                if target is None:
+                    return False
+                pending_path = _pending_user_words_path(target)
+                p_kind, _ = _inspect_pending_user_words(state_dir, session_id, target)
+                if p_kind == "committed":
+                    _promote_pending_file(pending_path, target)
+                elif p_kind == "orphan":
+                    core.win_fs_path(pending_path).unlink(missing_ok=True)
+                fs_target = core.win_fs_path(target)
+                entry: dict[str, str] = {
+                    "content": cleaned,
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                }
+                if turn_key:
+                    entry["turn_key"] = turn_key
+                line = core.sanitize_surrogates(json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+                if len(line) > core.CODEX_META_MAX_LINE_BYTES:
+                    return False
+                try:
+                    st = fs_target.lstat()
+                except OSError as exc:
+                    if not transcript._is_missing_path_error(exc):
+                        return False
+                    core.write_new_bytes(target, line, dir_mode=0o700)
+                    return True
+                if transcript._is_unsafe_link_or_reparse_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    return False
+                last = _read_last_recorded_user_word(target, turn_key)
+                if last is None:
+                    uw_st: dict[str, Any] = {}
+                    records = load_recorded_user_words(state_dir, session_id, _status=uw_st)
+                    if uw_st.get("read_failed"):
+                        return False
+                    last = next(
+                        (item["content"] for item in reversed(records) if not turn_key or item.get("turn_key") == turn_key),
+                        "",
+                    )
+                if last == cleaned:
+                    return False
+                flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                with transcript._open_binary(fs_target, flags, "r+b") as fp:
+                    opened = os.fstat(fp.fileno())
+                    if not os.path.samestat(st, opened) or opened.st_nlink != 1 or opened.st_size != st.st_size:
+                        return False
+                    if st.st_size:
+                        fp.seek(-1, os.SEEK_END)
+                        if fp.read(1) != b"\n":
+                            line = b"\n" + line
+                    if fp.write(line) != len(line):
+                        return False
+                    fp.flush()
+                return True
+    except (TimeoutError, OSError, ValueError):
+        return False
 
 
-def load_recorded_user_words(state_dir: Path, session_id: str) -> list[dict[str, str]]:
+def load_recorded_user_words(
+    state_dir: Path, session_id: str, *, _status: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    def _fail() -> list[dict[str, Any]]:
+        if _status is not None:
+            _status["read_failed"] = True
+        return []
+
     if not transcript.valid_session_id(session_id):
         return []
-    path = core.strip_win_extended_drive(_user_words_file(state_dir, session_id)).expanduser().absolute()
-    fs_path = core.win_fs_path(path)
-    if not (core.is_safe_local_path(path) and fs_path.is_file()):
+    path = _resolve_user_words_file(state_dir, session_id, _status=_status)
+    if path is None:
         return []
-    records: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    pending_path = _pending_user_words_path(path)
     try:
-        with fs_path.open("rb") as fp:
-            for _s, _e, raw, _c in core.iter_jsonl_lf_lines(fp):
-                if not raw.strip():
-                    continue
-                try:
-                    row = json.loads(raw.decode("utf-8", errors="replace"))
-                except (ValueError, RecursionError):
-                    continue
-                if isinstance(row, dict) and isinstance(row.get("content"), str) and row["content"].strip():
-                    item: dict[str, str] = {
-                        "content": row["content"],
-                        "timestamp": str(row.get("timestamp") or ""),
-                    }
-                    if isinstance(row.get("turn_key"), str) and re.fullmatch("[0-9a-f]{64}", row["turn_key"]):
-                        item["turn_key"] = row["turn_key"]
-                        identity = (item["turn_key"], item["content"])
-                        if identity in seen:
-                            continue
-                        seen.add(identity)
-                    records.append(item)
+        p_kind, p_bytes = _inspect_pending_user_words(state_dir, session_id, path)
     except OSError:
+        return _fail()
+    if p_kind in ("committed", "orphan"):
+        rechecked_committed: bytes | None = None
+        try:
+            with phase_anchor_lock(state_dir, session_id, timeout_sec=0.0):
+                with core.advisory_file_lock(_user_words_lock_file(state_dir, session_id), timeout_sec=0.0, dir_mode=0o700):
+                    re_kind, re_bytes = _inspect_pending_user_words(state_dir, session_id, path)
+                    if re_kind == "committed":
+                        rechecked_committed = re_bytes
+                        with contextlib.suppress(OSError):
+                            _promote_pending_file(pending_path, path)
+                    elif re_kind == "orphan":
+                        with contextlib.suppress(OSError):
+                            core.win_fs_path(pending_path).unlink(missing_ok=True)
+        except (TimeoutError, ValueError):
+            pass
+        except OSError:
+            return _fail()
+        if rechecked_committed is not None:
+            return _parse_user_word_lines(rechecked_committed.split(b"\n"))
+        if p_kind == "committed":
+            return _parse_user_word_lines(p_bytes.split(b"\n"))
+    try:
+        raw_bytes = _read_verified_regular_bytes(path, use_path_open=True)
+    except OSError:
+        return _fail()
+    if raw_bytes is None:
         return []
-    return records
+    return _parse_user_word_lines(raw_bytes.split(b"\n"))
 
 
-def _prevent_frontmatter_setext_h2(text: str) -> str:
-    """在拼接标题前缀后为首段 YAML frontmatter 闭合 --- 上方补空行，防止紧贴元数据行被误解析为 Setext 二级标题。"""
-    lines = text.split("\n")
-    if len(lines) < 3 or lines[0].strip() != "---":
-        return text
-    for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
-            if lines[idx - 1].strip():
-                lines.insert(idx, "")
-            return "\n".join(lines)
-        if lines[idx].lstrip().startswith("# ") and ":" not in lines[idx]:
-            break
-    return text
-
-
-def _classify_anchor_section_role(heading: str, index: int, total: int) -> int:
-    """识别四节结构化锚点的章节槽位（1..4）；第 2、3、4 节享有高于第 1 节的余量保活优先级。"""
-    h = heading.strip()
-    if _SEC2_HEADING_RE.match(h):
-        return 2
-    if _SEC3_HEADING_RE.match(h):
-        return 3
-    if _SEC4_HEADING_RE.match(h):
-        return 4
-    if _SEC1_HEADING_RE.match(h):
-        return 1
-    if total == 4 and 0 <= index < 4:
-        return index + 1
-    return 1 if index == 0 else min(4, index + 1)
-
-
-def _anchor_prefix(text: str, chars: int, nbytes: int | None) -> str:
-    """只取完整 UTF-8 字符，末端不完整的编码留在解码器未消费区。"""
-    prefix = text[:max(0, chars)]
-    if nbytes is None:
-        return prefix
-    return codecs.utf_8_decode(prefix.encode("utf-8")[:max(0, nbytes)], "strict", False)[0]
-
-
-def _truncate_section_tail_with_lines(
-    title: str,
-    raw_body: str,
-    heading_line: int,
-    quota: int,
-    byte_quota: int | None,
-    source_rel: str,
-) -> str:
-    """按原文件行号标注省略范围，标题始终作为整体分配。"""
-    lines = raw_body.split("\n")
-    while lines and not lines[-1].strip():
-        lines.pop()
-    end = heading_line + len(lines)
-    first = next((i for i, line in enumerate(lines) if line.strip()), len(lines))
-    if first == len(lines):
-        return title
-    start = heading_line + first + 1
-    lines = lines[first:]
-    body = "\n".join(lines)
-    head = title + "\n"
-
-    def fits(text: str) -> bool:
-        return len(text) <= quota and (byte_quota is None or len(text.encode()) <= byte_quota)
-
-    def with_note(note: str) -> str:
-        room = None if byte_quota is None else byte_quota - len((head + note).encode())
-        snippet = _anchor_prefix(body, quota - len(head + note), room).rstrip()
-        return head + snippet + note if snippet else head + note.lstrip()
-
-    def pointer(line: int) -> str:
-        return f"\n…[本节尾部已截断，完整内容见 {source_rel}#L{line}-L{end}（本节 #L{heading_line}-L{end}）]"
-
-    if fits(head + body):
-        return head + body
-    if not fits(head + pointer(end) + " " * 5):
-        short = f" …[{source_rel}#L{heading_line}-L{end}]"
-        if fits(head + short):
-            return with_note(short)
-        return title
-
-    used = len(head)
-    used_bytes = len(head.encode())
-    kept = 0
-    for i, line in enumerate(lines):
-        note = pointer(min(end, start + i + 1))
-        used += len(line) + int(i > 0)
-        used_bytes += len(line.encode()) + int(i > 0)
-        if used + len(note) > quota or (byte_quota is not None and used_bytes + len(note.encode()) > byte_quota):
-            break
-        kept += 1
-    if kept:
-        return head + "\n".join(lines[:kept]) + pointer(start + kept)
-    return with_note(pointer(start))
-
-
-def format_project_anchors(
-    anchor_text: str,
-    max_chars: int = DEFAULT_ANCHOR_BUDGET,
-    *,
-    source_rel: str = ".cae/project_anchors.md",
-    max_bytes: int | None = None,
-) -> str:
-    """保留字符配额，可另设 UTF-8 字节上限。先保各节标题，再依次分配第 2、3、4、1 节正文。"""
-    if not isinstance(anchor_text, str) or max_chars <= 0 or (max_bytes is not None and max_bytes <= 0):
-        return ""
-    raw = anchor_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    norm = raw.strip()
-    if len(norm) <= max_chars and (max_bytes is None or len(norm.encode()) <= max_bytes):
-        return norm
-    offset = raw.count("\n", 0, len(raw) - len(raw.lstrip()))
-    sections = core.parse_project_anchors(norm).get("h2_sections") or []
-    all_lines = norm.split("\n")
-    if not sections:
-        note = f"\n…[尾部已截断，详见 {source_rel}#L{offset + 1}-L{offset + len(all_lines)}]"
-        if max_chars <= len(note) + 8 or (max_bytes is not None and max_bytes <= len(note.encode()) + 8):
-            note = "…"
-        if max_bytes is not None and max_bytes < len(note.encode()):
-            note = ""
-        room = None if max_bytes is None else max_bytes - len(note.encode())
-        return _anchor_prefix(norm, max_chars - len(note), room).rstrip() + note
-
-    titles = [f"## {sec['heading']}" for sec in sections]
-    n_sec = len(titles)
-    sep = "\n\n"
-    pool = max_chars - sum(map(len, titles)) - 2 * (n_sec - 1)
-    byte_pool = None if max_bytes is None else max_bytes - sum(len(t.encode()) for t in titles) - 2 * (n_sec - 1)
-    if pool < 0 or (byte_pool is not None and byte_pool < 0):
-        # 紧凑排版仍放不下全部标题时，只返回能完整容纳的标题。
-        left, available = max_chars, max_bytes
-        kept: list[str] = []
-        for title in titles:
-            cost = ("\n" if kept else "") + title
-            if len(cost) <= left and (available is None or len(cost.encode()) <= available):
-                kept.append(title)
-                left -= len(cost)
-                if available is not None:
-                    available -= len(cost.encode())
-        return "\n".join(kept)
-
-    preamble = "\n".join(all_lines[:int(sections[0]["heading_line"]) - 1]).strip()
-    if preamble:
-        cap = max(64, max_chars // 7)
-        byte_cap = None if max_bytes is None else max(64, max_bytes // 7)
-        if len(preamble) > cap or (byte_cap is not None and len(preamble.encode()) > byte_cap):
-            preamble = _anchor_prefix(preamble, cap - 1, None if byte_cap is None else byte_cap - 3).rstrip() + "…"
-        before = preamble + sep
-        if pool - len(before) < max(0, n_sec * 48 - sum(map(len, titles))) or (
-            byte_pool is not None and byte_pool - len(before.encode()) < n_sec * 48
-        ):
-            preamble = ""
-        else:
-            pool -= len(before)
-            if byte_pool is not None:
-                byte_pool -= len(before.encode())
-
-    roles = [_classify_anchor_section_role(str(sec["heading"]), i, n_sec) for i, sec in enumerate(sections)]
-    order = sorted(range(n_sec), key=lambda i: (roles[i] not in (2, 3, 4), roles[i], i))
-    rendered = titles.copy()
-    for i in order:
-        title = titles[i]
-        sec = sections[i]
-        part = _truncate_section_tail_with_lines(
-            title, str(sec.get("raw_body") or ""), offset + int(sec["heading_line"]),
-            len(title) + pool, None if byte_pool is None else len(title.encode()) + byte_pool, source_rel,
-        )
-        rendered[i] = part
-        pool -= len(part) - len(title)
-        if byte_pool is not None:
-            byte_pool -= len(part.encode()) - len(title.encode())
-    return sep.join(([preamble] if preamble else []) + rendered)
-
-
-_ANCHOR_PREFIX = "### 课题基准声明\n\n"
-
-
-def load_project_anchors(
-    cwd: Path, max_chars: int = DEFAULT_ANCHOR_BUDGET, *, max_bytes: int = DEFAULT_ANCHOR_BUDGET,
-) -> str:
-    """按注入总字节配额读取基准，包装标题与 YAML 闭合行前的空行均计入。"""
-    room = max_bytes - len(_ANCHOR_PREFIX.encode())
-    if max_chars <= 0 or room <= 0:
-        return ""
-    base_cwd = core.strip_win_extended_drive(cwd).expanduser().absolute()
-    for rel in (".cae/project_anchors.md", "project_anchors.md"):
-        cand = base_cwd / rel
-        if core.is_safe_local_path(cand) and core.win_fs_path(cand).is_file():
-            try:
-                raw_text = core.read_bounded_bytes(
-                    cand, 262144, allow_zero_nlink=core._is_cloud_sync_path(cand),
-                ).decode("utf-8-sig", errors="replace")
-                if raw_text.strip():
-                    formatted = format_project_anchors(raw_text, max_chars, max_bytes=room, source_rel=rel)
-                    safe = _prevent_frontmatter_setext_h2(formatted)
-                    if len(safe.encode()) > room or len(safe) > max_chars:
-                        formatted = format_project_anchors(raw_text, max_chars - 1, max_bytes=room - 1, source_rel=rel)
-                        safe = _prevent_frontmatter_setext_h2(formatted)
-                    return _ANCHOR_PREFIX + safe if safe else ""
-            except (OSError, ValueError):
-                continue
-    return ""
-
-
-def _is_pid_alive(pid: Any) -> bool:
-    """跨平台只读检测进程 PID 是否仍在运行（不向目标进程发送控制信号）。"""
-    if type(pid) is not int or pid <= 0 or pid > 0x7FFFFFFF:
-        return False
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        open_proc = kernel32.OpenProcess
-        open_proc.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        open_proc.restype = wintypes.HANDLE
-        wait = kernel32.WaitForSingleObject
-        wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-        wait.restype = wintypes.DWORD
-        close_h = kernel32.CloseHandle
-        close_h.argtypes = (wintypes.HANDLE,)
-        close_h.restype = wintypes.BOOL
-
-        handle = open_proc(0x00100000, False, pid)  # SYNCHRONIZE
-        if not handle:
-            return ctypes.get_last_error() == 5
-        try:
-            return wait(handle, 0) == 258  # WAIT_TIMEOUT，进程尚未终止
-        finally:
-            close_h(handle)
-
-    proc_status = Path(f"/proc/{pid}/status")
-    with contextlib.suppress(OSError):
-        for ln in proc_status.read_text(encoding="utf-8", errors="replace").splitlines():
-            if ln.startswith("State:"):
-                return "\tZ" not in ln and " Z " not in ln
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def _classify_receipt_status(data: dict[str, Any], raw_summary: str) -> str:
-    """分列调用失败、技术裁定、自检和回滚，不从退出码推定采用结果。"""
-    verdict = str(data.get("verdict") or "").strip().lower()
-    rev_tok = str(data.get("review_decision_token") or "").strip().upper()
-    error = data.get("error_code")
-    code = data.get("exit_code")
-    process_code = data.get("process_exit_code")
-    vcode = data.get("verify_exit_code")
-    states = []
-    if verdict == "rejected_scope_violation" or data.get("scope_violation"):
-        states.append("越界已拒绝")
-    if (
-        data.get("timed_out") is True
-        or verdict in ("rejected_timeout_dirty", "rejected_timeout")
-        or error == "timeout"
-        or ("timed_out" not in data and code == 124)
-    ):
-        states.append("超时")
-    if type(code) is not int:
-        states.append("退出码未知")
-    elif code:
-        states.append(f"退出码 {code}")
-    elif process_code is not None and (type(process_code) is not int or process_code != 0):
-        states.append("进程异常")
-    elif error or verdict in ("failed_process", "stopped_quota_or_auth"):
-        states.append("调用失败")
-    if data.get("cleanup_status") in ("failed", "missing_conversation_id", "missing_session_id", "pending"):
-        states.append("清理未确认")
-    if type(vcode) is int and vcode != 0:
-        states.append(f"自检失败 rc={vcode}")
-    elif verdict == "rejected_verify_failed":
-        states.append("自检失败")
-    elif (data.get("verify_cmd") or vcode is not None) and type(vcode) is not int:
-        states.append("自检结果未知")
-    rollback = data.get("rollback_status")
-    if rollback == "rolled_back":
-        states.append("已回滚")
-    elif rollback == "not_attempted_shared":
-        states.append("共享目录未回滚")
-    elif rollback == "partial_failed":
-        states.append("回滚未完成")
-    elif rollback not in ("not_required", None):
-        states.append("回滚未确认")
-
-    text = str(data.get("final_text") or raw_summary)
-    parsed_tok = core.parse_terminal_verdict(text)
-    explicit = data.get("review_decision_explicit")
-    if explicit is None:
-        if parsed_tok is not None and not rev_tok:
-            rev_tok = parsed_tok
-        explicit = parsed_tok == "APPROVE" if rev_tok == "APPROVE" else (parsed_tok is not None)
-    use_legacy_summary = (
-        "review_decision_explicit" not in data
-        and parsed_tok is None
-        and not verdict
-        and rev_tok not in ("APPROVE", "REJECT", "NEEDS_EVIDENCE")
-    )
-    if (
-        verdict in ("review_rejected", "vetoed", "rejected", "reject")
-        or rev_tok == "REJECT"
-        or (use_legacy_summary and _LEGACY_VETO_SUMMARY_RE.search(raw_summary))
-    ):
-        states.append("审查否决")
-    elif (
-        verdict == "needs_evidence"
-        or rev_tok == "NEEDS_EVIDENCE"
-        or (use_legacy_summary and _LEGACY_NEEDS_EVIDENCE_RE.search(raw_summary))
-    ):
-        states.append("待补证据")
-    if states:
-        base_status = "，".join(states)
-    elif rev_tok == "APPROVE" and explicit is True and verdict in ("", "review_approved"):
-        base_status = "审查通过"
-    elif verdict in ("verified_pending_review", "accepted_verified") and vcode == 0:
-        base_status = "自检通过，待审查"
-    elif verdict in ("pending_review", "accepted_pending_review"):
-        base_status = "待审查"
-    else:
-        base_status = "调用完成，未裁定"
-    if bool(data.get("compaction_detected", False)) and not raw_summary.lstrip().startswith("[COMPACTED"):
-        return f"{base_status}，含内部有损压缩"
-    return base_status
-
-
-def _normalize_receipt_dict(data: dict[str, Any], default_id: str = "") -> dict[str, Any]:
-    """基于 core.SUBAGENT_RECEIPT_KEYS 对齐子代理回执核心遥测键与摘要信息。"""
-    norm: dict[str, Any] = {k: data.get(k) for k in core.SUBAGENT_RECEIPT_KEYS if k in data}
-    for extra_k in (
-        "receipt_id",
-        "target",
-        "timestamp",
-        "summary",
-        "error_detail",
-        "final_text",
-        "pid",
-        "timed_out",
-        "scope_violation",
-        "verify_exit_code",
-        "verify_cmd",
-        "rollback_status",
-        "cleanup_status",
-        "review_decision_explicit",
-    ):
-        if extra_k in data:
-            norm[extra_k] = data[extra_k]
-    norm["receipt_id"] = str(data.get("receipt_id") or default_id or "unknown-receipt")
-    return norm
-
-
-def load_recent_receipt_objects(
-    cwd: Path,
-    explicit_receipts: list[dict[str, Any]] | None = None,
-    *,
-    max_items: int = 8,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """从显式回执列表及 core.local_state_receipt_dir(cwd) 等本地目录收集近期结构化回执与孤儿流日志条目。"""
-    results: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    if isinstance(explicit_receipts, list):
-        for idx, item in enumerate(explicit_receipts, start=1):
-            if not isinstance(item, dict):
-                continue
-            norm = _normalize_receipt_dict(item, default_id=f"explicit-{idx}")
-            rid_key = os.path.normcase(norm["receipt_id"])
-            if rid_key not in seen_ids:
-                seen_ids.add(rid_key)
-                results.append(norm)
-
-    base_cwd = core.strip_win_extended_drive(cwd).expanduser().absolute()
-    json_files: list[Path] = []
-    stream_map: dict[str, tuple[str, Path]] = {}
-    seen_json: set[str] = set()
-    stream_suffix = ".stream.jsonl"
-    cand_dirs: list[Path] = [
-        base_cwd / ".agents/subagent_receipts",
-        base_cwd / "state/receipts",
-        base_cwd / ".cae/cloud_status",
-    ]
-    local_rdir = core.local_state_receipt_dir(base_cwd)
-    if local_rdir is not None:
-        cand_dirs.insert(0, local_rdir)
-
-    for rdir in cand_dirs:
-        fs_rdir = core.win_fs_path(rdir)
-        if not (core.is_safe_local_path(rdir) and fs_rdir.is_dir()):
-            continue
-        try:
-            for entry in fs_rdir.iterdir():
-                clean_entry = core.strip_win_extended_drive(entry)
-                if not (core.is_safe_local_path(clean_entry) and core.win_fs_path(clean_entry).is_file()):
-                    continue
-                low_name = clean_entry.name.lower()
-                if low_name.endswith(".json"):
-                    norm_stem = clean_entry.name[:-5]
-                    for sfx in (".final", ".running", "_finished", "_started"):
-                        if norm_stem.lower().endswith(sfx):
-                            norm_stem = norm_stem[: -len(sfx)]
-                            break
-                    dedup_key = f"{os.path.normcase(norm_stem)}::{low_name}"
-                    if dedup_key not in seen_json:
-                        seen_json.add(dedup_key)
-                        json_files.append(clean_entry)
-                elif low_name.endswith(stream_suffix):
-                    base_raw = re.sub(r"^receipt_", "", clean_entry.name[: -len(stream_suffix)], flags=re.I)
-                    base_key = os.path.normcase(base_raw)
-                    if base_raw and base_key not in stream_map:
-                        stream_map[base_key] = (base_raw, clean_entry)
-        except OSError:
-            continue
-
-    def _safe_mtime_path(p: Path) -> float:
-        try:
-            return core.win_fs_path(p).stat().st_mtime
-        except OSError:
-            return 0.0
-
-    def _json_priority(p: Path) -> tuple[bool, int, float, str]:
-        ln = p.name.lower()
-        if ln.endswith(".final.json"):
-            rank = 4
-        elif ln.endswith((".running.json", "_started.json")):
-            rank = 1
-        elif ln.endswith("_finished.json"):
-            rank = 2
-        else:
-            rank = 3
-        return (p.parent == local_rdir, rank, _safe_mtime_path(p), p.name.lower())
-
-    disk_entries: list[tuple[bool, float, str, dict[str, Any]]] = []
-    valid_json_bases: set[str] = set()
-    invalid_json_bases: set[str] = set()
-    for fp in sorted(json_files, key=_json_priority, reverse=True):
-        stem_clean = fp.name[:-5]
-        for sfx in (".final", ".running", "_finished", "_started"):
-            if stem_clean.lower().endswith(sfx):
-                stem_clean = stem_clean[: -len(sfx)]
-                break
-        if stem_clean.lower().startswith("receipt_"):
-            stem_clean = stem_clean[8:]
-        base_key = os.path.normcase(stem_clean)
-        if base_key in valid_json_bases:
-            continue
-        try:
-            data = json.loads(
-                core.read_bounded_bytes(
-                    fp,
-                    65536,
-                    allow_zero_nlink=core._is_cloud_sync_path(fp),
-                ).decode("utf-8-sig")
-            )
-        except (OSError, ValueError, RecursionError):
-            invalid_json_bases.add(base_key)
-            continue
-        if not isinstance(data, dict):
-            invalid_json_bases.add(base_key)
-            continue
-        valid_json_bases.add(base_key)
-        norm = _normalize_receipt_dict(data, default_id=stem_clean)
-        disk_entries.append((fp.parent == local_rdir, _safe_mtime_path(fp), stem_clean.lower(), norm))
-
-    for _local, _mt, _stem, norm in sorted(disk_entries, key=lambda kv: kv[:3], reverse=True):
-        rid_key = os.path.normcase(norm["receipt_id"])
-        if rid_key not in seen_ids:
-            seen_ids.add(rid_key)
-            results.append(norm)
-        if len(results) >= max_items:
-            break
-
-    orphan_lines: list[tuple[float, str, str]] = []
-    for base_key, (base_raw, sfp) in stream_map.items():
-        if base_key in valid_json_bases:
-            continue
-        m_stem = _RECEIPT_STEM_RE.match(base_raw)
-        target = m_stem.group(1) if m_stem else "subagent"
-        rid = m_stem.group(2) if m_stem else base_raw
-        reason = "回执超限或损坏，回退流日志" if base_key in invalid_json_bases else "中断无终态回执"
-        orphan_lines.append((_safe_mtime_path(sfp), base_key, f"- [{target}] {rid} ({reason}): 流日志 {sfp.name}"))
-    orphan_lines.sort(key=lambda kv: (kv[0], kv[1]), reverse=True)
-    return results[:max_items], [ln for _mt, _base_key, ln in orphan_lines[:max_items]]
-
-
-def _receipt_alert_badges(data: dict[str, Any]) -> list[str]:
-    """检测子代理回执是否命中上下文有损压缩（compaction_detected / exit_code==5）或审查否决（REJECT）。"""
-    badges: list[str] = []
-    verdict_u = str(data.get("verdict") or "").strip().upper()
-    rev_tok_u = str(data.get("review_decision_token") or "").strip().upper()
-    parsed_tok = core.parse_terminal_verdict(str(data.get("final_text") or data.get("summary") or ""))
-    is_compacted = (
-        data.get("compaction_detected") is True
-        or data.get("exit_code") == 5
-        or "COMPACT" in verdict_u
-    )
-    is_rejected = (
-        verdict_u in _REJECT_VERDICT_TOKENS
-        or rev_tok_u == "REJECT"
-        or parsed_tok == "REJECT"
-    )
-    if is_compacted:
-        badges.append("[COMPACTED]")
-    if is_rejected:
-        badges.append("REJECT")
-    return badges
-
-
-def build_top_receipt_alert(
-    receipts: list[dict[str, Any]], max_chars: int = 900, *, _shown: set[int] | None = None,
-) -> str:
-    """对存在有损压缩或 REJECT 的子代理回执生成置顶醒目告警块，声明磁盘原文件优先级高于自动压缩摘要。"""
-    if not receipts or max_chars <= 0:
-        return ""
-    alert_items: list[tuple[int, str, str, str]] = []
-    for index, data in enumerate(receipts):
-        if not isinstance(data, dict):
-            continue
-        badges = _receipt_alert_badges(data)
-        if not badges:
-            continue
-        rid = mask_sensitive_user_text(str(data.get("receipt_id") or "unknown-receipt").strip())
-        code = data.get("exit_code")
-        badge_str = " / ".join(badges) + (f" | exit_code={code}" if type(code) is int else "")
-        raw_sum = str(data.get("summary") or data.get("error_detail") or data.get("final_text") or "").strip()
-        clean_sum = mask_sensitive_user_text(raw_sum).replace("\n", " ").strip() or "详见磁盘原始回执文件"
-        alert_items.append((index, rid, badge_str, clean_sum))
-    if not alert_items:
-        return ""
-
-    header = (
-        f"{RECEIPT_ALERT_MARKER}\n"
-        "### 【置顶告警：子代理有损压缩与审查否决回执】\n"
-        "磁盘原文件（含 `.cae/project_anchors.md`、源码与原始回执 JSON）优先级高于自动压缩摘要；"
-        "严禁采信有损压缩降级结论或忽略以下否决项："
-    )
-    if len(header) >= max_chars:
-        return _tail_clip(header, max_chars)
-
-    room = max_chars - len(header)
-    per_item_cap = max(80, (room // len(alert_items)) - 32)
-    lines = [header]
-    used = len(header)
-    for index, rid, badge_str, clean_sum in alert_items:
-        prefix = f"- `{rid}` [{badge_str}]: "
-        avail = min(per_item_cap, max_chars - used - len(prefix) - 1)
-        if avail < 12:
-            short_line = f"- `{rid}` [{badge_str}]"
-            if used + len(short_line) + 1 > max_chars:
-                continue
-            lines.append(short_line)
-        else:
-            lines.append(prefix + _tail_clip(clean_sum, avail))
-        if _shown is not None:
-            _shown.add(index)
-        used += len(lines[-1]) + 1
-    return "\n".join(lines) if len(lines) > 1 else ""
-
-
-def _format_receipts_section(
-    receipts: list[dict[str, Any]],
-    orphan_lines: list[str],
-    *,
-    max_items: int = 5,
-    max_chars: int = 1600,
-) -> str:
-    rendered_items: list[str] = []
-    for data in receipts[:max_items]:
-        target = mask_sensitive_user_text(
-            str(data.get("target") or data.get("client") or data.get("preset") or "subagent")
-        )
-        rid = mask_sensitive_user_text(str(data.get("receipt_id") or "unknown-receipt"))
-        raw_status = str(data.get("status") or "").strip().lower()
-        if raw_status in ("running", "started"):
-            pid = data.get("pid")
-            status = "运行中" if _is_pid_alive(pid) else "中断未完成"
-            raw_summary = str(data.get("summary") or "").strip() or (
-                f"pid={pid}" if type(pid) is int else "未写入终态回执"
-            )
-        else:
-            raw_summary = str(data.get("summary") or data.get("error_detail") or "").strip()
-            status = _classify_receipt_status(data, raw_summary)
-        summary = _tail_clip(mask_sensitive_user_text(raw_summary).replace("\n", " "), 240)
-        rendered_items.append(f"- [{target}] {rid} ({status}): {summary}")
-    for orphan in orphan_lines:
-        if len(rendered_items) >= max_items:
-            break
-        rendered_items.append(mask_sensitive_user_text(orphan))
-    if not rendered_items or max_chars <= 0:
-        return ""
-    lines: list[str] = ["### 近期子代理回执"]
-    used = len(lines[0])
-    for item in rendered_items[:max_items]:
-        if used + len(item) + 1 > max_chars:
-            break
-        lines.append(item)
-        used += len(item) + 1
-    return "\n".join(lines) if len(lines) > 1 else ""
-
-
-def _mask_user_records(records: list[dict[str, str]]) -> list[dict[str, str]]:
-    """合并或拼接前逐条处理正文、题干和元数据，私钥边界不跨字段。"""
-    return [
-        {key: mask_sensitive_user_text(value) for key, value in row.items()}
-        for row in records
-    ]
-
-
-def _format_user_window(records: list[dict[str, str]], limit: int) -> str:
-    """预算足够时保留原文；预算不足时优先保住尾轮与关键约束。"""
+def _format_user_window(records: list[dict[str, Any]], limit: int) -> str:
+    """预算足够时保留原文；预算不足时优先保留最后一轮与关键约束。"""
     if not records or limit <= 0:
         return ""
     title = "### 本会话用户原话\n"
     records = _mask_user_records(records)
-    bodies = [r["content"] for r in records]
+    bodies = [str(r["content"]) for r in records]
     headers: list[str] = []
     questions: dict[int, str] = {}
     for i, row in enumerate(records, 1):
-        source = row.get("source", "")
+        source = str(row.get("source") or "")
         headers.append(f"\n#### 轮次 {i}" + (f"（{source}）" if source else "") + "\n")
         if row.get("question"):
-            questions[i - 1] = "题目（仅供核对） " + row["question"] + "\n"
+            questions[i - 1] = "题目（仅供核对） " + str(row["question"]) + "\n"
     room = limit - len(title)
     if sum(map(len, headers)) + sum(map(len, bodies)) + sum(map(len, questions.values())) <= room:
         return title + "".join(h + questions.get(i, "") + bodies[i] for i, h in enumerate(headers))
@@ -1060,7 +825,7 @@ def _format_user_window(records: list[dict[str, str]], limit: int) -> str:
         headers[i] += question
     note = "原话有省略，请回查完整记录。\n"
     if room < len(note) + len(headers[-1]) + 16:
-        return "原话不完整，须回查原记录。"[:limit]
+        return ""
     room -= len(note)
     gap = "\n…[已省略]…\n"
     last = len(records) - 1
@@ -1085,6 +850,8 @@ def _format_user_window(records: list[dict[str, str]], limit: int) -> str:
             body = transcript.condense_user_instruction(body)
         chosen[i] = headers[i] + _clip(body, size)
         room -= len(chosen[i]) + (len(gap) if len(chosen) > 1 else 0)
+    if not chosen:
+        return ""
 
     parts = [title, note]
     prev = -1
@@ -1096,8 +863,22 @@ def _format_user_window(records: list[dict[str, str]], limit: int) -> str:
     return "".join(parts)
 
 
+def _is_async_wakeup(payload: dict[str, Any]) -> bool:
+    for key in ("isAsyncWakeup", "is_async_wakeup"):
+        val = payload.get(key)
+        if (
+            val is True
+            or (type(val) is int and val != 0)
+            or (isinstance(val, str) and val.strip().casefold() in ("true", "1", "yes"))
+        ):
+            return True
+    return False
+
+
 def _is_initial_prompt_submission_event(payload: dict[str, Any]) -> bool:
-    """仅将用户提交或首轮调用视为候选提交事件。"""
+    """仅将用户提交或非异步唤醒的首轮调用视为候选提交事件。"""
+    if _is_async_wakeup(payload):
+        return False
     raw_inv = payload.get("invocationNum", 0)
     if isinstance(raw_inv, bool):
         inv_num = 1
@@ -1119,54 +900,90 @@ def _is_initial_prompt_submission_event(payload: dict[str, Any]) -> bool:
 
 
 def _reconcile_transcript_and_local_words(
-    transcript_rows: list[dict[str, str]],
-    local_rows: list[dict[str, str]],
-) -> list[dict[str, str]]:
-    """以会话转录为主序对齐本机增量记录，仅补入压缩前历史前缀与尚未刷入转录的尾部新记录。"""
+    transcript_rows: list[dict[str, Any]],
+    local_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """以会话转录真实先后顺序为主序对齐本机增量记录，补入压缩前历史前缀与尚未刷入转录的尾部新记录。"""
     if not local_rows:
-        return list(transcript_rows)
+        return [dict(r) for r in transcript_rows]
     if not transcript_rows:
-        return list(local_rows)
+        out_local = [dict(r) for r in local_rows]
+        for r in out_local:
+            r.pop("fallback", None)
+        return out_local
 
-    def identity(row: dict[str, str]) -> str:
+    def identity(row: dict[str, Any]) -> str:
         if key := row.get("turn_key"):
-            return key
-        if row.get("timestamp") and transcript.is_low_signal_ping(row["content"]):
-            return "time:" + row["timestamp"]
+            return str(key)
+        if row.get("timestamp") and transcript.is_low_signal_ping(str(row["content"])):
+            return "time:" + str(row["timestamp"])
         return ""
 
-    # 每个转录位置最多匹配一次。优先轮次键或短指令的时间戳，兼容只有一侧带标识的旧记录。
-    positions: dict[tuple[str, str], list[int]] = {}
-    for pos in reversed(range(len(transcript_rows))):
-        tx = transcript_rows[pos]
-        positions.setdefault((tx["content"], ""), []).append(pos)
-        if ident := identity(tx):
-            positions.setdefault((tx["content"], ident), []).append(pos)
+    def compatible(local: dict[str, Any], tx: dict[str, Any]) -> bool:
+        if str(local["content"]) != str(tx["content"]):
+            return False
+        if not (
+            transcript._shard_word_matches(local, tx)
+            or _can_upgrade_fallback_record(local, str(tx["content"]), str(tx.get("turn_key") or ""))
+        ):
+            return False
+        id_l, id_t = identity(local), identity(tx)
+        if not (local.get("turn_key") or tx.get("turn_key")) and id_l and id_t not in ("", id_l):
+            return False
+        return True
 
-    merged: list[dict[str, str]] = []
-    start = 0
-    for local in local_rows:
-        content = local["content"]
-        ident = identity(local)
-        for candidate in (ident, "") if ident else ("",):
-            indexes = positions.get((content, candidate), [])
-            while indexes and indexes[-1] < start:
-                indexes.pop()
-            if not indexes:
-                continue
-            pos = indexes[-1]
-            tx = transcript_rows[pos]
-            if not transcript._shard_word_matches(local, tx):
-                continue
-            if not (local.get("turn_key") or tx.get("turn_key")) and ident and identity(tx) not in ("", ident):
-                continue
-            merged.extend(transcript_rows[start:pos])
-            merged.append({**local, **tx})
-            start = pos + 1
-            break
+    tx_to_local: dict[int, int] = {}
+    local_to_tx: dict[int, int] = {}
+    for j, tx in enumerate(transcript_rows):
+        id_t = identity(tx)
+        if not id_t:
+            continue
+        for i, local in enumerate(local_rows):
+            if i not in local_to_tx and identity(local) == id_t and compatible(local, tx):
+                tx_to_local[j] = i
+                local_to_tx[i] = j
+                break
+
+    floor = 0
+    for j, tx in enumerate(transcript_rows):
+        if j in tx_to_local:
+            floor = max(floor, tx_to_local[j] + 1)
+            continue
+        hit_i: int | None = None
+        for idx_range in (range(floor, len(local_rows)), range(0, min(floor, len(local_rows)))):
+            for i in idx_range:
+                if i not in local_to_tx and compatible(local_rows[i], tx):
+                    hit_i = i
+                    break
+            if hit_i is not None:
+                break
+        if hit_i is not None:
+            tx_to_local[j] = hit_i
+            local_to_tx[hit_i] = j
+            if hit_i >= floor:
+                floor = hit_i + 1
+
+    buckets: dict[int, list[dict[str, Any]]] = {}
+    last_bound = -1
+    for i, local in enumerate(local_rows):
+        if i in local_to_tx:
+            last_bound = max(last_bound, local_to_tx[i])
         else:
-            merged.append(local)
-    merged.extend(transcript_rows[start:])
+            kept = dict(local)
+            kept.pop("fallback", None)
+            buckets.setdefault(last_bound, []).append(kept)
+
+    merged: list[dict[str, Any]] = list(buckets.get(-1, ()))
+    for j, tx in enumerate(transcript_rows):
+        if j in tx_to_local:
+            combined = {**local_rows[tx_to_local[j]], **tx}
+            combined.pop("fallback", None)
+            if not combined.get("timestamp") and local_rows[tx_to_local[j]].get("timestamp"):
+                combined["timestamp"] = local_rows[tx_to_local[j]]["timestamp"]
+            merged.append(combined)
+        else:
+            merged.append(dict(tx))
+        merged.extend(buckets.get(j, ()))
     return merged
 
 
@@ -1176,18 +993,52 @@ def resolve_user_words(
     client: str,
     state_dir: Path,
     submitted: str | None = None,
-) -> list[dict[str, str]]:
+    workspace: Path | None = None,
+    _status: dict[str, Any] | None = None,
+    _pending_prompts: list[tuple[Any, ...]] | None = None,
+    _transcript_path: Any = _UNSET,
+    _expected_activity: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """按单源优先级整合会话转录、本机增量日志与 Codex 只读快照，仅补入已确证的当前用户提交。"""
+    def _fail() -> list[dict[str, Any]]:
+        if _status is not None:
+            _status["read_failed"] = True
+        return []
+
     sid = transcript._declared_session(payload)
     if sid is None:
         return []
-    tp_path = transcript.resolve_payload_transcript_path(payload, client=client)
-    records: list[dict[str, str]] = []
+    tp_status: dict[str, Any] = {}
+    if _transcript_path is _UNSET:
+        tp_path = transcript.resolve_payload_transcript_path(
+            payload, client=client, workspace=workspace, _status=tp_status
+        )
+        if tp_status.get("read_failed"):
+            return _fail()
+    else:
+        tp_path = _transcript_path
+    records: list[dict[str, Any]] = []
     if tp_path is not None:
-        records = _mask_user_records(transcript.extract_user_words_from_jsonl(tp_path, sid))
-    recorded = _mask_user_records(load_recorded_user_words(state_dir, sid)) if sid else []
+        records = _mask_user_records(
+            transcript.extract_user_words_from_jsonl(
+                tp_path, sid, _status=tp_status, _expect_exists=True, _expected_activity=_expected_activity,
+            )
+        )
+        if tp_status.get("read_failed"):
+            return _fail()
+    raw_recorded = [dict(r) for r in (load_recorded_user_words(state_dir, sid, _status=tp_status) if sid else [])]
+    if tp_status.get("read_failed"):
+        return _fail()
+    if _pending_prompts and sid:
+        unpacked_pending = [_unpack_prompt_item(raw_item) for raw_item in _pending_prompts]
+        raw_recorded, _, _ = _merge_prompt_records(raw_recorded, unpacked_pending, "")
+    recorded = _mask_user_records(raw_recorded)
     if client == "codex" and tp_path is not None and sid:
-        prior_raw = transcript.extract_codex_prior_shard_user_words(tp_path, sid)
+        prior_raw = transcript.extract_codex_prior_shard_user_words(
+            tp_path, sid, _status=tp_status, _expect_exists=True
+        )
+        if tp_status.get("read_failed"):
+            return _fail()
         if prior_raw:
             prior_masked = _mask_user_records(prior_raw)
             rec_iter = iter(recorded)
@@ -1201,11 +1052,13 @@ def resolve_user_words(
     submitted = mask_sensitive_user_text(submitted)
     turn_key = transcript.user_turn_key(payload) if submitted else ""
 
-    def current(item: dict[str, str]) -> bool:
+    def current(item: dict[str, Any]) -> bool:
         return item["content"] == submitted and (not turn_key or item.get("turn_key") == turn_key)
 
     if not records and not recorded and client == "codex" and sid:
-        rollout_words = transcript.extract_codex_rollout_user_words(sid)
+        rollout_words = transcript.extract_codex_rollout_user_words(sid, _status=tp_status)
+        if tp_status.get("read_failed"):
+            return _fail()
         records = _mask_user_records(rollout_words or transcript.extract_codex_sqlite_user_words(sid))
 
     stamp = ""
@@ -1215,7 +1068,7 @@ def resolve_user_words(
         if any(r["content"] == submitted and (not turn_key or not r.get("turn_key")) for r in records[:-1]):
             submitted = ""
         elif turn_key:
-            stamp = recorded.pop()["timestamp"]
+            stamp = str(recorded.pop().get("timestamp") or "")
 
     records = _reconcile_transcript_and_local_words(records, recorded)
 
@@ -1223,7 +1076,7 @@ def resolve_user_words(
         if records and current(records[-1]):
             records[-1]["source"] = "本轮提交"
         else:
-            entry: dict[str, str] = {"content": submitted, "timestamp": stamp, "source": "本轮提交"}
+            entry: dict[str, Any] = {"content": submitted, "timestamp": stamp, "source": "本轮提交"}
             if turn_key:
                 entry["turn_key"] = turn_key
             records.append(entry)
@@ -1234,11 +1087,18 @@ def _extract_session_id(payload: dict[str, Any]) -> str:
     return transcript._declared_session(payload) or ""
 
 
-def _resolve_cwd(payload: dict[str, Any], *, plugin_root: Path | None = None) -> Path:
-    resolved = transcript.resolve_workspace_cwd(payload, plugin_root=plugin_root)
-    if resolved is not None:
+def _resolve_cwd(
+    payload: dict[str, Any], *, plugin_root: Path | None = None, _status: dict[str, Any] | None = None,
+) -> Path | None:
+    resolved = transcript.resolve_workspace_cwd(payload, plugin_root=plugin_root, _status=_status)
+    if resolved is not None or (_status is not None and _status.get("read_failed")):
         return resolved
-    return core.strip_win_extended_drive(Path(os.getcwd())).expanduser().absolute()
+    try:
+        return core.strip_win_extended_drive(Path(os.getcwd())).expanduser().absolute()
+    except OSError:
+        if _status is not None:
+            _status["read_failed"] = True
+        return None
 
 
 def _load_health_policy(state_dir: Path) -> tuple[str, int]:
@@ -1262,16 +1122,33 @@ def _resolve_session_activity(
     payload: dict[str, Any],
     state_dir: Path,
     _activity: dict[str, Any] | None = None,
+    *,
+    client: str = "",
+    workspace: Path | None = None,
+    _state: dict[str, Any] | None = None,
+    _new_user_events: list[tuple[str, str, bool]] | None = None,
+    _transcript_path: Any = _UNSET,
+    _expected_stat: os.stat_result | None = None,
+    _verify_content: bool = False,
 ) -> dict[str, Any]:
     if isinstance(_activity, dict):
         return _activity
     sid = _extract_session_id(payload)
-    tp_path = transcript.resolve_payload_transcript_path(payload)
-    if tp_path is None or not sid:
-        return {}
-    st = load_phase_anchor_state(state_dir, sid)
-    prev_cursor = st.get("cursor") if isinstance(st.get("cursor"), dict) else None
-    return transcript.inspect_turn_activity(tp_path, sid, prev_cursor=prev_cursor, _path_verified=True)
+    tp_status: dict[str, Any] = {}
+    if _transcript_path is _UNSET:
+        tp_path = transcript.resolve_payload_transcript_path(
+            payload, client=client, workspace=workspace, _status=tp_status
+        )
+    else:
+        tp_path = _transcript_path
+    st = _state if _state is not None else (load_phase_anchor_state(state_dir, sid) if sid else {})
+    prev_cursor = (st.get("cursor") if isinstance(st.get("cursor"), dict) else None) if sid else None
+    if tp_path is None:
+        return transcript.failed_turn_activity(prev_cursor) if tp_status.get("read_failed") else {}
+    return transcript.inspect_turn_activity(
+        tp_path, sid, prev_cursor=prev_cursor, _path_verified=True, new_user_events=_new_user_events,
+        _expected_stat=_expected_stat, _verify_content=_verify_content,
+    )
 
 
 def _build_session_health_advisory(
@@ -1281,36 +1158,49 @@ def _build_session_health_advisory(
     *,
     include_compactions: bool,
     compaction_count: int = 0,
+    st: dict[str, Any] | None = None,
+    _hits: set[str] | None = None,
 ) -> str:
+    del sid
     mode, compact_limit = _load_health_policy(state_dir)
     if mode == "off":
         return ""
     tokens = int(act.get("latest_context_tokens", 0))
     total_steps = int(act.get("total_tool_steps", 0))
+    sat_emitted = bool(st.get("saturation_advisory_emitted", False)) if isinstance(st, dict) else False
+    prev_adv_cp = int(st.get("last_health_advisory_compaction", 0)) if isinstance(st, dict) else 0
+    compactions = max(compaction_count, int(act.get("checkpoint_count", 0)))
+    saturation_trigger = not sat_emitted and (
+        tokens >= CONTEXT_TOKEN_ADVISORY_THRESHOLD or total_steps >= TOTAL_TOOL_STEPS_ADVISORY_THRESHOLD
+    )
+    compaction_trigger = (
+        include_compactions and compact_limit > 0 and compactions >= compact_limit and compactions > prev_adv_cp
+    )
+    if not (saturation_trigger or compaction_trigger):
+        return ""
+    if _hits is not None:
+        if saturation_trigger:
+            _hits.add("health_saturation")
+        if compaction_trigger:
+            _hits.add("health_compaction")
     reasons: list[str] = []
     if tokens >= CONTEXT_TOKEN_ADVISORY_THRESHOLD:
         reasons.append(f"单步上下文占用 {tokens} tokens（阈值 {CONTEXT_TOKEN_ADVISORY_THRESHOLD}）")
     if total_steps >= TOTAL_TOOL_STEPS_ADVISORY_THRESHOLD:
         reasons.append(f"累计工具步数 {total_steps} 步（阈值 {TOTAL_TOOL_STEPS_ADVISORY_THRESHOLD}）")
-    if include_compactions:
-        compactions = max(compaction_count, int(act.get("checkpoint_count", 0)))
-        if compact_limit > 0 and compactions >= compact_limit:
-            reasons.append(f"已压缩 {compactions} 次（阈值 {compact_limit}）")
+    if include_compactions and compact_limit > 0 and compactions >= compact_limit:
+        reasons.append(f"已压缩 {compactions} 次（阈值 {compact_limit}）")
     if not reasons:
         return ""
     return (
         f"{SESSION_HEALTH_MARKER}\n"
         f"【user-guard 会话提醒】当前会话{'、'.join(reasons)}，上下文较长时后段注意力可能下降；"
-        "主会话请保持统筹调度职责（禁止亲自循环编辑大文件或跑重型回归，优先拆短分片委派子代理），"
+        "主会话请保持统筹调度职责（禁止亲自循环编辑大文件或执行重型回归测试，优先拆短分片委派子代理），"
         "建议本阶段结束后将已确认结论与已否决方案更新至 `.cae/project_anchors.md`，再整理摘要开启新会话。"
     )
 
 
-def _build_agy_user_markdown_health(
-    state_dir: Path,
-    act: dict[str, Any],
-    st: dict[str, Any],
-) -> str:
+def _build_agy_user_markdown_health(state_dir: Path, act: dict[str, Any], st: dict[str, Any]) -> str:
     """生成仅面向人类 UI 渲染的 Antigravity 分级健康提醒（模型上下文 0 Token 消耗）。"""
     mode, compact_limit = _load_health_policy(state_dir)
     if mode == "off":
@@ -1332,7 +1222,6 @@ def _build_agy_user_markdown_health(
         st["saturation_advisory_emitted"] = True
     if compaction_trigger:
         st["last_health_advisory_compaction"] = compactions
-        st["saturation_advisory_emitted"] = True
 
     reasons: list[str] = []
     if tokens >= CONTEXT_TOKEN_ADVISORY_THRESHOLD:
@@ -1363,36 +1252,99 @@ def build_recovery_context(
     max_total_chars: int = DEFAULT_TOTAL_BUDGET,
     recent_receipts: list[dict[str, Any]] | None = None,
     _activity: dict[str, Any] | None = None,
+    _state: dict[str, Any] | None = None,
     _suppress_health: bool | None = None,
     _submitted: str | None = None,
     _included: set[str] | None = None,
+    _alert_keys: list[str] | None = None,
+    _meta: dict[str, Any] | None = None,
+    _pending_prompts: list[tuple[Any, ...]] | None = None,
+    _transcript_path: Any = _UNSET,
+    _expected_stat: os.stat_result | None = None,
+    _verify_content: bool = False,
 ) -> str:
-    """拼装压缩或续接恢复上下文：置顶污染/否决回执告警 + 四节结构化保活活档案 + 用户原话 + 近期回执。"""
+    """拼装压缩或续接恢复上下文：置顶有损压缩或否决回执告警 + 四节结构化维护基准档案 + 用户原话 + 近期回执。"""
     raw_budget = payload.get("injection_budget_chars") or payload.get("injectionBudgetChars")
     if type(raw_budget) is int and raw_budget > 0:
         limit = min(max_total_chars, raw_budget) if max_total_chars != DEFAULT_TOTAL_BUDGET else raw_budget
     else:
         limit = max_total_chars
     if limit <= 0:
+        if _meta is not None:
+            _meta["budget_starved"] = True
         return ""
 
     sid = _extract_session_id(payload)
-    payload_receipts = payload.get("recent_subagent_receipts") or payload.get("recentSubagentReceipts")
-    merged_explicit: list[dict[str, Any]] = []
-    if isinstance(recent_receipts, list):
-        merged_explicit.extend(r for r in recent_receipts if isinstance(r, dict))
-    if isinstance(payload_receipts, list):
-        merged_explicit.extend(r for r in payload_receipts if isinstance(r, dict))
-
     receipt_objs, orphan_lines = load_recent_receipt_objects(
-        cwd,
-        merged_explicit if merged_explicit else None,
-        max_items=8,
+        cwd, _extract_explicit_receipts(payload, recent_receipts), max_items=64,
     )
-    shown: set[int] = set()
-    top_alert = build_top_receipt_alert(receipt_objs, max_chars=min(limit, 900, max(240, limit * 2 // 5)), _shown=shown)
+    orphan_lines = orphan_lines[:8]
+    tp_status: dict[str, Any] = {}
+    if _transcript_path is _UNSET:
+        tp_path = transcript.resolve_payload_transcript_path(
+            payload, client=client, workspace=cwd, _status=tp_status
+        )
+        if tp_status.get("read_failed"):
+            if _meta is not None:
+                _meta["read_failed"] = True
+            return ""
+    else:
+        tp_path = _transcript_path
+    act = _resolve_session_activity(
+        payload, state_dir, _activity, client=client, workspace=cwd, _state=_state,
+        _transcript_path=tp_path, _expected_stat=_expected_stat, _verify_content=_verify_content,
+    )
+    uw_status: dict[str, Any] = {}
+    exp_act = (
+        act
+        if (tp_path is not None and isinstance(act, dict) and not act.get("read_failed") and "_opened_stat" in act)
+        else None
+    )
+    records = (
+        []
+        if act.get("read_failed")
+        else resolve_user_words(
+            payload, client=client, state_dir=state_dir, submitted=_submitted, workspace=cwd,
+            _status=uw_status, _pending_prompts=_pending_prompts, _transcript_path=tp_path,
+            _expected_activity=exp_act,
+        )
+    )
+    if _meta is not None and (act.get("read_failed") or uw_status.get("read_failed")):
+        _meta["read_failed"] = True
+    st = _state if _state is not None else (load_phase_anchor_state(state_dir, sid) if sid else {})
+    if client == "antigravity":
+        _suppress_health = True
+    health_hits: set[str] = set()
+    health_note = (
+        ""
+        if _suppress_health
+        else _build_session_health_advisory(
+            state_dir, sid, act, include_compactions=True,
+            compaction_count=int(st.get("compaction_count", 0)), st=st, _hits=health_hits,
+        )
+    )
+    has_alert_source = any(
+        _is_terminal_receipt(r) and bool(_receipt_alert_badges(r)) for r in receipt_objs if isinstance(r, dict)
+    )
+    if limit < 96:
+        if _meta is not None:
+            _meta["budget_starved"] = bool(
+                has_alert_source
+                or load_project_anchors(cwd, max_bytes=256)
+                or load_project_anchors(cwd)
+                or records
+                or receipt_objs
+                or orphan_lines
+                or health_note
+            )
+        return ""
 
-    records = resolve_user_words(payload, client=client, state_dir=state_dir, submitted=_submitted)
+    shown: set[int] = set()
+    local_alert_keys: list[str] = []
+    top_alert = build_top_receipt_alert(
+        receipt_objs, max_chars=min(limit, 900, max(240, limit * 2 // 5)),
+        _shown=shown, _alert_keys=local_alert_keys,
+    )
     header = (
         "<!-- user-guard:recovery -->\n"
         "以下为恢复记录。请核对原话、适用范围及后续撤销，摘要和回执不产生新授权。\n"
@@ -1417,29 +1369,25 @@ def build_recovery_context(
     anchors = load_project_anchors(cwd, max_bytes=anchor_cap) if anchor_cap >= 64 else ""
 
     remaining_receipts = [r for i, r in enumerate(receipt_objs) if i not in shown]
-    remaining_receipts.sort(key=lambda r: not _receipt_alert_badges(r))
-    act = _resolve_session_activity(payload, state_dir, _activity)
-    st = load_phase_anchor_state(state_dir, sid) if sid else {}
-    if client == "antigravity":
-        _suppress_health = True
-    elif _suppress_health is None:
-        _suppress_health = bool(st.get("saturation_advisory_emitted", False))
-    health_note = (
-        ""
-        if _suppress_health
-        else _build_session_health_advisory(
-            state_dir,
-            sid,
-            act,
-            include_compactions=True,
-            compaction_count=int(st.get("compaction_count", 0)),
-        )
+    remaining_receipts.sort(key=lambda r: not (_is_terminal_receipt(r) and bool(_receipt_alert_badges(r))))
+    has_raw_anchors = bool(anchors) or bool(load_project_anchors(cwd, max_bytes=256)) or (
+        anchor_cap < DEFAULT_ANCHOR_BUDGET and bool(load_project_anchors(cwd))
     )
-
-    if not (top_alert or records or anchors or remaining_receipts or orphan_lines or health_note):
+    has_substantive_source = bool(
+        top_alert or has_alert_source or has_raw_anchors or records or receipt_objs or orphan_lines or health_note
+    )
+    if not has_substantive_source:
+        if _meta is not None:
+            _meta["budget_starved"] = False
         return ""
 
     blocks: list[str] = list(top_blocks)
+    substantive_added = bool(top_alert)
+    if top_alert:
+        if _included is not None:
+            _included.add("alert")
+        if _alert_keys is not None:
+            _alert_keys.extend(local_alert_keys)
     if include_header:
         blocks.append(header)
 
@@ -1450,6 +1398,7 @@ def build_recovery_context(
         sep = 2 if blocks else 0
         if _current_len() + sep + len(anchors) <= limit:
             blocks.append(anchors)
+            substantive_added = True
             if _included is not None:
                 _included.add("anchors")
 
@@ -1460,6 +1409,7 @@ def build_recovery_context(
             u_win = _format_user_window(records, avail_user)
             if u_win and _current_len() + sep + len(u_win) <= limit:
                 blocks.append(u_win)
+                substantive_added = True
 
     if remaining_receipts or orphan_lines:
         sep = 2 if blocks else 0
@@ -1468,20 +1418,31 @@ def build_recovery_context(
             rcpt_sec = _format_receipts_section(remaining_receipts, orphan_lines, max_chars=avail_rcpt)
             if rcpt_sec and _current_len() + sep + len(rcpt_sec) <= limit:
                 blocks.append(rcpt_sec)
+                substantive_added = True
 
     if health_note:
         sep = 2 if blocks else 0
         if _current_len() + sep + len(health_note) <= limit:
             blocks.append(health_note)
+            substantive_added = True
             if _included is not None:
                 _included.add("health")
+                _included.update(health_hits)
+
+    if not substantive_added or (has_alert_source and not top_alert):
+        if _meta is not None:
+            _meta["budget_starved"] = has_substantive_source
+        return ""
 
     out = "\n\n".join(b for b in blocks if b)
-    return out[:limit] if len(out) > limit else out
+    res = out[:limit] if len(out) > limit else out
+    if _meta is not None:
+        _meta["budget_starved"] = not bool(res)
+    return res
 
 
 def _agy_inject(text: str, *, user_markdown: str = "") -> dict[str, Any]:
-    """组装 Antigravity injectSteps；无注入文本且无用户侧提醒时返回空字典 {}（对应标准输出 {}\\n）。"""
+    """组装 Antigravity injectSteps；无注入文本且无用户侧提醒时返回空字典 {}。"""
     if not text and not user_markdown:
         return {}
     msg: dict[str, Any] = {"systemMessage": text}
@@ -1490,176 +1451,30 @@ def _agy_inject(text: str, *, user_markdown: str = "") -> dict[str, Any]:
     return {"injectSteps": [{"systemMessage": msg}]}
 
 
-def _phase_anchor_file(state_dir: Path, sid: str) -> Path:
-    return _session_file(state_dir / "phase_anchor" / f"{transcript.safe_session_key(sid)}.json")
-
-
-def _phase_anchor_lock_file(state_dir: Path, sid: str) -> Path:
-    return state_dir / "phase_anchor" / f".{transcript.safe_session_key(sid)}.lock"
-
-
-@contextlib.contextmanager
-def phase_anchor_lock(state_dir: Path, sid: str) -> Iterator[None]:
-    """按 session_id 严格隔离保护会话状态文件读改写临界区，支持同线程重入并防止跨进程并发覆盖。"""
-    if not sid:
-        yield
-        return
-    lock_file = _phase_anchor_lock_file(state_dir, sid)
-    lock_key = os.path.normcase(str(core.strip_win_extended_drive(lock_file).expanduser().absolute()))
-    with _PHASE_THREAD_LOCKS_GUARD:
-        tlock = _PHASE_THREAD_LOCKS.get(lock_key)
-        if tlock is None:
-            tlock = threading.RLock()
-            _PHASE_THREAD_LOCKS[lock_key] = tlock
-    with tlock:
-        held: set[str] | None = getattr(_HELD_PHASE_LOCKS, "keys", None)
-        if held is None:
-            held = set()
-            _HELD_PHASE_LOCKS.keys = held
-        if lock_key in held:
-            yield
-            return
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(core.advisory_file_lock(lock_file, timeout_sec=1.5, dir_mode=0o700))
-            held.add(lock_key)
-            try:
-                yield
-            finally:
-                held.discard(lock_key)
-
-
-def load_phase_anchor_state(state_dir: Path, sid: str) -> dict[str, Any]:
-    """按 session_id 严格隔离读取本会话压缩点、锚点注入状态与增量游标。"""
-    default: dict[str, Any] = {
-        "session_id": sid,
-        "last_checkpoint_step": -1,
-        "compaction_count": 0,
-        "anchors_injected": False,
-        "saturation_advisory_emitted": False,
-        "last_health_advisory_compaction": 0,
-        "last_recorded_prompt_digest": "",
-        "last_recorded_turn_key": "",
-        "cursor": None,
-    }
-    if not sid:
-        return default
-    path = core.strip_win_extended_drive(_phase_anchor_file(state_dir, sid)).expanduser().absolute()
-    if core.is_safe_local_path(path) and core.win_fs_path(path).is_file():
-        try:
-            saved = json.loads(core.read_bounded_bytes(path, _PHASE_STATE_BYTES).decode("utf-8-sig"))
-            if isinstance(saved, dict):
-                saved_sid = saved.get("session_id")
-                if isinstance(saved_sid, str) and saved_sid and saved_sid != sid:
-                    return default
-                cleaned_saved: dict[str, Any] = {}
-                for field, initial in default.items():
-                    val = saved.get(field, initial)
-                    if initial is not None and type(val) is not type(initial):
-                        val = initial
-                    cleaned_saved[field] = val
-                cleaned_saved["session_id"] = sid
-                cursor = saved.get("cursor")
-                cleaned_saved["cursor"] = None
-                if isinstance(cursor, dict) and transcript._valid_cursor_counts(cursor) and all(
-                    type(cursor[key]) is type(value)
-                    for key, value in _cursor_snapshot({}).items()
-                    if value is not None and key in cursor
-                ):
-                    cleaned_saved["cursor"] = cursor
-                return cleaned_saved
-        except (OSError, ValueError, RecursionError):
-            pass
-    return default
-
-
-def _cursor_snapshot(act: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "scan_offset": int(act.get("scan_offset", 0)),
-        "user_turn_count": int(act.get("user_turn_count", 0)),
-        "substantive_user_turns": int(act.get("substantive_user_turns", 0)),
-        "turn_tool_steps": int(act.get("turn_tool_steps", 0)),
-        "total_tool_steps": int(act.get("total_tool_steps", 0)),
-        "checkpoint_count": int(act.get("checkpoint_count", 0)),
-        "latest_context_tokens": int(act.get("latest_context_tokens", 0)),
-        "latest_checkpoint_step": int(act.get("latest_checkpoint_step", -1)),
-        "last_user_digest": str(act.get("last_user_digest") or ""),
-        "seen_user_step_keys": list(act.get("seen_user_step_keys") or []),
-        "latest_user_step": int(act.get("latest_user_step", -1)),
-        "unindexed_user_input": bool(act.get("unindexed_user_input")),
-        "pending_cards": list(act.get("pending_cards") or []),
-        "pending_card_session": act.get("pending_card_session", ""),
-        "file_id": str(act.get("file_id") or ""),
-        "mtime_ns": int(act.get("mtime_ns", 0)),
-        "ctime_ns": int(act.get("ctime_ns", 0)),
-        "boundary_digest": str(act.get("boundary_digest") or ""),
-    }
-
-
-def save_phase_anchor_state(state_dir: Path, sid: str, state: dict[str, Any]) -> None:
-    if not sid:
-        return
-    try:
-        with phase_anchor_lock(state_dir, sid):
-            payload_state = {
-                "session_id": sid,
-                "last_checkpoint_step": int(state.get("last_checkpoint_step", -1)),
-                "compaction_count": int(state.get("compaction_count", 0)),
-                "anchors_injected": bool(state.get("anchors_injected", False)),
-                "saturation_advisory_emitted": bool(state.get("saturation_advisory_emitted", False)),
-                "last_health_advisory_compaction": int(state.get("last_health_advisory_compaction", 0)),
-                "last_recorded_prompt_digest": str(state.get("last_recorded_prompt_digest") or ""),
-                "last_recorded_turn_key": str(state.get("last_recorded_turn_key") or ""),
-                "cursor": state.get("cursor"),
-            }
-
-            def encode(data: dict[str, Any]) -> bytes:
-                return core.sanitize_surrogates(
-                    json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-                ).encode("utf-8")
-
-            raw = encode(payload_state)
-            cursor = payload_state["cursor"]
-            if len(raw) > _PHASE_STATE_BYTES and isinstance(cursor, dict):
-                # 先缩短去重历史，避免长会话反复全量扫描并丢失跨调用待答卡。
-                recent = cursor.get("seen_user_step_keys")
-                while len(raw) > _PHASE_STATE_BYTES and isinstance(recent, list) and recent:
-                    recent = recent[(len(recent) + 1) // 2:]
-                    payload_state["cursor"] = {**cursor, "seen_user_step_keys": recent}
-                    raw = encode(payload_state)
-            if len(raw) > _PHASE_STATE_BYTES:
-                raw = encode({**payload_state, "cursor": None})
-            if len(raw) <= _PHASE_STATE_BYTES:
-                core.atomic_write_bytes(
-                    _phase_anchor_file(state_dir, sid),
-                    raw,
-                    reject_hardlink=True,
-                    dir_mode=0o700,
-                )
-    except (TimeoutError, OSError, ValueError, RecursionError):
-        pass
-
-
-def _resolve_last_recorded_digest(state_dir: Path, sid: str, st: dict[str, Any]) -> str:
+def _resolve_last_recorded_digest(
+    state_dir: Path, sid: str, st: dict[str, Any], *, _status: dict[str, Any] | None = None
+) -> str:
     prev_digest = str(st.get("last_recorded_prompt_digest") or "")
     if prev_digest or not sid or not transcript.valid_session_id(sid):
         return prev_digest
-    uw_target = core.strip_win_extended_drive(_user_words_file(state_dir, sid)).expanduser().absolute()
-    if core.is_safe_local_path(uw_target) and core.win_fs_path(uw_target).is_file():
-        last_disk = _read_last_recorded_user_word(uw_target)
-        if last_disk is None:
-            ex_words = load_recorded_user_words(state_dir, sid)
-            last_disk = ex_words[-1].get("content", "") if ex_words else ""
-        if last_disk:
-            return hashlib.sha256(
-                mask_sensitive_user_text(last_disk).encode("utf-8", errors="replace")
-            ).hexdigest()
+    ex_words = load_recorded_user_words(state_dir, sid, _status=_status)
+    if ex_words and (last_disk := str(ex_words[-1].get("content") or "")):
+        return hashlib.sha256(mask_sensitive_user_text(last_disk).encode("utf-8", errors="replace")).hexdigest()
     return ""
 
 
-def handle_post_tool_use(payload: dict[str, Any], *, client: str, state_dir: Path) -> dict[str, Any]:
-    """处理 PostToolUse 提问卡（ask_question 等）用户答复，完整记录全部多题答案与备注并静默返回 {}。"""
-    del client
-    if transcript.is_subagent_payload(payload):
+def handle_post_tool_use(
+    payload: dict[str, Any], *, client: str, state_dir: Path, plugin_root: Path | None = None
+) -> dict[str, Any]:
+    """处理 PostToolUse 提问卡用户答复，在统一外层会话锁内完整记录全部多题答案与备注并静默返回 {}。"""
+    sub_st: dict[str, Any] = {}
+    cwd = _resolve_cwd(payload, plugin_root=plugin_root, _status=sub_st)
+    if (
+        cwd is None
+        or sub_st.get("read_failed")
+        or transcript.is_subagent_payload(payload, client=client, workspace=cwd, _status=sub_st)
+        or sub_st.get("read_failed")
+    ):
         return {}
     sid = _extract_session_id(payload)
     if not sid or not transcript.valid_session_id(sid):
@@ -1679,10 +1494,66 @@ def handle_post_tool_use(payload: dict[str, Any], *, client: str, state_dir: Pat
     call_id = transcript._card_call_id(payload, tool_call if isinstance(tool_call, dict) else {})
     if call_id is None:
         return {}
-    turn_key = hashlib.sha256(f"card:{call_id}".encode("utf-8")).hexdigest() if call_id else ""
+    turn_key = hashlib.sha256(f"card:{call_id}".encode("utf-8", "surrogatepass")).hexdigest() if call_id else ""
     with contextlib.suppress(TimeoutError, OSError, ValueError):
-        append_user_prompt(state_dir, sid, formatted, turn_key=turn_key)
+        with phase_anchor_lock(state_dir, sid):
+            _st, state_ok = _load_phase_anchor_state_with_status(state_dir, sid)
+            if not state_ok:
+                return {}
+            append_user_prompt(state_dir, sid, formatted, turn_key=turn_key)
     return {}
+
+
+def _is_unadvanced_cursor(cursor: dict[str, Any] | None) -> bool:
+    return not cursor or (int(cursor.get("scan_offset", 0)) <= 0 and int(cursor.get("user_turn_count", 0)) == 0)
+
+
+def _is_lossless_cursor_rollover(
+    prev_cursor: dict[str, Any] | None, act: dict[str, Any], prev_cp: int
+) -> bool:
+    if not isinstance(prev_cursor, dict):
+        return False
+    if not (
+        int(act.get("user_turn_count", 0)) >= int(prev_cursor.get("user_turn_count", 0))
+        and int(act.get("checkpoint_count", 0)) >= int(prev_cursor.get("checkpoint_count", 0))
+        and int(act.get("latest_checkpoint_step", -1)) >= prev_cp
+    ):
+        return False
+    prev_chain = str(prev_cursor.get("chain_digest") or "")
+    if prev_chain and int(prev_cursor.get("scan_offset", 0)) > 0:
+        return bool(act.get("prefix_chain_matched"))
+    prev_seen = list(prev_cursor.get("seen_user_step_keys") or [])
+    act_seen = list(act.get("seen_user_step_keys") or [])
+    if not prev_seen or len(prev_seen) > len(act_seen):
+        return False
+    n = len(prev_seen)
+    return any(act_seen[i : i + n] == prev_seen for i in range(len(act_seen) - n + 1))
+
+
+def _event_matches_saved(saved: dict[str, Any], event: tuple[str, str, bool]) -> bool:
+    text, key, is_card = event
+    masked = mask_sensitive_user_text(text)
+    sk, ek = str(saved.get("turn_key") or ""), str(key or "")
+    if is_card:
+        return sk == ek and saved["content"] == masked
+    if saved["content"] != masked:
+        return False
+    return not (sk and ek and sk != ek and (sk.startswith("step:") == ek.startswith("step:")))
+
+
+def _strip_recorded_event_prefix(
+    state_dir: Path, sid: str, events: list[tuple[str, str, bool]], *, _status: dict[str, Any] | None = None
+) -> None:
+    """剔除已记录原话尾部与待追加事件前缀的最大重叠序列；保留匹配到 fallback 记录的事件以便原位升级清除标记。"""
+    saved_list = load_recorded_user_words(state_dir, sid, _status=_status)
+    if _status and _status.get("read_failed"):
+        return
+    max_k = min(len(saved_list), len(events))
+    for k in range(max_k, 0, -1):
+        tail_saved = saved_list[len(saved_list) - k :]
+        if all(_event_matches_saved(s, e) for s, e in zip(tail_saved, events[:k])):
+            events[:k] = [e for s, e in zip(tail_saved, events[:k]) if s.get("fallback") is True]
+            return
 
 
 def handle_prompt_submit(
@@ -1692,8 +1563,16 @@ def handle_prompt_submit(
     state_dir: Path,
     plugin_root: Path | None = None,
 ) -> dict[str, Any]:
-    """记录真实用户输入（防后台异步唤醒旧 lastUserInput 穿透），按需执行首次课题基准注入或新 CHECKPOINT 恢复。"""
-    if transcript.is_subagent_payload(payload):
+    """记录真实用户输入（防后台异步唤醒重复记录旧 `lastUserInput`），按需执行首次课题基准注入或新 CHECKPOINT 恢复。"""
+    sub_st: dict[str, Any] = {}
+    sub_tp: list[tuple[Path, os.stat_result]] = []
+    cwd = _resolve_cwd(payload, plugin_root=plugin_root, _status=sub_st)
+    if (
+        cwd is None
+        or sub_st.get("read_failed")
+        or transcript.is_subagent_payload(payload, client=client, workspace=cwd, _status=sub_st, _resolved_tp=sub_tp)
+        or sub_st.get("read_failed")
+    ):
         return {}
     sid = _extract_session_id(payload)
     if not sid:
@@ -1708,80 +1587,99 @@ def handle_prompt_submit(
             inv_num = 1
 
     is_agy_followup = client == "antigravity" and inv_num != 0
-    cwd = _resolve_cwd(payload, plugin_root=plugin_root)
-    tp_path = transcript.resolve_payload_transcript_path(payload, client=client, workspace=cwd)
+    tp_path, tp_stat = sub_tp[0] if sub_tp else (None, None)
     tp_verified = tp_path is not None
 
     try:
         with phase_anchor_lock(state_dir, sid):
-            st = load_phase_anchor_state(state_dir, sid)
+            st, state_ok = _load_phase_anchor_state_with_status(state_dir, sid)
+            if not state_ok:
+                return {}
+            uw_st: dict[str, Any] = {}
             prompt_digest_updated = False
-            events: list[tuple[str, str, bool]] = []
+            tx_events: list[tuple[str, str, bool]] = []
             prev_cursor = st.get("cursor") if isinstance(st.get("cursor"), dict) else None
             cursor_migrated = isinstance(prev_cursor, dict) and not all(
-                k in prev_cursor for k in ("total_tool_steps", "checkpoint_count", "latest_context_tokens")
+                k in prev_cursor
+                for k in ("total_tool_steps", "checkpoint_count", "latest_context_tokens", "chain_digest")
             )
             prev_offset = int(prev_cursor.get("scan_offset", 0)) if prev_cursor else 0
             prev_turn = int(prev_cursor.get("user_turn_count", 0)) if prev_cursor else 0
             truncated = False
 
-            if tp_verified and tp_path is not None:
+            if tp_path is not None:
                 act = transcript.inspect_turn_activity(
-                    tp_path, sid, prev_cursor=prev_cursor, _path_verified=True,
-                    new_user_events=events if client == "antigravity" else None,
+                    tp_path, sid, prev_cursor=prev_cursor, _path_verified=True, _expected_stat=tp_stat,
+                    _verify_content=True, new_user_events=tx_events if client == "antigravity" else None,
                 )
-                if act.get("cursor_reset"):
-                    truncated = True
-                    st["last_checkpoint_step"] = -1
-                st["cursor"] = _cursor_snapshot(act)
-                if events and not prev_cursor and st.get("last_recorded_prompt_digest"):
-                    # 转录晚于钩子载荷落盘时，仅跳过逐条一致的已记录前缀。
-                    matched = 0
-                    for saved, (text, key, _) in zip(load_recorded_user_words(state_dir, sid), events):
-                        if saved.get("turn_key", key) != key or saved["content"] != mask_sensitive_user_text(text):
-                            break
-                        matched += 1
-                    del events[:matched]
+                if not act.get("read_failed"):
+                    if act.get("cursor_reset"):
+                        truncated = True
+                        if not _is_lossless_cursor_rollover(
+                            prev_cursor, act, int(st.get("last_checkpoint_step", -1))
+                        ):
+                            st["last_checkpoint_step"] = -1
+                    st["cursor"] = _cursor_snapshot(act)
+                    if (
+                        tx_events
+                        and not act.get("prefix_chain_matched")
+                        and (bool(act.get("cursor_reset")) or _is_unadvanced_cursor(prev_cursor))
+                        and _resolve_last_recorded_digest(state_dir, sid, st, _status=uw_st)
+                    ):
+                        _strip_recorded_event_prefix(state_dir, sid, tx_events, _status=uw_st)
+                    if uw_st.get("read_failed"):
+                        return {}
             else:
                 act = {
-                    "user_turn_count": 0,
-                    "substantive_user_turns": 0,
-                    "turn_tool_steps": 0,
-                    "total_tool_steps": 0,
-                    "checkpoint_count": 0,
-                    "latest_context_tokens": 0,
-                    "latest_checkpoint_step": -1,
-                    "file_size": 0,
-                    "scan_offset": 0,
-                    "last_user_digest": "",
+                    "user_turn_count": 0, "substantive_user_turns": 0, "turn_tool_steps": 0, "total_tool_steps": 0,
+                    "checkpoint_count": 0, "latest_context_tokens": 0, "latest_checkpoint_step": -1,
+                    "file_size": 0, "scan_offset": 0, "last_user_digest": "",
                 }
 
-            # 带步号的转录只认新增 USER_INPUT 和答卡。旧版无步号转录仅首轮兼容显式提交。
+            if tp_verified and bool(act.get("read_failed")):
+                return {}
+
+            events: list[tuple[str, str, bool, bool]] = [(t, k, is_c, False) for t, k, is_c in tx_events]
             submitted = ""
+            async_wakeup = _is_async_wakeup(payload)
             named_event = payload.get("hook_event_name") or payload.get("hookEventName") or payload.get("event")
-            fallback = (not tp_verified and (not named_event or _is_initial_prompt_submission_event(payload))) or (
-                inv_num == 0 and act.get("unindexed_user_input") and act["latest_user_step"] < 0
+            fallback = (not async_wakeup) and bool(
+                (not tp_verified and (not named_event or _is_initial_prompt_submission_event(payload)))
+                or (
+                    inv_num == 0
+                    and not act.get("read_failed")
+                    and act.get("unindexed_user_input")
+                    and act["latest_user_step"] < 0
+                )
             )
-            if client != "antigravity" or fallback:
+            if (client != "antigravity" and not async_wakeup) or fallback:
                 candidate = transcript.submitted_user_text(payload)
                 if candidate:
-                    events.append((candidate, transcript.user_turn_key(payload), False))
-            for text, turn_key, is_card in events:
+                    events.append((candidate, transcript.user_turn_key(payload), False, bool(client == "antigravity" and fallback)))
+
+            pending_prompts: list[tuple[str, str, bool]] = []
+            for text, turn_key, is_card, is_fb in events:
                 masked = mask_sensitive_user_text(text)
                 if not masked or not transcript.valid_session_id(sid):
                     continue
                 digest = hashlib.sha256(masked.encode("utf-8", errors="replace")).hexdigest()
                 prev_key = st.get("last_recorded_turn_key")
-                if client == "antigravity" and fallback and not is_card:
-                    prev_digest = _resolve_last_recorded_digest(state_dir, sid, st)
+                if client == "antigravity" and is_fb and not is_card:
+                    prev_digest = _resolve_last_recorded_digest(state_dir, sid, st, _status=uw_st)
+                    if uw_st.get("read_failed"):
+                        return {}
                     if prev_digest == digest and not (turn_key and prev_key and turn_key != prev_key):
                         continue
-                    if is_agy_followup and any(
-                        item["content"] == masked and (not turn_key or item.get("turn_key") == turn_key)
-                        for item in load_recorded_user_words(state_dir, sid)
-                    ):
-                        continue
-                append_user_prompt(state_dir, sid, masked, turn_key=turn_key)
+                    if is_agy_followup:
+                        rec_words = load_recorded_user_words(state_dir, sid, _status=uw_st)
+                        if uw_st.get("read_failed"):
+                            return {}
+                        if any(
+                            item["content"] == masked and (not turn_key or item.get("turn_key") == turn_key)
+                            for item in [*rec_words, *({"content": m, "turn_key": tk} for m, tk, _ in pending_prompts)]
+                        ):
+                            continue
+                pending_prompts.append((masked, turn_key, is_fb))
                 if not is_card:
                     if client != "antigravity" or (not tp_verified and not is_agy_followup):
                         submitted = masked
@@ -1790,96 +1688,123 @@ def handle_prompt_submit(
                         st["last_recorded_turn_key"] = turn_key
                         prompt_digest_updated = True
 
-            # 1. Antigravity 新压缩 CHECKPOINT：恢复置顶告警 + 四节结构化锚点 + 用户原话
-            if client == "antigravity" and tp_verified:
+            cursor_changed = tp_verified and client == "antigravity" and st["cursor"] != prev_cursor
+
+            if client == "antigravity" and tp_verified and not act.get("read_failed"):
                 latest_cp = int(act.get("latest_checkpoint_step", -1))
                 if latest_cp > int(st.get("last_checkpoint_step", -1)):
+                    included: set[str] = set()
+                    cur_alert_keys: list[str] = []
+                    rec_meta: dict[str, Any] = {}
+                    ctx = build_recovery_context(
+                        cwd, payload, client=client, state_dir=state_dir, max_total_chars=7600,
+                        _activity=act, _state=st, _suppress_health=True, _submitted=submitted,
+                        _included=included, _alert_keys=cur_alert_keys, _meta=rec_meta,
+                        _pending_prompts=pending_prompts, _transcript_path=tp_path, _expected_stat=tp_stat,
+                    )
+                    if bool(rec_meta.get("read_failed")):
+                        return {}
+                    if bool(rec_meta.get("budget_starved")) and not ctx:
+                        _commit_session_turn(
+                            state_dir, sid, pending_prompts, st,
+                            need_state_save=bool(prompt_digest_updated or cursor_changed),
+                        )
+                        return {}
                     st["compaction_count"] = max(
                         int(st.get("compaction_count", 0)) + 1,
                         int(act.get("checkpoint_count", 0)),
-                    )
-                    included: set[str] = set()
-                    ctx = build_recovery_context(
-                        cwd,
-                        payload,
-                        client=client,
-                        state_dir=state_dir,
-                        max_total_chars=7600,
-                        _activity=act,
-                        _suppress_health=True,
-                        _submitted=submitted,
-                        _included=included,
                     )
                     health_md = _build_agy_user_markdown_health(state_dir, act, st)
                     st["last_checkpoint_step"] = latest_cp
                     if "anchors" in included:
                         st["anchors_injected"] = True
-                    save_phase_anchor_state(state_dir, sid, st)
+                    st["alerted_receipt_keys"] = _normalize_alerted_keys(cur_alert_keys)
+                    if not _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=True):
+                        return {}
                     return _agy_inject(ctx, user_markdown=health_md)
 
-            cursor_changed = tp_verified and client == "antigravity" and st["cursor"] != prev_cursor
             if is_agy_followup:
-                if prompt_digest_updated or cursor_changed:
-                    save_phase_anchor_state(state_dir, sid, st)
+                _commit_session_turn(
+                    state_dir, sid, pending_prompts, st,
+                    need_state_save=bool(prompt_digest_updated or cursor_changed),
+                )
                 return {}
 
-            # 2. 首次注入课题基准声明（若存在污染/否决回执同样置顶告警）
-            receipt_objs, _orphans = load_recent_receipt_objects(cwd, max_items=8)
-            top_alert = build_top_receipt_alert(receipt_objs, max_chars=900)
+            receipt_objs, _orphans = load_recent_receipt_objects(
+                cwd, _extract_explicit_receipts(payload), max_items=64,
+            )
+            seen_keys = set(st.get("alerted_receipt_keys") or ())
+            cur_keys: list[str] = []
+            top_alert = build_top_receipt_alert(
+                receipt_objs, max_chars=900, _alert_keys=cur_keys, _exclude_keys=seen_keys,
+            )
             anchors = load_project_anchors(cwd)
-            if (anchors or top_alert) and not st.get("anchors_injected"):
-                st["anchors_injected"] = bool(anchors)
-                first_ctx = "\n\n".join(b for b in (top_alert, anchors) if b)
+            need_anchors = bool(anchors) and not st.get("anchors_injected")
+            need_alert = bool(top_alert) and bool(cur_keys) and any(k not in seen_keys for k in cur_keys)
+            if need_anchors or need_alert:
+                if need_anchors:
+                    st["anchors_injected"] = True
+                if need_alert:
+                    st["alerted_receipt_keys"] = _normalize_alerted_keys(st.get("alerted_receipt_keys"), cur_keys)
                 if client == "antigravity":
                     health_md = _build_agy_user_markdown_health(state_dir, act, st)
-                    save_phase_anchor_state(state_dir, sid, st)
-                    return _agy_inject(first_ctx, user_markdown=health_md)
-                saturation_note = ""
-                if not st.get("saturation_advisory_emitted", False):
-                    saturation_note = _build_session_health_advisory(
-                        state_dir,
-                        sid,
-                        act,
-                        include_compactions=False,
-                        compaction_count=int(st.get("compaction_count", 0)),
+                    if not _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=True):
+                        return {}
+                    first_ctx = "\n\n".join(
+                        b for b, ok in ((top_alert, need_alert), (anchors, need_anchors)) if ok and b
                     )
-                injected_text = first_ctx
-                if saturation_note:
+                    return _agy_inject(first_ctx, user_markdown=health_md)
+                sat_hits: set[str] = set()
+                saturation_note = _build_session_health_advisory(
+                    state_dir, sid, act, include_compactions=False,
+                    compaction_count=int(st.get("compaction_count", 0)), st=st, _hits=sat_hits,
+                )
+                if "health_saturation" in sat_hits:
                     st["saturation_advisory_emitted"] = True
-                    injected_text = f"{first_ctx}\n\n{saturation_note}"
-                save_phase_anchor_state(state_dir, sid, st)
+                if not _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=True):
+                    return {}
+                first_ctx = "\n\n".join(
+                    b for b, ok in ((top_alert, need_alert), (anchors, need_anchors)) if ok and b
+                )
+                if not first_ctx:
+                    return {}
+                injected_text = f"{first_ctx}\n\n{saturation_note}" if saturation_note else first_ctx
                 return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": injected_text}}
 
-            # 3. 长会话健康提醒
             if client == "antigravity":
                 health_md = _build_agy_user_markdown_health(state_dir, act, st)
                 if health_md:
-                    save_phase_anchor_state(state_dir, sid, st)
+                    if not _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=True):
+                        return {}
                     return _agy_inject("", user_markdown=health_md)
-            elif not st.get("saturation_advisory_emitted", False):
+            else:
+                sat_hits = set()
                 saturation_note = _build_session_health_advisory(
-                    state_dir,
-                    sid,
-                    act,
-                    include_compactions=False,
-                    compaction_count=int(st.get("compaction_count", 0)),
+                    state_dir, sid, act, include_compactions=False,
+                    compaction_count=int(st.get("compaction_count", 0)), st=st, _hits=sat_hits,
                 )
-                if saturation_note:
+                if saturation_note and "health_saturation" in sat_hits:
                     st["saturation_advisory_emitted"] = True
-                    save_phase_anchor_state(state_dir, sid, st)
+                    if not _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=True):
+                        return {}
                     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": saturation_note}}
 
-            if prompt_digest_updated or cursor_changed or (
-                tp_verified
-                and (
-                    truncated
-                    or cursor_migrated
-                    or act["user_turn_count"] != prev_turn
-                    or int(act["scan_offset"]) - prev_offset >= _CURSOR_PERSIST_STRIDE
+            need_save = bool(
+                prompt_digest_updated
+                or cursor_changed
+                or (
+                    tp_verified
+                    and not act.get("read_failed")
+                    and (
+                        truncated
+                        or cursor_migrated
+                        or act["user_turn_count"] != prev_turn
+                        or int(act["scan_offset"]) - prev_offset >= _CURSOR_PERSIST_STRIDE
+                    )
                 )
-            ):
-                save_phase_anchor_state(state_dir, sid, st)
-    except (TimeoutError, OSError):
+            )
+            _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=need_save)
+    except (TimeoutError, OSError, ValueError):
         return {}
 
     return {}
@@ -1894,10 +1819,17 @@ def handle_session_start(
     force_recovery: bool = False,
     plugin_root: Path | None = None,
 ) -> dict[str, Any]:
-    """SessionStart / SessionRestoreAfterCompaction：置顶污染与否决告警，恢复四节结构化课题基准与用户原话。"""
-    if transcript.is_subagent_payload(payload):
+    """SessionStart 与 SessionRestoreAfterCompaction：置顶有损压缩与审查否决告警，恢复四节结构化课题基准与用户原话。"""
+    sub_st: dict[str, Any] = {}
+    sub_tp: list[tuple[Path, os.stat_result]] = []
+    cwd = _resolve_cwd(payload, plugin_root=plugin_root, _status=sub_st)
+    if (
+        cwd is None
+        or sub_st.get("read_failed")
+        or transcript.is_subagent_payload(payload, client=client, workspace=cwd, _status=sub_st, _resolved_tp=sub_tp)
+        or sub_st.get("read_failed")
+    ):
         return {}
-    cwd = _resolve_cwd(payload, plugin_root=plugin_root)
     source = str(payload.get("source") or "").casefold()
     is_compaction = (
         force_recovery
@@ -1912,58 +1844,185 @@ def handle_session_start(
 
     sid = _extract_session_id(payload)
     agy_health_md = ""
-    if sid:
-        with contextlib.suppress(TimeoutError, OSError, ValueError):
-            with phase_anchor_lock(state_dir, sid):
-                st = load_phase_anchor_state(state_dir, sid)
-                if is_compaction:
-                    st["compaction_count"] = int(st.get("compaction_count", 0)) + 1
-                if client == "antigravity" and is_recovery:
-                    act = _resolve_session_activity(payload, state_dir)
-                    agy_health_md = _build_agy_user_markdown_health(state_dir, act, st)
-                save_phase_anchor_state(state_dir, sid, st)
+    ctx = ""
+    with contextlib.ExitStack() as stack:
+        lock_held = False
+        if sid:
+            try:
+                stack.enter_context(phase_anchor_lock(state_dir, sid))
+                lock_held = True
+            except (TimeoutError, OSError, ValueError):
+                pass
 
-    included: set[str] = set()
-    if is_recovery:
-        ctx = build_recovery_context(
-            cwd,
-            payload,
-            client=client,
-            state_dir=state_dir,
-            max_total_chars=budget,
-            _submitted="",
-            _included=included,
-        )
-    else:
-        payload_receipts = payload.get("recent_subagent_receipts") or payload.get("recentSubagentReceipts")
-        explicit_rcpts = [r for r in payload_receipts if isinstance(r, dict)] if isinstance(payload_receipts, list) else None
-        receipt_objs, _orphans = load_recent_receipt_objects(cwd, explicit_rcpts, max_items=8)
-        top_alert = build_top_receipt_alert(receipt_objs, max_chars=min(budget, 900, max(240, budget * 2 // 5)))
-        anchor_room = max(0, budget - (len(top_alert) + 2 if top_alert else 0))
-        anchors = load_project_anchors(cwd, max_bytes=min(DEFAULT_ANCHOR_BUDGET, anchor_room))
-        ctx = "\n\n".join(b for b in (top_alert, anchors) if b)
-        if anchors:
-            included.add("anchors")
+        if sid and lock_held:
+            st, state_ok = _load_phase_anchor_state_with_status(state_dir, sid)
+        else:
+            st, state_ok = ({}, not bool(sid))
+        can_persist = bool(sid) and lock_held and state_ok
+        if sid and not can_persist:
+            return {}
+        act: dict[str, Any] | None = None
+        dirty = False
+        orig_compactions = int(st.get("compaction_count", 0))
+        orig_sat = bool(st.get("saturation_advisory_emitted", False))
+        orig_adv_cp = int(st.get("last_health_advisory_compaction", 0))
+        prev_cp = int(st.get("last_checkpoint_step", -1))
+        latest_cp = -1
+        tp_verified = False
+        tp_path: Any = sub_tp[0][0] if (is_recovery and sub_tp) else (None if is_recovery else _UNSET)
+        tp_stat: os.stat_result | None = sub_tp[0][1] if (is_recovery and sub_tp) else None
+        pending_prompts: list[tuple[str, str, bool]] = []
+
+        if can_persist:
+            if client == "antigravity" and is_recovery:
+                tp_verified = tp_path is not None
+                new_events: list[tuple[str, str, bool]] = []
+                prev_cursor = st.get("cursor") if isinstance(st.get("cursor"), dict) else None
+                act = (
+                    transcript.inspect_turn_activity(
+                        tp_path, sid, prev_cursor=prev_cursor, _path_verified=True,
+                        _expected_stat=tp_stat, _verify_content=True, new_user_events=new_events,
+                    )
+                    if tp_path is not None
+                    else {}
+                )
+                if tp_verified and act.get("read_failed"):
+                    return {}
+                elif tp_verified:
+                    if act.get("cursor_reset"):
+                        if not _is_lossless_cursor_rollover(prev_cursor, act, prev_cp):
+                            st["last_checkpoint_step"] = -1
+                            prev_cp = -1
+                        dirty = True
+                    uw_st: dict[str, Any] = {}
+                    if (
+                        new_events
+                        and not act.get("prefix_chain_matched")
+                        and (bool(act.get("cursor_reset")) or _is_unadvanced_cursor(prev_cursor))
+                        and _resolve_last_recorded_digest(state_dir, sid, st, _status=uw_st)
+                    ):
+                        _strip_recorded_event_prefix(state_dir, sid, new_events, _status=uw_st)
+                    if uw_st.get("read_failed"):
+                        return {}
+                    if new_events and transcript.valid_session_id(sid):
+                        for text, turn_key, is_card in new_events:
+                            masked = mask_sensitive_user_text(text)
+                            if not masked:
+                                continue
+                            digest = hashlib.sha256(masked.encode("utf-8", errors="replace")).hexdigest()
+                            prev_key = st.get("last_recorded_turn_key")
+                            pending_prompts.append((masked, turn_key, False))
+                            if not is_card and (digest != st.get("last_recorded_prompt_digest") or turn_key != prev_key):
+                                st["last_recorded_prompt_digest"] = digest
+                                st["last_recorded_turn_key"] = turn_key
+                                dirty = True
+                    snap = _cursor_snapshot(act)
+                    if st.get("cursor") != snap:
+                        st["cursor"] = snap
+                        dirty = True
+                    latest_cp = int(act.get("latest_checkpoint_step", -1))
+                if tp_verified and not act.get("read_failed") and latest_cp >= 0 and latest_cp <= prev_cp:
+                    synced_cp = max(orig_compactions, int(act.get("checkpoint_count", 0)))
+                    if synced_cp != orig_compactions:
+                        st["compaction_count"] = synced_cp
+                        dirty = True
+                    if is_compaction and not force_recovery and source != "resume":
+                        _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=dirty)
+                        return {}
+                elif is_compaction and not (tp_verified and act.get("read_failed")):
+                    st["compaction_count"] = max(orig_compactions + 1, int(act.get("checkpoint_count", 0)))
+            elif is_compaction:
+                st["compaction_count"] = orig_compactions + 1
+
+        included: set[str] = set()
+        cur_alert_keys: list[str] = []
+        rec_read_failed = False
+        if is_recovery:
+            rec_meta: dict[str, Any] = {}
+            ctx = build_recovery_context(
+                cwd, payload, client=client, state_dir=state_dir, max_total_chars=budget,
+                _activity=act, _state=st if can_persist else None, _submitted="",
+                _included=included, _alert_keys=cur_alert_keys, _meta=rec_meta,
+                _pending_prompts=pending_prompts, _transcript_path=tp_path,
+                _expected_stat=tp_stat, _verify_content=True,
+            )
+            rec_read_failed = bool(rec_meta.get("read_failed"))
+            if rec_read_failed or bool(act and act.get("read_failed")):
+                return {}
+            if bool(rec_meta.get("budget_starved")) and not ctx:
+                if can_persist:
+                    st["compaction_count"] = orig_compactions
+                    st["saturation_advisory_emitted"] = orig_sat
+                    st["last_health_advisory_compaction"] = orig_adv_cp
+                    _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=dirty)
+                return {}
+            if can_persist:
+                if int(st.get("compaction_count", 0)) != orig_compactions:
+                    dirty = True
+                if client == "antigravity" and act is not None and not act.get("read_failed"):
+                    if latest_cp > prev_cp:
+                        st["last_checkpoint_step"] = latest_cp
+                        dirty = True
+                    prev_adv = int(st.get("last_health_advisory_compaction", 0))
+                    prev_sat = bool(st.get("saturation_advisory_emitted", False))
+                    agy_health_md = _build_agy_user_markdown_health(state_dir, act, st)
+                    if (
+                        int(st.get("last_health_advisory_compaction", 0)) != prev_adv
+                        or bool(st.get("saturation_advisory_emitted", False)) != prev_sat
+                    ):
+                        dirty = True
+        else:
+            receipt_objs, _orphans = load_recent_receipt_objects(
+                cwd, _extract_explicit_receipts(payload), max_items=64,
+            )
+            seen_keys = set(st.get("alerted_receipt_keys") or ()) if can_persist else set()
+            top_alert = build_top_receipt_alert(
+                receipt_objs, max_chars=min(budget, 900, max(240, budget * 2 // 5)),
+                _alert_keys=cur_alert_keys, _exclude_keys=seen_keys,
+            )
+            anchor_room = max(0, budget - (len(top_alert) + 2 if top_alert else 0))
+            anchors = (
+                ""
+                if (can_persist and st.get("anchors_injected"))
+                else load_project_anchors(cwd, max_bytes=min(DEFAULT_ANCHOR_BUDGET, anchor_room))
+            )
+            ctx = "\n\n".join(b for b in (top_alert, anchors) if b)
+            if top_alert:
+                included.add("alert")
+            if anchors:
+                included.add("anchors")
+
+        if can_persist:
+            if "anchors" in included and not st.get("anchors_injected"):
+                st["anchors_injected"] = True
+                dirty = True
+            if "health_saturation" in included and not st.get("saturation_advisory_emitted"):
+                st["saturation_advisory_emitted"] = True
+                dirty = True
+            if "health_compaction" in included:
+                eff_cp = max(
+                    int(st.get("compaction_count", 0)),
+                    int(act.get("checkpoint_count", 0)) if isinstance(act, dict) else 0,
+                )
+                if eff_cp > int(st.get("last_health_advisory_compaction", 0)):
+                    st["last_health_advisory_compaction"] = eff_cp
+                    dirty = True
+            if is_recovery:
+                if not rec_read_failed:
+                    target_keys = _normalize_alerted_keys(cur_alert_keys)
+                    if st.get("alerted_receipt_keys") != target_keys:
+                        st["alerted_receipt_keys"] = target_keys
+                        dirty = True
+            elif cur_alert_keys:
+                merged_keys = _normalize_alerted_keys(st.get("alerted_receipt_keys"), cur_alert_keys)
+                if st.get("alerted_receipt_keys") != merged_keys:
+                    st["alerted_receipt_keys"] = merged_keys
+                    dirty = True
+            if not _commit_session_turn(state_dir, sid, pending_prompts, st, need_state_save=dirty):
+                return {}
 
     if not ctx and not agy_health_md:
         return {}
-
-    has_anchors_in_ctx = "anchors" in included
-    has_health_in_ctx = "health" in included
-    if (has_anchors_in_ctx or has_health_in_ctx) and sid:
-        with contextlib.suppress(TimeoutError, OSError, ValueError):
-            with phase_anchor_lock(state_dir, sid):
-                st = load_phase_anchor_state(state_dir, sid)
-                dirty = False
-                if has_anchors_in_ctx and not st.get("anchors_injected"):
-                    st["anchors_injected"] = True
-                    dirty = True
-                if has_health_in_ctx and not st.get("saturation_advisory_emitted"):
-                    st["saturation_advisory_emitted"] = True
-                    dirty = True
-                if dirty:
-                    save_phase_anchor_state(state_dir, sid, st)
-
     if client == "antigravity":
         return _agy_inject(ctx, user_markdown=agy_health_md)
     return {"hookSpecificOutput": {"hookEventName": hook_event, "additionalContext": ctx}}

@@ -5,32 +5,15 @@
 候选模块可声明 EQUIVALENCE_CONSOLIDATED_MAP = {"T.test_table": ["T.test_a", "T.test_b"]}。
 也可逐项写成 {"T.test_a": "T.test_table"}。名称限同一模块，类内声明可省略类名。
 """
-import argparse
-import ast
-import base64
-import cmath
+import argparse, ast, base64, builtins, cmath, hashlib, importlib, importlib.machinery
+import inspect, io, json, math, operator, os, re, shutil, stat, subprocess, sys, tarfile, tempfile, time, unittest
 from collections import ChainMap, Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, chdir, contextmanager
 from functools import partial, wraps
-import hashlib
-import importlib
-import inspect
-import io
 from itertools import combinations, count, pairwise
-import json
-import math
-import os
 from pathlib import Path
-import re
-import shutil
-import stat
-import subprocess
-import sys
-import tarfile
-import tempfile
 from textwrap import indent
-import time
-import unittest
 from unittest import mock
 
 SPECS = "tests/fixtures/mutation/mutation_specs.json"
@@ -47,7 +30,7 @@ def _snapshot(source: str, dest: Path) -> None:
     if Path(source).is_dir():
         def ignore(parent, names):
             excluded = set(IGNORE(parent, names))
-            for name in set(names) - excluded:
+            for name in sorted(set(names) - excluded):
                 path = Path(parent, name)
                 if path == dest.parent or path.is_symlink() or path.is_junction():
                     excluded.add(name)
@@ -55,11 +38,9 @@ def _snapshot(source: str, dest: Path) -> None:
         shutil.copytree(Path(source).resolve(), dest, ignore=ignore)
     else:
         archive = dest.with_suffix(".tar")
-        subprocess.run(["git", "archive", "--format=tar", f"--output={archive}", source],
-                       check=True, capture_output=True, timeout=60)
+        subprocess.run(["git", "archive", "--format=tar", f"--output={archive}", source], check=True, capture_output=True, timeout=60)
         with tarfile.open(archive) as files:
-            if any(m.issym() or m.islnk() for m in files):
-                raise ValueError("archive_link")
+            if any(m.issym() or m.islnk() for m in files): raise ValueError("archive_link")
             files.extractall(dest, filter="data")
 
 
@@ -72,21 +53,14 @@ def _environment(root: Path) -> dict[str, str]:
         env["ELAN_HOME"] = str(elan)
         # 隔离 HOME 后优先命中固定版本的编译器，避免选中 elan 的硬链接代理。
         pinned = elan / "toolchains" / "leanprover--lean4---v4.36.0" / "bin"
-        if pinned.is_dir():
-            paths.insert(0, str(pinned))
+        if pinned.is_dir(): paths.insert(0, str(pinned))
     env["PATH"] = os.pathsep.join(paths)
-    dirs = dict(HOME="home", USERPROFILE="home", APPDATA="app", LOCALAPPDATA="local",
-                TMP="tmp", TEMP="tmp", TMPDIR="tmp", CAE_HISTORY_HOME="history",
-                UGUARD_HISTORY_STATE_DIR="history", UGUARD_AXIOM_STATE_DIR="axiom",
-                UGUARD_RECEIPT_STATE_DIR="receipt")
-    for k in ("CONFIG_HOME", "CACHE_HOME", "DATA_HOME", "STATE_HOME", "RUNTIME_DIR", "CONFIG_DIRS", "DATA_DIRS"):
-        dirs["XDG_" + k] = k.lower()
+    dirs = dict(HOME="home", USERPROFILE="home", APPDATA="app", LOCALAPPDATA="local", TMP="tmp", TEMP="tmp", TMPDIR="tmp",
+                CAE_HISTORY_HOME="history", UGUARD_HISTORY_STATE_DIR="history", UGUARD_AXIOM_STATE_DIR="axiom", UGUARD_RECEIPT_STATE_DIR="receipt")
+    for key in ("CONFIG_HOME", "CACHE_HOME", "DATA_HOME", "STATE_HOME", "RUNTIME_DIR", "CONFIG_DIRS", "DATA_DIRS"): dirs["XDG_" + key] = key.lower()
     for k in os.environ:
-        if re.fullmatch(r"UGUARD_\w+_STATE_DIR", k):
-            dirs.setdefault(k, k)
-    for k, name in dirs.items():
-        (root / name).mkdir(mode=0o700, exist_ok=True)
-        env[k] = str(root / name)
+        if re.fullmatch(r"UGUARD_\w+_STATE_DIR", k): dirs.setdefault(k, k)
+    for k, name in dirs.items(): (root / name).mkdir(mode=0o700, exist_ok=True); env[k] = str(root / name)
     return dict(env, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONHASHSEED="0")
 
 
@@ -95,36 +69,130 @@ def _candidate_files(tests: Path):
     return (p for p in sorted(tests.rglob("*.py")) if p not in excluded and p.is_file())
 
 
+_TOL_KW = {"msg", "places", "delta", "rtol", "atol", "rel_tol", "abs_tol"}
+_CMP_OPS = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
+            ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Is: operator.is_, ast.IsNot: operator.is_not,
+            ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
+
+
+def _is_const_ast(node) -> bool:
+    if isinstance(node, ast.Constant): return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)): return all(map(_is_const_ast, node.elts))
+    if isinstance(node, ast.Dict): return all((k is None or _is_const_ast(k)) and _is_const_ast(v) for k, v in zip(node.keys, node.values))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)): return _is_const_ast(node.operand)
+    if isinstance(node, ast.BinOp): return _is_const_ast(node.left) and _is_const_ast(node.right)
+    return (all(map(_is_const_ast, node.values)) if isinstance(node, ast.BoolOp) else
+            (isinstance(node, ast.Compare) and _is_const_ast(node.left) and all(map(_is_const_ast, node.comparators))))
+
+
+_FRAME_REFS = {"locals", "vars", "dir", "eval", "exec", "super", "_getframe", "currentframe"}
+_FRAME_NAMES = _FRAME_REFS | {"inspect", "sys", "f_locals", "f_globals", "f_back", "f_code"}
+_SAFE_ZERO_CALLS = {"len", "list", "dict", "set", "tuple", "frozenset", "int", "str", "float", "complex", "bool", "bytes", "bytearray", "object"}
+_SAFE_ATTR_CALLS = frozenset({
+    "encode", "decode", "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines",
+    "join", "replace", "lower", "upper", "casefold", "startswith", "endswith", "find",
+    "rfind", "count", "partition", "rpartition", "removeprefix", "removesuffix", "get",
+    "isclose", "match", "fullmatch", "search", "findall", "sub",
+    "is_relative_to", "with_name", "with_suffix", "read_text", "read_bytes",
+})
+
+
+def _scope_refs_frame(node: ast.AST) -> bool:
+    def local_walk(cur):
+        for child in ast.iter_child_nodes(cur):
+            yield child
+            if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                yield from local_walk(child)
+    return any((isinstance(n, ast.Name) and n.id in _FRAME_REFS)
+        or (isinstance(n, ast.Attribute) and n.attr in _FRAME_REFS)
+        or (isinstance(n, ast.alias) and n.name in _FRAME_REFS)
+        or (isinstance(n, ast.Call) and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant)
+            and n.args[1].value in _FRAME_REFS)
+        for n in local_walk(node))
+
+
+def _unsafe_thunk_call(n: ast.Call, params: frozenset[str] = frozenset()) -> bool:
+    if not isinstance(n.func, (ast.Name, ast.Attribute)):
+        return True
+    if (not n.args and not n.keywords) or any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
+        if not (isinstance(n.func, ast.Name) and n.func.id in _SAFE_ZERO_CALLS):
+            return True
+    if isinstance(n.func, ast.Attribute) and n.func.attr not in _SAFE_ATTR_CALLS:
+        return True
+    blocked = params | {"self", "cls"}
+    return any(isinstance(sub, ast.Name) and sub.id in blocked for sub in ast.walk(n.func))
+
+
+def _can_thunk(node: ast.AST, in_func: bool = True, *, tainted: bool = False, params: frozenset[str] = frozenset()) -> bool:
+    return in_func and not tainted and not any(
+        isinstance(n, (ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr))
+        or (isinstance(n, ast.Name) and n.id in _FRAME_NAMES)
+        or (isinstance(n, ast.Attribute) and n.attr in _FRAME_NAMES)
+        or (isinstance(n, ast.Call) and _unsafe_thunk_call(n, params))
+        for n in ast.walk(node))
+
+
+class _AssertInstrumentor(ast.NodeTransformer):
+    changed = in_func = tainted = False
+    params: frozenset[str] = frozenset()
+
+    def _scope(self, node, in_func: bool):
+        prev = self.in_func, self.tainted, self.params
+        fn_params = (
+            frozenset(
+                a.arg
+                for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
+                          *([node.args.vararg] if node.args.vararg else []),
+                          *([node.args.kwarg] if node.args.kwarg else []))
+            )
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            else (frozenset({node.name}) if isinstance(node, ast.ClassDef) else frozenset())
+        )
+        self.in_func, self.tainted, self.params = in_func, (self.tainted or _scope_refs_frame(node)), (self.params | fn_params)
+        try: return self.generic_visit(node)
+        finally: self.in_func, self.tainted, self.params = prev
+
+    visit_Module = visit_ClassDef = lambda self, n: self._scope(n, False)
+    visit_FunctionDef = visit_AsyncFunctionDef = lambda self, n: self._scope(n, True)
+
+    def visit_Assert(self, node: ast.Assert) -> ast.Assert:
+        self.changed, is_const, t = True, _is_const_ast(node.test), node.test
+        if isinstance(t, ast.Compare) and all(type(op) in _CMP_OPS for op in t.ops) and _can_thunk(t, self.in_func, tainted=self.tainted, params=self.params):
+            ops = ast.List([ast.Constant(type(op).__name__) for op in t.ops], ast.Load())
+            empty_args = ast.arguments([], [], None, [], [], None, [])
+            thunks = ast.List([ast.Lambda(empty_args, e) for e in (t.left, *t.comparators)], ast.Load())
+            expr = ast.Call(ast.Name("__uguard_assert_chain__", ast.Load()), [ops, thunks, ast.Constant(is_const)], [])
+        else:
+            call = lambda b: ast.Call(ast.Name("__uguard_assert_bool__", ast.Load()), [ast.Constant(b), ast.Constant(is_const)], [])
+            expr = ast.IfExp(test=t, body=call(True), orelse=call(False))
+        node.test = ast.copy_location(expr, t)
+        return node
+
+
 def _test_sites(tests: Path, candidate: bool):
     sites, constants = set(), defaultdict(set)
 
     def visit(node, owner=None):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for stmt in node.body:
-                visit(stmt, node)
+            for stmt in node.body: visit(stmt, node)
             return
         if isinstance(node, ast.Call):
-            expr = next((k.value for k in node.keywords if k.arg == "expr"), None)
-            if expr is None and node.args:
-                unbound = (isinstance(node.func, ast.Attribute) and node.func.attr in {"assertTrue", "assertFalse"}
-                           and isinstance(node.args[0], ast.Name) and node.args[0].id == "self")
-                expr = node.args[1] if unbound and len(node.args) > 1 else node.args[0]
-            if isinstance(expr, ast.Constant) and type(expr.value) is bool:
-                constants[path].add((node.lineno, node.col_offset, node.end_lineno, node.end_col_offset))
-        if (candidate and owner is not None and isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute) and node.func.attr == "subTest"):
+            attr = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
+            if attr.startswith("assert") or attr == "isclose":
+                unbound = isinstance(node.func, ast.Attribute) and bool(node.args) and isinstance(node.args[0], ast.Name) and node.args[0].id == "self"
+                pos_args = node.args[1:] if unbound else node.args
+                biz = [*pos_args, *(k.value for k in node.keywords if k.arg and k.arg not in _TOL_KW)]
+                if biz and all(_is_const_ast(e) for e in biz):
+                    constants[path].add((node.lineno, node.col_offset, node.end_lineno, node.end_col_offset))
+        if candidate and owner is not None and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "subTest":
             sites.add((path, owner.lineno))
             # 装饰过的函数以首个装饰器所在行作为 co_firstlineno。
-            if owner.decorator_list:
-                sites.add((path, owner.decorator_list[0].lineno))
-        for child in ast.iter_child_nodes(node):
-            visit(child, owner)
+            if owner.decorator_list: sites.add((path, owner.decorator_list[0].lineno))
+        for child in ast.iter_child_nodes(node): visit(child, owner)
 
     for file in _candidate_files(tests):
-        source = file.read_text(encoding="utf-8")
-        if (candidate and "subTest" in source) or "True" in source or "False" in source:
-            path = file.resolve()
-            visit(ast.parse(source, filename=str(path)))
+        source, path = file.read_text(encoding="utf-8"), file.resolve()
+        visit(ast.parse(source, filename=str(path)))
     return sites, constants
 
 
@@ -148,9 +216,7 @@ def _local_nodes(body):
 def _mutable(value, names, fresh=True):
     if isinstance(value, (ast.Name, ast.Attribute)):
         return names.get(ast.unparse(value), False)
-    return fresh and (isinstance(value, _CONTAINERS) or (
-        isinstance(value, ast.Call) and ast.unparse(value.func).split(".")[-1] in _FACTORIES
-    ))
+    return fresh and (isinstance(value, _CONTAINERS) or (isinstance(value, ast.Call) and ast.unparse(value.func).split(".")[-1] in _FACTORIES))
 
 
 def _bind(target, value, names, fresh):
@@ -268,9 +334,8 @@ def _scan_candidate(tests, issues):
 
 
 _EPOCH_KEYS = {"expires_at", "updated_at", "captured_at", "synced_at"}
-_TIME_FIELD = re.compile(
-    r"""((\b(?:mtime_ns|expires_at|updated_at|captured_at|synced_at))["']?\s*[:=]\s*["']?)(\d{10,19}(?:\.\d+)?)(?!\d)"""
-)
+_CURSOR_FP_KEYS = {"s", "f", "fp", "snap_fp", "snapshot_fp", "filter_fp"}
+_TIME_FIELD = re.compile(r"""((\b(?:mtime_ns|ctime_ns|expires_at|updated_at|captured_at|synced_at))["']?\s*[:=]\s*["']?)(\d{10,19}(?:\.\d+)?)(?!\d)""")
 
 
 def _cursor_payload(text):
@@ -302,7 +367,7 @@ def _fingerprint(value, trace=None) -> str:
         return timestamp(number, field) or raw
 
     def stable(x, field=None):
-        if isinstance(x, dict):
+        if isinstance(x, Mapping):
             return ("dict", sorted((stable(k), stable(v, k)) for k, v in x.items()))
         if type(x) in (int, float):
             return (type(x).__name__, timestamp(x, field) or repr(x))
@@ -310,11 +375,16 @@ def _fingerprint(value, trace=None) -> str:
             return (type(x).__name__, sorted(map(stable, x)))
         if isinstance(x, (list, tuple)):
             return (type(x).__name__, list(map(stable, x)))
+        if isinstance(x, BaseException):
+            return (type(x).__qualname__, stable(x.args, field))
         if isinstance(x, (os.PathLike, str, bytes)):
             raw = os.fspath(x)
             text = raw.decode("utf-8", "surrogateescape") if isinstance(raw, bytes) else raw
+            if field == "file_id" and re.fullmatch(r"[0-9a-f]{16,64}|[0-9a-f]+:[0-9a-f]+", text):
+                return (type(x).__name__, repr("<FILE_ID>"))
             cursor = _cursor_payload(text)
             if isinstance(cursor, dict):
+                cursor = {k: ("<CURSOR_FP>" if k in _CURSOR_FP_KEYS and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{16,64}", v) else v) for k, v in cursor.items()}
                 data = json.dumps(stable(cursor), separators=(",", ":")).encode("utf-8")
                 return (type(x).__name__, base64.urlsafe_b64encode(data).decode("ascii"))
             if trace is not None and trace.history_ids:
@@ -330,6 +400,7 @@ def _fingerprint(value, trace=None) -> str:
                 text = number_text(text, field)
             text = _TIME_FIELD.sub(lambda m: m[1] + number_text(m[3], m[2]), text)
             text = re.sub(r"\d{8}_\d{6}_[a-z0-9_-]+_[0-9a-f]{8}", "<RECEIPT>", text)
+            text = re.sub(r"(/历史修订/[^\s/\"']+?-)[0-9a-f]{16}(?=\.md)", r"\1<REV>", text)
             text = re.sub(r"(<TMP>[/\\]+tmp[/\\]+[\w.-]*?)[a-z0-9_]{8}(?![\w-])", r"\1<RND>", text)
             return (type(x).__name__, repr(text))
         return (type(x).__name__, repr(x))
@@ -365,6 +436,13 @@ def _event(kind, bound, trace):
             limits["upper_bound"] = float(args.pop(right))
         elif type(first) is int and type(args.get(right)) is int:
             limits["upper_bound"] = args.pop(right)
+    if kind == "assertCountEqual":
+        for seq_k in ("first", "second"):
+            seq_v = args.get(seq_k)
+            if not _can_iter(seq_v):
+                break
+            if not (isinstance(seq_v, _ATOMIC_ITERS) and not isinstance(seq_v, mock.NonCallableMock)):
+                args[seq_k] = tuple(sorted(_fingerprint(it, trace) for it in seq_v))
     if "places" in args and args.get("delta") is None and args["places"] is None:
         args["places"] = 7
     for k in ("places", "delta", "rtol", "atol", "rel_tol", "abs_tol"):
@@ -382,19 +460,23 @@ def _entered(cm, trace, event, pending):
         yield result
 
 
-_MOCK_ASSERTIONS = {
-    k: (owner, fn) for owner in (mock.NonCallableMock, mock.AsyncMockMixin)
-    for k, fn in vars(owner).items() if k.startswith("assert_") and callable(fn)
-}
-_NATIVE_TESTCASE = {
-    k: v for k, v in vars(unittest.TestCase).items()
-    if k.startswith(("assert", "fail")) or k in {
-        "failureException", "subTest", "skipTest", "addCleanup", "enterContext", "run", "__call__"}
-}
+_ATOMIC_ITERS = (str, bytes)
+
+
+def _can_iter(v) -> bool:
+    t = type(v)
+    if (it := getattr(t, "__iter__", None)) is not None:
+        return callable(it)
+    return (not any("__iter__" in vars(c) and vars(c)["__iter__"] is None for c in t.__mro__)
+            and callable(getattr(t, "__getitem__", None)))
+_MOCK_ASSERTIONS = {k: (owner, fn) for owner in (mock.NonCallableMock, mock.AsyncMockMixin)
+                    for k, fn in vars(owner).items() if k.startswith("assert_") and callable(fn)}
+_NATIVE_TESTCASE = {k: v for k, v in vars(unittest.TestCase).items() if k.startswith(("assert", "fail")) or k in {
+    "failureException", "subTest", "skipTest", "addCleanup", "enterContext", "run", "__call__"}}
 
 
 class _Trace(unittest.TestResult):
-    def __init__(self, restore, sites=(), constants=None):
+    def __init__(self, restore, sites=(), constants=None, *, tests_root: Path | None = None):
         super().__init__()
         self.restore = restore
         self.cases, self.mapping, self.patched = {}, {}, set()
@@ -407,6 +489,49 @@ class _Trace(unittest.TestResult):
         self.fixture_skips = []
         self.unentered = []
         self.stack, self.params = [], []
+
+        if tests_root is not None:
+            resolved_tests = tests_root.resolve()
+            cmp_by_name = {op.__name__: fn for op, fn in _CMP_OPS.items()}
+
+            def _obs_chain(op_names, thunks, is_const):
+                lim, left_v = ({"literal_bool": True} if is_const else {}), thunks[0]()
+                for op_name, fn in zip(op_names, thunks[1:], strict=True):
+                    right_v = fn()
+                    if self.case is not None:
+                        self.case["trace"].append((f"native_assert:{op_name}", _fingerprint({"left": left_v, "right": right_v}, self), [], dict(lim)))
+                    if not cmp_by_name[op_name](left_v, right_v):
+                        return False
+                    left_v = right_v
+                return True
+
+            def _obs_bool(val, is_const):
+                res = bool(val)
+                if self.case is not None:
+                    self.case["trace"].append(("native_assert", _fingerprint({"expr": res, "val": res}, self), [], {"literal_bool": True} if is_const else {}))
+                return res
+
+            for hook_name, hook_fn in (("__uguard_assert_chain__", _obs_chain), ("__uguard_assert_bool__", _obs_bool)):
+                setattr(builtins, hook_name, hook_fn)
+                restore.callback(delattr, builtins, hook_name)
+            orig_s2c = importlib.machinery.SourceFileLoader.source_to_code
+
+            def _instrumented_s2c(loader, data, path, *, _optimize=-1):
+                try:
+                    p_res = _HOST_PATH(path).resolve()
+                    in_tests = p_res.is_relative_to(resolved_tests) and p_res not in {
+                        resolved_tests / "run_mutation_gate.py", resolved_tests / SCRIPT.name}
+                except OSError:
+                    in_tests = False
+                raw_b = (data.encode("utf-8") if isinstance(data, str) else bytes(data)) if in_tests else b""
+                if b"assert" in raw_b:
+                    inst, tree = _AssertInstrumentor(), ast.parse(data, filename=path)
+                    tree = inst.visit(tree)
+                    if inst.changed:
+                        return compile(ast.fix_missing_locations(tree), path, "exec", dont_inherit=True, optimize=_optimize)
+                return orig_s2c(loader, data, path, _optimize=_optimize)
+
+            self._patch(importlib.machinery.SourceFileLoader, "source_to_code", _instrumented_s2c)
 
         if self.sites:
             def on_py_start(code, offset):
@@ -424,22 +549,22 @@ class _Trace(unittest.TestResult):
 
         def record_stat(result, _):
             if isinstance(result, os.stat_result):
-                stamp = result.st_mtime_ns
-                if type(stamp) is int and stamp >= self.started_ns - 5_000_000_000:
-                    self.mtime_values.update((stamp, stamp // 1_000, stamp // 1_000_000_000))
+                for stamp in (result.st_mtime_ns, result.st_ctime_ns):
+                    if type(stamp) is int and stamp >= self.started_ns - 5_000_000_000:
+                        self.mtime_values.update((stamp, stamp // 1_000, stamp // 1_000_000_000))
 
         def record_patch(_, args):
             patch = args[0]
             if patch.in_dict is os.environ:
                 before, applied = patch._original, dict(os.environ)
-                changed = {k for k in before.keys() | applied.keys() if before.get(k) != applied.get(k)}
+                changed = sorted(k for k in before.keys() | applied.keys() if before.get(k) != applied.get(k))
                 self.env_patches[patch] = {k: (before.get(k), applied.get(k)) for k in changed}
 
         def undo_patch(_, args):
             self.env_patches.pop(args[0], None)
 
         for owner in (Path, os):
-            for name in ("stat", "lstat"):
+            for name in ("stat", "lstat", *(["fstat"] if owner is os else [])):
                 self._watch(owner, name, record_stat)
         for name in ("monotonic", "perf_counter"):
             self._watch(time, name, lambda value, _: self.samples.append(value))
@@ -527,7 +652,7 @@ class _Trace(unittest.TestResult):
                 self.history_ids[value] = f"<CASE:{_fingerprint(parts, self)}>"
 
         self._watch(history.secrets, "token_hex", record_id)
-        for owner in {history.store, getattr(history, "sanitize", history.store)}:
+        for owner in dict.fromkeys((history.store, getattr(history, "sanitize", history.store))):
             if hasattr(owner, "digest"):
                 self._watch(owner, "digest", record_project)
         if sched := sys.modules.get("runtime.history.history_schedule"):
@@ -552,18 +677,30 @@ class _Trace(unittest.TestResult):
             if self.case is None or (kind.startswith("assert") and
                                      caller.f_globals.get("__name__") in {"unittest.case", "unittest.mock"}):
                 return original(*a, **kw)
+            def _mark_const(ev):
+                if self.constants:
+                    sites = self.constants.get(_HOST_PATH(caller.f_code.co_filename).resolve())
+                    if sites:
+                        pos = inspect.getframeinfo(caller, context=0).positions
+                        if (pos.lineno, pos.col_offset, pos.end_lineno, pos.end_col_offset) in sites:
+                            ev[3]["literal_bool"] = True
+                return ev
+
             if kind in ("math.isclose", "cmath.isclose"):
                 res = bool(original(*a, **kw))
-                self.case["trace"].append(_event(f"{kind}:{res}", sig.bind(*a, **kw), self))
+                self.case["trace"].append(_mark_const(_event(f"{kind}:{res}", sig.bind(*a, **kw), self)))
                 return res
-            event = _event(kind, sig.bind(*a, **kw), self)
-            if kind in ("assertTrue", "assertFalse") and self.constants:
-                # 运行值同为 True 或 False 时，仍须区分表达式和字面量。按调用列区分同行断言。
-                sites = self.constants.get(_HOST_PATH(caller.f_code.co_filename).resolve())
-                if sites:
-                    pos = inspect.getframeinfo(caller, context=0).positions
-                    if (pos.lineno, pos.col_offset, pos.end_lineno, pos.end_col_offset) in sites:
-                        event[3]["literal_bool"] = True
+            bound = sig.bind(*a, **kw)
+            if kind == "assertCountEqual":
+                cb = sig.bind(*a, **kw)
+                for k in ("first", "second"):
+                    v = bound.arguments.get(k)
+                    if not _can_iter(v):
+                        break
+                    if not (isinstance(v, _ATOMIC_ITERS) and not isinstance(v, mock.NonCallableMock)):
+                        bound.arguments[k] = cb.arguments[k] = [x for x in v]
+                a, kw = cb.args, cb.kwargs
+            event = _mark_const(_event(kind, bound, self))
             if not context:
                 self.case["trace"].append(event)
                 return original(*a, **kw)
@@ -676,7 +813,7 @@ def _collect(root, module, candidate):
     package = "tests." if (root / "tests" / "__init__.py").is_file() else ""
     # 导入测试模块前包装，确保 from math import isclose 等别名也能记录。
     with ExitStack() as restore:
-        result = _Trace(restore, *_test_sites(root / "tests", candidate))
+        result = _Trace(restore, *_test_sites(root / "tests", candidate), tests_root=root / "tests")
         target = importlib.import_module(package + Path(module).stem)
         if history := sys.modules.get("runtime.history.history_core"):
             result.watch_history(history)
@@ -734,10 +871,13 @@ def _module_line_budgets(mod_path: Path) -> tuple[int, dict[str, tuple[str, int]
         return ast.Call(ast.Name("len"), [ast.Call(ast.Attribute(src, "splitlines"))])
 
     reads = [ast.parse(f"{p}(__file__).read_text({arg})", mode="eval").body
-             for p in paths for arg in ("", "'utf-8'", "encoding='utf-8'")]
+             for p in sorted(paths) for arg in ("", "'utf-8'", "encoding='utf-8'")]
     inline = [line_count(r) for r in reads]
 
     def budget(body):
+        if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                and type(body[0].value.value) is str):
+            body = body[1:]
         # 每一步只接受紧邻的赋值或断言，不跳过任何语句。
         expected, src = inline, None
         for i, stmt in enumerate(body[:3]):
@@ -780,33 +920,56 @@ def _worker(module: str, candidate: bool) -> int:
     return rc
 
 
+def _plain_abs(p: Path) -> Path:
+    s = str(p)
+    return Path("\\\\" + s[8:] if s.startswith("\\\\?\\UNC\\") else (s[4:] if s.startswith("\\\\?\\") else s)).absolute()
+
+
 def _cleanup_dir(path: Path) -> None:
-    """只清理调用方创建的临时树。遇到只读文件时先恢复目录访问权限，不跟随链接。"""
+    """只清理调用方创建的临时树。遇到只读文件或无权限目录时仅在临时根目录内恢复访问权限，不跟随链接。"""
+    root_clean = _plain_abs(path)
     if os.name == "nt" and not str(path).startswith("\\\\?\\"):
-        raw = str(path.absolute())
+        raw = str(root_clean)
         path = Path("\\\\?\\UNC\\" + raw[2:] if raw.startswith("\\\\") else "\\\\?\\" + raw)
 
-    def writable(node):
-        if node.is_symlink() or node.is_junction():
+    def _fix_mode(node: Path, *, recursive: bool = True) -> None:
+        if not _plain_abs(node).is_relative_to(root_clean):
             return
-        is_dir = node.is_dir()
-        node.chmod(node.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR | (stat.S_IXUSR if is_dir else 0))
-        if is_dir:
-            for child in node.iterdir():
-                writable(child)
+        try:
+            st = os.lstat(node)
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode) or (hasattr(node, "is_junction") and node.is_junction()):
+            return
+        is_dir = stat.S_ISDIR(st.st_mode)
+        try:
+            os.chmod(node, st.st_mode | stat.S_IRUSR | stat.S_IWUSR | (stat.S_IXUSR if is_dir else 0))
+            children = list(node.iterdir()) if (is_dir and recursive) else ()
+        except OSError:
+            return
+        for child in children:
+            _fix_mode(child)
+
+    def _onexc(func, failed_path, _exc):
+        target_p = Path(failed_path)
+        if _plain_abs(target_p) != root_clean:
+            _fix_mode(target_p.parent, recursive=False)
+        _fix_mode(target_p, recursive=False)
+        func(failed_path)
 
     for attempt in range(12):
         try:
-            if not path.exists():
+            if not os.path.lexists(path):
                 return
             if attempt:
-                writable(path)
-            shutil.rmtree(path)
+                _fix_mode(path)
+            shutil.rmtree(path, onexc=_onexc)
             return
         except OSError:
             if attempt == 11:
                 raise
-            time.sleep(0.25)
+            _fix_mode(path)
+            time.sleep(0.05 if attempt < 3 else 0.25)
 
 
 @contextmanager
@@ -825,7 +988,7 @@ def _run(snapshot, module, *, candidate=False):
     slot.mkdir(mode=0o700)
     try:
         repo = shutil.copytree(snapshot, slot / "repo")
-        command = [sys.executable, "-I", "-B", "-X", "utf8", SCRIPT, "--worker", module]
+        command = [sys.executable, "-s", "-P", "-B", "-X", "utf8", SCRIPT, "--worker", module]
         if candidate:
             command.append("--candidate")
         proc = subprocess.run(command, cwd=repo, env=_environment(slot), capture_output=True, timeout=480)
@@ -862,15 +1025,10 @@ def _stronger(a, b):
     if a[:2] != b[:2] or a[3].keys() != b[3].keys():
         return False
     allowed = {chain[0] for chain in a[2]}
-    if a[0] in ("assertNotAlmostEqual", "assertNotAlmostEquals"):
-        larger_is_stricter = {"delta"}
-    elif a[0].endswith(":False"):
-        larger_is_stricter = {"rel_tol", "abs_tol"}
-    else:
-        larger_is_stricter = {"places"}
-    return (all(allowed.intersection(chain) for chain in b[2])
-            and all(b[3][k] >= value if k in larger_is_stricter else b[3][k] <= value
-                    for k, value in a[3].items()))
+    larger_is_stricter = ({"delta"} if a[0] in ("assertNotAlmostEqual", "assertNotAlmostEquals")
+                          else ({"rel_tol", "abs_tol"} if a[0].endswith(":False") else {"places"}))
+    return all(allowed.intersection(chain) for chain in b[2]) and all(
+        b[3][k] >= value if k in larger_is_stricter else b[3][k] <= value for k, value in a[3].items())
 
 
 def _row_covers(a, b):
@@ -918,7 +1076,8 @@ def _compare(module, left, right, issues, added, base, cand, snapshot):
     for label, data in (("base", left), ("candidate", right)):
         if data["rc"] or data["failed"]:
             issues["cases"].append(f"{module} {label} test_failure {data['failed']}")
-        if data["tests"] <= sum(c["skips"].count("") for c in data["cases"].values()):
+        if (data["tests"] <= sum(c["skips"].count("") for c in data["cases"].values())
+                or (data["tests"] > 0 and data["skips"] >= data["tests"] and data["assertions"] == 0)):
             issues["cases"].append(f"{module} {label} zero_execution")
     groups = defaultdict(list)
     for name in old:
@@ -971,25 +1130,16 @@ def _compare(module, left, right, issues, added, base, cand, snapshot):
             missing_run |= not _covers(required, outer, lambda a, b: (
                 (a[0] is None or a[0] == b[0]) and _covers(a[1], b[1], _stronger)
             ))
-        if missing_run:
-            issues["cases"].append(f"{key} missing_execution")
-        if Counter(case["skips"]) - Counter(s for c in group for s in c["skips"]):
-            issues["cases"].append(f"{key} added_skip")
-        if case["empty"]:
-            issues["cases"].append(f"{key} empty_subtest_table")
-        if _duplicate_vector(rows):
-            issues["cases"].append(f"{key} duplicate_vector")
-        if case["leak"]:
-            issues["isolation"].append(f"{key} env_leak")
-        if not _covers([r for c in group for r in c["rows"]], rows, _row_covers):
-            issues["cases"].append(f"{key} subtest_mismatch")
-        before = [a for c in group for a in c["trace"]]
-        after = case["trace"]
+        if missing_run: issues["cases"].append(f"{key} missing_execution")
+        if Counter(case["skips"]) - Counter(s for c in group for s in c["skips"]): issues["cases"].append(f"{key} added_skip")
+        if case["empty"]: issues["cases"].append(f"{key} empty_subtest_table")
+        if _duplicate_vector(rows): issues["cases"].append(f"{key} duplicate_vector")
+        if case["leak"]: issues["isolation"].append(f"{key} env_leak")
+        if not _covers([r for c in group for r in c["rows"]], rows, _row_covers): issues["cases"].append(f"{key} subtest_mismatch")
+        before, after = [a for c in group for a in c["trace"]], case["trace"]
         missing = Counter(a[0] for a in before) - Counter(a[0] for a in after)
-        if missing:
-            issues["assertions"].append(f"{key} assertion_count {dict(missing)}")
-        if bad_budget or (not missing and not _covers(before, after, _stronger)):
-            issues["assertions"].append(f"{key} assertion_changed")
+        if missing: issues["assertions"].append(f"{key} assertion_count {dict(missing)}")
+        if bad_budget or (not missing and not _covers(before, after, _stronger)): issues["assertions"].append(f"{key} assertion_changed")
 
 
 def _target(spec, modules=None):
@@ -1021,36 +1171,33 @@ class _VerificationResult(unittest.TextTestResult):
             self.executed = True
 
     def stopTestRun(self):
-        if self.executed and len(self.skipped) >= self.testsRun:
+        if not self.executed:
+            self.stream.writeln("ZERO_EXECUTED")
+        elif len(self.skipped) >= self.testsRun:
             self.stream.writeln("EXECUTED_WITH_SKIPS")
         super().stopTestRun()
 
 
-def _verification_runner():
-    return ("import unittest\n" + inspect.getsource(_VerificationResult)
-            + "\nunittest.main(module=None, testRunner=unittest.TextTestRunner(resultclass=_VerificationResult, verbosity=0))")
+def _verification_runner(verbosity=0):
+    return ("import os, sys, unittest\nif not sys.flags.isolated: sys.path[0] = os.getcwd()\n" + inspect.getsource(_VerificationResult)
+            + f"\nunittest.main(module=None, testRunner=unittest.TextTestRunner(resultclass=_VerificationResult, verbosity={verbosity}))")
 
 
 def _run_unittest(repo, selector):
-    proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", _verification_runner(), selector],
-                          cwd=repo, env=_environment(repo.parent), capture_output=True, timeout=480)
+    proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", _verification_runner(), selector], cwd=repo, env=_environment(repo.parent), capture_output=True, timeout=480)
     return proc.returncode, proc.stderr
 
 
 def _run_budget_unittest(repo, selector):
     import venv
-
     # -I 不搜索工作目录。仅向临时解释器的搜索路径加入这份副本。
     builder = venv.EnvBuilder(symlinks=(os.name != "nt"))
     ctx = builder.ensure_directories(str(repo.parent / "venv"))
-    builder.create_configuration(ctx)
-    builder.setup_python(ctx)
+    builder.create_configuration(ctx); builder.setup_python(ctx)
     Path(ctx.lib_path, "snapshot.pth").write_text(f"{repo}\n{repo / 'tests'}\n", encoding="utf-8")
     cmd = [sys.executable, "-I", "-B", "-X", "utf8", "-c", _verification_runner(), selector]
-    if os.name != "nt":  # POSIX 通过 argv[0] 定位 pyvenv.cfg。
-        cmd[0] = ctx.env_exec_cmd
-    proc = subprocess.run(cmd, executable=ctx.env_exec_cmd, cwd=repo, env=_environment(repo.parent),
-                          capture_output=True, timeout=480)
+    if os.name != "nt": cmd[0] = ctx.env_exec_cmd  # POSIX 通过 argv[0] 定位 pyvenv.cfg。
+    proc = subprocess.run(cmd, executable=ctx.env_exec_cmd, cwd=repo, env=_environment(repo.parent), capture_output=True, timeout=480)
     return proc.returncode, proc.stderr
 
 
@@ -1068,8 +1215,8 @@ def _unittest_result(rc, log):
     elif not summary or not runs or counts.get("errors") or re.search(
             r"(?m)^(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError):", text):
         status = "INFRA_FAILURE"
-    elif (skipped >= ran and not counts.get("failures") and "EXECUTED_WITH_SKIPS" not in text.splitlines()
-          and not re.search(r"(?m)^  \S+ \(.+\) .+ \.\.\. skipped ", text)):
+    elif (not counts.get("failures") and ("ZERO_EXECUTED" in text.splitlines()
+          or (skipped >= ran and "EXECUTED_WITH_SKIPS" not in text.splitlines()))):
         status = "INVALID_VERIFICATION"
     elif rc == 0 and summary[1] == "OK" and not counts.get("failures"):
         status = "SURVIVED"
@@ -1189,7 +1336,7 @@ def _same_snippets(base, spec, cand, *, candidate):
         if start >= 0 and start == framed.rfind(anchor):
             return data.count(b"\n", 0, start) + 1
 
-    # 字节完全相等，两端共用唯一的锚点行号和同一棵语法树。
+    # 字节完全相等，两端共用唯一的定位行号和同一棵语法树。
     first = code.count(b"\n", 0, pos) + 1
     if anchor_line(original) != first + lo:
         return False
@@ -1218,7 +1365,7 @@ def _same_snippets(base, spec, cand, *, candidate):
             return False
         if lo <= i < hi and a != b:
             return False
-    # 即便两端源码相同，变异行也不能退到共有锚点所在函数之外。
+    # 即便两端源码相同，变异行也不能退到共有上下文所在函数之外。
     return all(leading(x) == leading(y) and scope_chain(shared, first + i)[:len(anchor_scope)] == anchor_scope
                for i, x, y in edits)
 
@@ -1238,7 +1385,7 @@ def _mutations(base, candidate, modules, issues, *, probe=_probe):
             return []
     cand_by_id = {m["mutant_id"]: m for m in mutants}
     known = {m["mutant_id"] for m in base_mutants}
-    for spec in base_mutants + [m for mid, m in cand_by_id.items() if mid not in known]:
+    for spec in base_mutants + [m for mid, m in sorted(cand_by_id.items()) if mid not in known]:
         module, selector = _target(spec, modules)
         if module not in modules:
             continue
@@ -1284,42 +1431,51 @@ def _check_trees(left, right, modules, skip, *, run=_run, probe=_probe):
     if not targets:
         issues["cases"].append("no_modules")
     for rel in targets:
-        for root in (left, right):
-            if not (root / rel).is_file():
-                issues["cases"].append(f"{root.name} {rel} missing_module")
+        if not (right / rel).is_file():
+            issues["cases"].append(f"{right.name} {rel} missing_module")
     if not issues["cases"]:
         for rel in targets:
-            base, cand = _module_line_budgets(left / rel), _module_line_budgets(right / rel)
-            a = run(left, rel)
             b = run(right, rel, candidate=True)
-            _compare(rel, a, b, issues, added, base, cand, right)
-            counts[rel] = {label: {k: d[k] for k in ("rc", "tests", "skips", "assertions", "subtests")}
-                           for label, d in (("base", a), ("candidate", b))}
+            cand_summary = {k: b[k] for k in ("rc", "tests", "skips", "assertions", "subtests")}
+            if (left / rel).is_file():
+                a = run(left, rel)
+                _compare(rel, a, b, issues, added, _module_line_budgets(left / rel), _module_line_budgets(right / rel), right)
+                counts[rel] = {"base": {k: a[k] for k in ("rc", "tests", "skips", "assertions", "subtests")}, "candidate": cand_summary}
+            else:
+                for cond, bucket, msg in ((b["rc"] or b["failed"], "cases", f"test_failure {b['failed']}"),
+                                          (b["skips"] != 0 or any(c["skips"] for c in b["cases"].values()), "cases", "added_skip"),
+                                          (b["tests"] <= 0, "cases", "zero_execution"),
+                                          (b["assertions"] <= 0, "assertions", "zero_assertions")):
+                    if cond:
+                        issues[bucket].append(f"{rel} candidate {msg}")
+                for name in sorted(b["cases"]):
+                    case, key = b["cases"][name], f"{rel}::{name}"
+                    added.append(key)
+                    for cond, bucket, tag in ((case["empty"], "cases", "empty_subtest_table"),
+                                              (_duplicate_vector(case["rows"]), "cases", "duplicate_vector"),
+                                              (case["leak"], "isolation", "env_leak")):
+                        if cond:
+                            issues[bucket].append(f"{key} {tag}")
+                counts[rel] = {"base": None, "candidate": cand_summary}
         if not skip:
             mutations = _mutations(left, right, targets, issues, probe=probe)
     checks = {k: not v for k, v in issues.items()}
-    if skip:
-        checks["mutations"] = None
-    return dict(ok=not any(issues.values()), checks=checks, issues=issues, modules=counts,
-                added_tests=added, mutations=mutations)
+    if skip: checks["mutations"] = None
+    return dict(ok=not any(issues.values()), checks=checks, issues=issues, modules=counts, added_tests=added, mutations=mutations)
 
 
 @contextmanager
 def _fixture_imports(root):
     """只在自测中复用解释器。每次重新导入样例，退出时恢复进程状态。"""
     from unittest.mock import patch
-
     global _prefixes
-    saved = _prefixes
-    paths = [str(root), str(root / "tests"), *sys.path]
+    saved, paths = _prefixes, [str(root), str(root / "tests"), *sys.path]
     with (chdir(root), patch.object(sys, "path", paths), patch.object(sys, "dont_write_bytecode", True),
           patch.dict(sys.modules), patch.dict(sys.path_importer_cache), patch.dict(os.environ)):
-        for name in ("sample", "tests", "tests.test_axioms", "test_axioms", "eq_helper"):
+        for name in ("sample", "tests", "tests.test_axioms", "test_axioms", "tests.test_split_extra", "test_split_extra", "eq_helper"):
             sys.modules.pop(name, None)
-        try:
-            yield
-        finally:
-            _prefixes = saved
+        try: yield
+        finally: _prefixes = saved
 
 
 def _fixture_unittest(repo, selector):
@@ -1353,7 +1509,10 @@ class T(unittest.TestCase):
 
     def test_values(self):
 """
-    body = """self.assertEqual(twice(x), y)
+    body = """assert twice(x) == y
+assert 0 < x < 10
+self.assertCountEqual(iter([x, y]), [y, x])
+self.assertEqual(twice(x), y)
 with tempfile.TemporaryDirectory() as tmp:
     self.assertEqual(tmp, tmp)
     stamp = os.lstat(tmp).st_mtime_ns
@@ -1453,6 +1612,7 @@ class S(unittest.TestCase):
          ("stricter", table.replace("delta=0.25", "delta=0.5").replace(
              "assertNotAlmostEquals(x, y)", "assertNotAlmostEquals(x, y, places=6)"), "killed")],
         [("deleted", table.replace("self.assertEqual(twice(x), y)", "pass"), "assertion_count"),
+         ("native_assert_pass", table.replace("assert twice(x) == y", "pass"), "assertion_count"),
          ("tail", table.replace("(1, 2), (2, 4)", "(1,), (2,)"), "assertion_count"),
          ("values", table.replace("(1, 2), (2, 4)", "(1, 3), (2, 6)"), "assertion_changed")],
         [("zip", table.replace(", strict=True", ""), "zip_strict"),
@@ -1462,6 +1622,9 @@ class S(unittest.TestCase):
         [(label, table.replace(key, value), "assertion_changed") for label, key, value in (
             ("literal_true", "assertTrue(x < y)", "assertTrue(True)"),
             ("literal_false", "assertFalse(x > y)", "assertFalse(False)"),
+            ("literal_eq_const", "self.assertEqual(twice(x), y)", "self.assertEqual(1, 1)"),
+            ("native_assert_const", "assert twice(x) == y", "assert 1 == 1"),
+            ("chain_relaxed", "assert 0 < x < 10", "assert 0 < x < 200"),
             ("integer_120", ", 100)", ", 120)"),
             ("cursor_filter", '"f": "filter"', '"f": "other"'),
             ("elapsed", "monotonic() - start, 1.0", "monotonic() - start, 2.0"),
@@ -1694,40 +1857,104 @@ class S(unittest.TestCase):
         checks["business_string"] = _fingerprint("test-original") != _fingerprint("test-replaced")
         checks["async_mock"] = bool(sample("import asyncio, unittest.mock\nf = unittest.mock.AsyncMock()\n"
                                            "asyncio.run(f(3))\nf.assert_awaited_once_with(3)")["trace"])
+        (candidate / module).write_text(
+            "def _chk_param_frame(tc, read):\n    x = 1\n    assert read().get('x') == 1\n"
+            "    with tc.assertRaises(AssertionError):\n        assert read().get('x') == 2\n"
+            "class _TopC:\n    cx = 1\n    assert cx == 1\n"
+            + header.replace(
+                "    def test_values",
+                "    def setUp(self):\n        import sys\n        self.read = sys._getframe\n"
+                "        self.rvar = lambda k: sys._getframe(1).f_locals.get(k)\n"
+                "    def test_saved_frame_alias(self):\n        x = 1\n"
+                "        assert self.read(0).f_locals.get('x') == 1\n        assert self.rvar('x') == 1\n"
+                "        with self.assertRaises(AssertionError):\n            assert self.read(0).f_locals.get('x') == 2\n"
+                "    def test_values",
+            )
+            + indent(
+            "import pathlib, sys\nself.test_saved_frame_alias()\n"
+            "lx = 1\nassert locals().get('lx') == 1\nassert sys._getframe().f_locals['lx'] == 1\n"
+            "x = 1\nf = locals\nassert f().get('x') == 1\nwith self.assertRaises(AssertionError):\n    assert f().get('x') == 2\n"
+            "_chk_param_frame(self, locals)\n"
+            "m = unittest.mock.MagicMock()\nm.__bool__.side_effect = [False, True]\n"
+            "with self.assertRaises(AssertionError):\n    assert m and False\n"
+            "self.assertEqual(m.__bool__.call_count, 1)\n"
+            "assert 0 < (w_bind := 1) < w_bind + 1\nself.assertEqual(w_bind, 1)\n"
+            "a_mut, d1, d2 = [1], {'a': 1}, {'a': 1}\nwith self.assertRaises(AssertionError):\n    self.assertCountEqual(a_mut, (a_mut.append(2) or v for v in (1, 2)))\n"
+            "mm_v1, mm_v2 = [1], [1]\nmm1, mm2 = unittest.mock.MagicMock(), unittest.mock.MagicMock()\n"
+            "mm1.__iter__.return_value, mm2.__iter__.return_value = mm_v1, mm_v2\n"
+            "with self.assertRaises(AssertionError):\n    self.assertCountEqual(mm1, (mm_v1.append(2) or v for v in (1, 2)))\n"
+            "self.assertCountEqual(mm2, (mm_v2.append(2) or v for v in (1,))); self.assertEqual(mm_v2, [1, 2])\n"
+            "with self.assertRaises(AssertionError):\n    self.assertCountEqual(d1, (d1.__setitem__('b', 2) or k for k in ('a', 'b')))\n"
+            "self.assertCountEqual(d2, (d2.__setitem__('b', 2) or k for k in ('a',))); self.assertEqual(d2, {'a': 1, 'b': 2})\n"
+            "ba1, ba2 = bytearray(), bytearray([1])\n"
+            "with self.assertRaises(AssertionError):\n    self.assertCountEqual(ba1, (ba1.append(1) or 1 for _ in (0,)))\n"
+            "self.assertCountEqual(ba2, (ba2.append(2) or 1 for _ in (0,))); self.assertEqual(list(ba2), [1, 2])\n"
+            "class _Seq:\n    def __init__(s, d): s.d = list(d)\n    def __getitem__(s, i): return s.d[i]\n"
+            "sq1, sq2 = _Seq(()), _Seq((1,))\n"
+            "with self.assertRaises(AssertionError):\n    self.assertCountEqual(sq1, (sq1.d.append(1) or 1 for _ in (0,)))\n"
+            "self.assertCountEqual(sq2, (sq2.d.append(2) or 1 for _ in (0,))); self.assertEqual(sq2.d, [1, 2])\n"
+            "bad_hit = []\nwith self.assertRaises(TypeError):\n    self.assertCountEqual(123, (bad_hit.append(1) for _ in (0,)))\n"
+            "with self.assertRaises(TypeError):\n    self.assertCountEqual(pathlib.Path('p'), (bad_hit.append(1) for _ in (0,)))\n"
+            "self.assertEqual(bad_hit, [])\n"
+            "class _One:\n    cx = 1\n    assert cx == 1\n    def __init__(s): s.n = 0\n    def __iter__(s): s.n += 1; assert s.n == 1; return iter([1])\n"
+            "self.assertCountEqual(_One(), [1])\nwith self.assertRaises(AssertionError): self.assertCountEqual(iter([1]), iter([2]))\n", " " * 8), encoding="utf-8")
+        with _fixture_imports(candidate): checks["single_bool_and_iter"] = (
+            _collect(candidate, module, True)["rc"] == 0 == _fixture_unittest(candidate, "tests.test_axioms.T.test_values")[0]
+            and not _can_thunk(ast.parse("read().get('x') == 1", mode="eval").body)
+            and not _can_thunk(ast.parse("self.read(0).f_locals.get('x') == 1", mode="eval").body)
+            and not _can_thunk(ast.parse("self.rvar('x') == 1", mode="eval").body)
+            and _can_thunk(ast.parse("d.get('x') == 1", mode="eval").body)
+            and _can_thunk(ast.parse("list() == []", mode="eval").body)
+            and all(not _can_thunk(ast.parse(f"{nm} == 1", mode="eval").body)
+                    for nm in ("locals", "vars", "dir", "eval", "exec", "super", "inspect", "sys")))
+        c_fps = [base64.urlsafe_b64encode(json.dumps({"v": 1, "p": "x.md", "f": h, "s": h, "fp": h, "snapshot_fp": h, "filter_fp": h}).encode()).decode().rstrip("=") for h in ("a" * 24, "b" * 24)]
+        checks["cursor_fp_norm"] = _fingerprint(c_fps[0]) == _fingerprint(c_fps[1])
+        if str(SCRIPT.parent.parent) not in sys.path: sys.path.insert(0, str(SCRIPT.parent.parent))
+        from tests.run_mutation_gate import _run_probe as _mg_probe, _scan_unexpected_skips as _mg_scan
+        sk_dir = tmp / "mg_skip_t"; (sk_dir / "tests").mkdir(parents=True, exist_ok=True)
+        for al_tok, exp_unexp in (("'A'", []), ("'A.test_a'", ["test_sk.py:B.test_b", "test_sk.B.test_b"]), ("'test_a'", ["test_sk.py:B.test_b", "test_sk.B.test_b"])):
+            (sk_dir / "tests/test_sk.py").write_text(f"import unittest\nPLATFORM_SKIP_ALLOWLIST = frozenset({{{al_tok}}})\nclass A(unittest.TestCase):\n    def test_a(self): self.skipTest('s')\nclass B(unittest.TestCase):\n    def test_b(self): {'pass' if not exp_unexp else 'self.skipTest(\"s\")'}\n    def test_ok(self): self.assertTrue(True)\n", encoding="utf-8")
+            al_set = set(); st_u = _mg_scan(sk_dir / "tests", al_set); pr_u = _mg_probe(sk_dir, ["-m", "unittest", "tests/test_sk.py"], env, al_set)["unexpected_skip_tests"]
+            checks[f"mg_allow_{al_tok}"] = ([*st_u, *pr_u] == exp_unexp)
+        checks["verbose_all_sub_skip"] = _unittest_result(0, "t (m.T.t) ... ok\n  t (m.T.t) (i=0) ... skipped 's'\n\nRan 1 test in 0.0s\n\nOK (skipped=1)\n")[0] == "INVALID_VERIFICATION"
+        sib = tmp / "ro_sibling.txt"
+        sib.write_text("ro", encoding="utf-8"); sib.chmod(stat.S_IREAD)
+        with _temp_tree(dir=tmp) as sub_t:
+            (sub_t / "ro_in.txt").write_text("in", encoding="utf-8"); (sub_t / "ro_in.txt").chmod(stat.S_IREAD)
+        checks["temp_tree_boundary"] = not (sib.stat().st_mode & stat.S_IWUSR)
+        sib.chmod(stat.S_IREAD | stat.S_IWRITE); sib.unlink()
         call = "def fn(**kw): raise ValueError\nself.assertRaises(ValueError, fn, msg="
         checks["callable_msg"] = sample(call + "123)")["trace"] != sample(call + "456)")["trace"]
         nested = sample("for name in ('one', 'two'):\n    with self.subTest(name=name):\n"
                         "        with self.subTest(i=0): self.assertTrue(name)")
         checks["nested_index"] = not _duplicate_vector(nested["rows"])
-        for expected, action in (("SURVIVED", "self.assertTrue(1)"), ("KILLED", "self.fail()"),
-                                 ("INVALID_VERIFICATION", "self.skipTest('all')")):
+        for expected, action in (("SURVIVED", "self.assertTrue(1)"), ("KILLED", "self.fail()"), ("INVALID_VERIFICATION", "self.skipTest('all')")):
             sample("with self.subTest(i=0): self.skipTest('row')\nwith self.subTest(i=1): " + action)
-            rc, log = _fixture_unittest(candidate, "tests.test_axioms.T.test_values")
-            checks["subtest_" + expected] = _unittest_result(rc, log)[0] == expected
-        repeated = "self.assertEqual(1, 1)\n"
-        common = "        with self.subTest(x=1): " + repeated
+            checks["subtest_" + expected] = _unittest_result(*_fixture_unittest(candidate, "tests.test_axioms.T.test_values"))[0] == expected
+        repeated, common = "self.assertEqual(1, 1)\n", "        with self.subTest(x=1): self.assertEqual(1, 1)\n"
         (base / module).write_text(header + common + "    def test_last(self): " + repeated, encoding="utf-8")
-        (candidate / module).write_text(header.replace("    def test_values", declaration + "    def test_values")
-                                        + common + "        with self.subTest(x=2): pass\n        " + repeated,
-                                        encoding="utf-8")
-        merged = _check_trees(base, candidate, [module], True)
-        checks["distinct_rows"] = "missing_execution" in str(merged["issues"]["cases"])
-        budget = "from pathlib import Path\n" + header + "        src = Path(__file__).read_text(encoding='utf-8')\n"
-        budget += "        self.assertLessEqual(len(src.splitlines()), 100)\n"
+        (candidate / module).write_text(header.replace("    def test_values", declaration + "    def test_values") + common + "        with self.subTest(x=2): pass\n        " + repeated, encoding="utf-8")
+        checks["distinct_rows"] = "missing_execution" in str(_check_trees(base, candidate, [module], True)["issues"]["cases"])
+        budget = "from pathlib import Path\n" + header + '        """前导文档字符串预算测试。"""\n        src = Path(__file__).read_text(encoding="utf-8")\n        self.assertLessEqual(len(src.splitlines()), 100)\n'
         (base / module).write_text(budget + "\n", encoding="utf-8")
         for cap in (80, 120):
             (candidate / module).write_text(budget.replace("100", str(cap)), encoding="utf-8")
             check = _check_trees(base, candidate, [module], True)
             groups[3][f"lines_{cap}"] = check["ok"] if cap == 80 else "assertion_changed" in str(check["issues"]["assertions"])
+        (base / module).write_text("import unittest\nfrom sample import twice\nclass T(unittest.TestCase):\n    def test_only(self): self.assertEqual(twice(1), 2)\n", encoding="utf-8")
+        (candidate / module).write_text("import unittest\nclass T(unittest.TestCase):\n    def test_only(self):\n        with self.subTest(i=0): self.skipTest('s')\n", encoding="utf-8")
+        groups[4]["all_subtests_skipped"] = "zero_execution" in str(_check_trees(base, candidate, [module], True)["issues"]["cases"])
+        split_mod = "tests/test_split_extra.py"; shutil.copyfile(base / module, candidate / module)
+        (candidate / split_mod).write_text("import unittest\nfrom sample import twice\nclass TExtra(unittest.TestCase):\n    def test_new_split(self): self.assertEqual(twice(3), 6)\n", encoding="utf-8")
+        d2_ok = _check_trees(base, candidate, None, True)
+        groups[0]["d2_added_module_ok"] = d2_ok["ok"] and "tests/test_split_extra.py::TExtra.test_new_split" in d2_ok["added_tests"] and d2_ok["modules"][split_mod]["base"] is None and d2_ok["modules"][split_mod]["candidate"]["assertions"] == 1
+        (candidate / split_mod).write_text("import unittest\nclass TExtra(unittest.TestCase):\n    def test_noop(self): pass\n", encoding="utf-8")
+        groups[4]["d2_added_module_zero_assert"] = "zero_assertions" in str(_check_trees(base, candidate, None, True)["issues"]["assertions"]); (candidate / split_mod).unlink()
         prefix = "from pathlib import Path\nimport unittest, pathlib\nclass T(unittest.TestCase):\n    def test_budget(self):\n"
-        read = "Path(__file__).read_text('utf-8')"
-        count_lines = f"len({read}.splitlines())"
-        assertion = f"self.assertLessEqual({count_lines}, 100)\n"
-        (base / module).write_text(prefix + "        " + assertion, encoding="utf-8")
-        fake_path = ("class Path:\n    def __init__(self, path): pass\n"
-                     "    def read_text(self, enc): return 'a\\n' * {n}\n")
-        compact = "from pathlib import Path; import unittest\nclass T(unittest.TestCase):\n    def test_budget(self):\n"
-        override = "    def assertLessEqual(self, a, b, msg=None): pass\n"
+        read, count_lines = "Path(__file__).read_text('utf-8')", "len(Path(__file__).read_text('utf-8').splitlines())"
+        assertion = f"self.assertLessEqual({count_lines}, 100)\n"; (base / module).write_text(prefix + "        " + assertion, encoding="utf-8")
+        fake_path = "class Path:\n    def __init__(self, path): pass\n    def read_text(self, enc): return 'a\\n' * {n}\n"
+        compact, override = "from pathlib import Path; import unittest\nclass T(unittest.TestCase):\n    def test_budget(self):\n", "    def assertLessEqual(self, a, b, msg=None): pass\n"
         rejected = {"lines_override": "T.assertLessEqual", "native_regex": "TestCase.assertRaisesRegex",
                     "override_fail": "T.fail", "runtime_fail": "TestCase.fail",
                     "override_call": "T.__call__", "native_run": "TestCase.run"}
@@ -1781,29 +2008,25 @@ class S(unittest.TestCase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--base")
-    parser.add_argument("--candidate")
+    for flag in ("--base", "--candidate"): parser.add_argument(flag)
     parser.add_argument("--modules", nargs="+", action="extend")
-    parser.add_argument("--skip-mutations", action="store_true")
-    parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--json", action="store_true")
+    for flag in ("--skip-mutations", "--self-test", "--json"): parser.add_argument(flag, action="store_true")
     args = parser.parse_args()
+    if args.self_test and (args.base is not None or args.candidate is not None or args.modules or args.skip_mutations):
+        parser.error("--self-test 不可与 --base、--candidate、--modules 或 --skip-mutations 同时使用")
     if not args.self_test and any(not s or s.startswith("-") for s in (args.base, args.candidate)):
         parser.error("请同时指定 --base 与 --candidate")
     modules = [Path(p).as_posix() for p in args.modules or []]
-    if any(not re.fullmatch(r"tests/test_\w+\.py", p) for p in modules):
-        parser.error("--modules 仅接受 tests/test_*.py 相对路径")
+    if any(not re.fullmatch(r"tests/test_\w+\.py", p) for p in modules): parser.error("--modules 仅接受 tests 目录下的 test_*.py 相对路径")
     try:
         report = _self_test() if args.self_test else _verify(args.base, args.candidate, modules, args.skip_mutations)
     except (OSError, subprocess.SubprocessError, tarfile.TarError, SyntaxError, ValueError, KeyError, TypeError) as exc:
-        report = dict(ok=False, error=type(exc).__name__)
-        if isinstance(exc, ValueError) and "worker_failed" in str(exc):
-            report["error"] = str(exc)
+        report = dict(ok=False, error=str(exc) if isinstance(exc, ValueError) and "worker_failed" in str(exc) else type(exc).__name__)
     print(json.dumps(report, ensure_ascii=False, indent=None if args.json else 2))
     return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
-    if sys.flags.isolated and sys.argv[1:2] == ["--worker"]:
+    if (sys.flags.isolated or (sys.flags.no_user_site and sys.flags.safe_path)) and sys.argv[1:2] == ["--worker"]:
         raise SystemExit(_worker(sys.argv[2], "--candidate" in sys.argv[3:]))
     raise SystemExit(main())

@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "profile_id": "cae-fleet-schema-v2",
-  "evaluated_at": "2026-12-25",
+  "evaluated_at": "2026-12-29",
   "clients": {
     "agy": {
       "canonical": "agy",
@@ -77,6 +77,8 @@
       "auto_selectable": false,
       "supported_efforts": ["low", "medium", "high", "xhigh"]
     },
+    "gemini-3.5-flash-lite": {"clients": ["opencode"], "effective_net_window_tokens": 1048576, "lightweight": true, "auto_selectable": false},
+    "gemini-flash-lite-latest": {"clients": ["opencode"], "effective_net_window_tokens": 1048576, "lightweight": true, "auto_selectable": false},
     "gemini-pro-orchestrator-neon": {"clients": ["agy"], "effective_net_window_tokens": 512000, "auto_selectable": false},
     "gemini-pro-orchestrator": {"clients": ["agy"], "effective_net_window_tokens": 512000, "auto_selectable": false},
     "claude-opus-5-5-low": {"clients": ["agy"], "effective_net_window_tokens": 200000, "auto_selectable": false, "supported_efforts": ["low"]},
@@ -90,10 +92,19 @@
     "gpt-6.2-sol": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 500000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
     "gpt-6.1-sol": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 500000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
     "gpt-6.1-terra": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 500000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
-    "gpt-6-astra": {"clients": ["codex"], "effective_net_window_tokens": 272000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
-    "gpt-6-sol": {"clients": ["codex"], "effective_net_window_tokens": 272000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6-astra": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 272000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6-sol": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 272000, "expanded_net_window_tokens": 872000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
     "gpt-6-luna": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 272000, "lightweight": true, "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "expanded_net_window_tokens": 872000},
-    "gpt-5.6-luna": {"clients": ["codex"], "effective_net_window_tokens": 272000, "lightweight": true, "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "expanded_net_window_tokens": 872000},
+    "gpt-5.6-luna": {"clients": ["codex", "opencode"], "effective_net_window_tokens": 272000, "lightweight": true, "supported_efforts": ["low", "medium", "high", "xhigh", "max"], "expanded_net_window_tokens": 872000},
+    "gpt-6.3-astra-fast": {"clients": ["opencode"], "effective_net_window_tokens": 272000, "opencode_net_window_tokens": 922000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]},
+    "gpt-6.2-astra-fast": {"clients": ["opencode"], "effective_net_window_tokens": 272000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6.2-sol-fast": {"clients": ["opencode"], "effective_net_window_tokens": 500000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6.1-sol-fast": {"clients": ["opencode"], "effective_net_window_tokens": 500000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6.1-terra-fast": {"clients": ["opencode"], "effective_net_window_tokens": 500000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6-astra-fast": {"clients": ["opencode"], "effective_net_window_tokens": 272000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6-sol-fast": {"clients": ["opencode"], "effective_net_window_tokens": 272000, "supported_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]},
+    "gpt-6-luna-fast": {"clients": ["opencode"], "effective_net_window_tokens": 272000, "lightweight": true, "supported_efforts": ["low", "medium", "high", "xhigh", "max"]},
+    "gpt-5.6-luna-fast": {"clients": ["opencode"], "effective_net_window_tokens": 272000, "lightweight": true, "supported_efforts": ["low", "medium", "high", "xhigh", "max"]},
     "deepseek-flash": {
       "clients": ["dsh", "claude", "opencode"],
       "served_version": "DeepSeek-V4.1-Flash-1214",
@@ -103,14 +114,7 @@
       "lightweight": true,
       "supported_efforts": ["none", "off", "low", "high", "max"]
     },
-    "deepseek-flash[1m]": {
-      "clients": ["claude"],
-      "served_version": "DeepSeek-V4.1-Flash-1214",
-      "effective_net_window_tokens": 1048576,
-      "max_output_tokens": 393216,
-      "lightweight": true,
-      "supported_efforts": ["off", "low", "high", "max"]
-    },
+    "deepseek-flash[1m]": {"clients": ["claude"], "served_version": "DeepSeek-V4.1-Flash-1214", "effective_net_window_tokens": 1048576, "max_output_tokens": 393216, "lightweight": true, "supported_efforts": ["off", "low", "high", "max"]},
     "deepseek-v4-pro": {
       "clients": ["dsh", "claude", "opencode"],
       "served_version": "DeepSeek-V4-Pro-0813",
@@ -119,33 +123,19 @@
       "max_output_tokens": 393216,
       "supported_efforts": ["none", "off", "low", "high", "max"]
     },
-    "deepseek-v4-pro[1m]": {
-      "clients": ["claude"],
-      "served_version": "DeepSeek-V4-Pro-0813",
-      "effective_net_window_tokens": 1048576,
-      "max_output_tokens": 393216,
-      "supported_efforts": ["off", "low", "high", "max"]
-    },
-    "deepseek-reasoner": {
-      "clients": ["claude", "dsh"],
-      "effective_net_window_tokens": 1048576,
-      "claude_untagged_net_window_tokens": 200000,
-      "supported_efforts": ["off", "low", "high", "max"]
-    },
-    "deepseek-chat": {
-      "clients": ["claude", "dsh"],
-      "effective_net_window_tokens": 1048576,
-      "claude_untagged_net_window_tokens": 200000,
-      "lightweight": true,
-      "supported_efforts": ["off", "low", "high", "max"]
-    },
-    "opencode/deepseek-v4.1-flash-free": {
-      "clients": ["opencode"],
-      "effective_net_window_tokens": 200000,
-      "auto_selectable": false,
-      "lightweight": true,
-      "supported_efforts": ["low", "high", "max"]
-    }
+    "deepseek-v4-pro[1m]": {"clients": ["claude"], "served_version": "DeepSeek-V4-Pro-0813", "effective_net_window_tokens": 1048576, "max_output_tokens": 393216, "supported_efforts": ["off", "low", "high", "max"]},
+    "deepseek-reasoner": {"clients": ["claude", "dsh"], "effective_net_window_tokens": 1048576, "claude_untagged_net_window_tokens": 200000, "supported_efforts": ["off", "low", "high", "max"]},
+    "deepseek-chat": {"clients": ["claude", "dsh"], "effective_net_window_tokens": 1048576, "claude_untagged_net_window_tokens": 200000, "lightweight": true, "supported_efforts": ["off", "low", "high", "max"]},
+    "k3.1-pro[1m]": {"clients": ["claude"], "card": "Kimi", "auto_selectable": false, "effective_net_window_tokens": 1048576, "supported_efforts": ["low", "high", "max"]},
+    "opencode/deepseek-v4.1-flash-free": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false, "lightweight": true, "supported_efforts": ["low", "high", "max"]},
+    "opencode/big-pickle": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false},
+    "opencode/flint-v1.1-free": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false},
+    "opencode/hy4-flash-free": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false, "lightweight": true},
+    "opencode/iceman-free": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false},
+    "opencode/mimo-v2.6-flash-free": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false, "lightweight": true},
+    "opencode/muse-ember-1.1-free": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false},
+    "opencode/nemotron-3.5-lightning-free": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false, "lightweight": true},
+    "opencode/nemotron-3.5-super-vl-free": {"clients": ["opencode"], "effective_net_window_tokens": 200000, "auto_selectable": false}
   },
   "selection_policy": {
     "token_budget_ratio": 0.4,
@@ -183,7 +173,7 @@
         "default_model": "openai/gpt-6.3-astra",
         "default_effort": "max",
         "provider_priority": ["openai", "google-ai-plan", "deepseek", "opencode"],
-        "blocked_auto_tokens": ["free"]
+        "blocked_auto_tokens": ["free", "big-pickle"]
       }
     },
     "roles": {

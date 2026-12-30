@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""零学科纯形式元逻辑核验（Lean 4.36.0）、证书格、仓外五项指纹锁、Expr 层匿名化、活档案与静态全貌 SVG 单元测试。"""
+"""零学科纯形式元逻辑核验（Lean 4.36.0）、命题状态优先级判定、工作区外五文件锁定摘要、Expr 层匿名化、课题基准文件与静态流程图 SVG 单元测试。"""
 from __future__ import annotations
 import ast
 import ctypes
@@ -94,10 +94,15 @@ class TestAxiomInputs(unittest.TestCase):
         for code, parts in (
             ("CODE_LINE_CITATION", dict(sec1="[依据][fn]", sec3="正文\n[fn]: ../install.py#L1-L5")),
             ("EMPTY_SECTION", dict(sec3="[id]: ../README.md")),
+            ("EMPTY_SECTION", dict(sec3=">\n> <!-- 仅注释 -->")),
             ("VOLATILE_COUNT", dict(sec2=base + "| 通过数 |\n| --- |\n| 5 |")),
+            ("VOLATILE_COUNT", dict(sec2=base + "| 通过数 |\n| --- |\n| [10](VERSION) |")),
             ("LINK_NOT_FILE", dict(sec2=base + "[文](../README.md/)")),
             ("LINK_NOT_FILE", dict(sec2=base + "[文](../README.md%2F)")),
-            ("", dict(sec2=base + r"[站](HTTPS://example.org) [文](..\README.md) [文](<..\README.md>)")),
+            ("LINK_NOT_FILE", dict(sec2=base + "[文](../README.md/.)")), ("LINK_NOT_FILE", dict(sec2=base + "[文](../README.md/%2e)")), ("NO_FILE_POINTER", dict(sec2="BATCH-2026-12-A [点](../README.md/%2e)")), ("INVALID_METADATA_VALUE", dict(header='---\nactive_batch_id: "N/A\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---')),
+            ("DUPLICATE_METADATA_KEY", dict(header="---\nactive_batch_id: N/A\nactive_batch_id: BATCH-2026-12-A\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---")), ("", dict(header="---\nactive_batch_id: N/A\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---", sec2=r"[文](..\README.md)")), ("", dict(header='---\nactive_batch_id: "N/A"\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---', sec2=r"[文](..\README.md)")),
+            ("", dict(sec2=base + r"[站](HTTPS://example.org) [文](..\README.md) [文](<..\README.md>) [索](<VERSION>)" + "\n[vref]: <VERSION>")),
+            ("BATCH_ID_NOT_IN_SEC2", dict(header="---\nactive_batch_id: B1\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---", sec2=r"批次 B1α 与 B1.2 [文](..\README.md)")), ("BATCH_ID_NOT_IN_SEC2", dict(header="---\nactive_batch_id: B42\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---", sec2='[文][r]\n\n[r]:\n  ..\\README.md\n  "文献 \\"摘录\\" B42"')), ("", dict(header="---\nactive_batch_id: B1\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---", sec2=r"Batch B1. [文](..\README.md)")), ("", dict(header="---\nactive_batch_id: B1\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---", sec2=r"Batch B1。[文](..\README.md)")),
         ):
             raw = _make_valid_anchor_text(**parts).encode()
             with self.subTest(parts=parts), mock.patch.object(core, "read_bounded_bytes", return_value=raw), \
@@ -114,9 +119,9 @@ class TestAxiomInputs(unittest.TestCase):
         tc = dict(lean_executable="lean", lean_bin_dir="", lean_sysroot="", lean_libdir="")
         aud = dict(ok=True, toolchain=tc, cache_dir=Path(), runner_cmd=["lean"], auditor_sha256="x")
         scan = dict(ok=True, rejected=False)
-        proof = dict(scan, slots=dict(consistent=True, proved=True), has_delta=False, t0_ok=False,
+        proof = dict(scan, target_name="phi", slots=dict(consistent=True, proved=True), has_delta=False, t0_ok=False,
                      delta_conjunct_count=0, delta_t1_verified=[], used_axioms=[], exempt_nd_fields=[])
-        for phase, changes in ((0, {}), (3, {}), (-1, dict(slots=dict(consistent="false", proved="false"))),
+        for phase, changes in ((-1, {}), (0, {}), (3, {}), (-1, dict(slots=dict(consistent="false", proved="false"))),
                                (-1, dict(delta_conjunct_count=None)), (-1, dict(has_delta="false"))):
             steps = [(subprocess.CompletedProcess([], int(i == phase), json.dumps(obj), ""), "")
                      for i, obj in enumerate((scan, {}, {}, proof | changes))]
@@ -126,8 +131,95 @@ class TestAxiomInputs(unittest.TestCase):
                     mock.patch.object(meta_audit, "verify_project_lock", return_value=dict(ok=True, lock_status="UNPINNED_DRAFT")):
                 tmp.return_value.__enter__.return_value = "."
                 rep = meta_audit.audit_claim(claim_path=KERNEL_LEAN, axioms_path=KERNEL_LEAN, _precompiled_aud=aud)
-                self.assertFalse(rep["ok"], rep)
-                self.assertTrue(rep["rejected"])
+                if phase == -1 and not changes:
+                    self.assertEqual((rep["ok"], rep["rejected"], rep["claim_status"]), (True, False, "PROVED"), rep)
+                else:
+                    self.assertFalse(rep["ok"], rep)
+                    self.assertTrue(rep["rejected"])
+
+    def test_u1_manifest_anchor_cache_and_panorama_regressions(self) -> None:
+        # 1) 内核回执 target_name 防错位与构建锁超时下界 >= 390s
+        self.assertGreaterEqual(meta_audit._AUDITOR_BUILD_LOCK_TIMEOUT_SEC, 390)
+        good_k = {
+            "ok": True, "rejected": False, "target_name": "phi", "slots": {"proved": True},
+            "has_delta": False, "t0_ok": True, "delta_conjunct_count": 0, "delta_t1_verified": [],
+            "exempt_nd_fields": [], "used_axioms": [],
+        }
+        self.assertTrue(meta_audit._valid_kernel_result(good_k, expected_target="phi"))
+        self.assertFalse(meta_audit._valid_kernel_result(good_k, expected_target="other_phi"))
+        # 2) delta_t3 不隐式替代 model_pos
+        lat_t3 = meta_audit.evaluate_certificate_lattice(
+            rejected=False, lock_status="UNPINNED_DRAFT", assume_consistent=False,
+            slots={"delta_t3": True, "cond_proof": True}, has_delta=True, t0_ok=True,
+            delta_conjunct_count=1, delta_t1_verified=[False],
+        )
+        self.assertFalse(lat_t3["derived_closure"]["M_pos"])
+        self.assertEqual(lat_t3["claim_status"], "OPEN")
+        # 3) panorama 节点顺序（第二道隔离重编先于第三道 Ctx 文法与 ND(c)）及豁免与 model_pos 说明
+        svg = panorama.render_panorama_svg()
+        self.assertLess(svg.index("第二道：隔离沙盒重编"), svg.index("第三道：Ctx 文法、ND(c)"))
+        self.assertTrue(all(tok in svg for tok in ("exempt_nd_fields", "model_pos", "重命名字段与非保留声明（跳过已有名称）", "定义体与定理类型一致", "分级所需见证组合未齐备，须人工核查展开式", "UNWITNESSED（分级证据未齐备，须人工核查）"))); guide_txt = (REPO_ROOT / "docs" / "axiom-machine-guide.md").read_text(encoding="utf-8"); self.assertNotIn("缺模型见证", svg); self.assertTrue(guide_txt.index("第二道") < guide_txt.index("collectAxioms") < guide_txt.index("Kernel.Environment.replay") < guide_txt.index("第三道"))
+        self.assertFalse(meta_audit._parse_axiom_lock_config(Path(), raw_bytes=("[" * 2000 + "]" * 2000).encode())[0])
+        with tempfile.TemporaryDirectory(prefix="test-u1-fast-") as tmp:
+            t = Path(tmp)
+            # 4) 同步盘临时目录下活跃读锁对 _prune_auditor_cache 可见且枚举异常保守跳过
+            sync_kma = t / "OneDrive" / "kma"
+            d_cur = sync_kma / "1111111111111111-222222222222-4.36.0"
+            d_act = sync_kma / "3333333333333333-444444444444-4.36.0"
+            d_cur.mkdir(parents=True); d_act.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(t / "st"), "XDG_STATE_HOME": str(t / "st")}):
+                with meta_audit._auditor_use({"cache_dir": d_act}):
+                    os.utime(d_act, (1_700_000_000.0, 1_700_000_000.0)); meta_audit._prune_auditor_cache(d_cur); self.assertTrue(d_act.is_dir())
+                os.utime(d_act, (1_700_000_000.0, 1_700_000_000.0)); real_sd = os.scandir; sd_hits: list[str] = []
+                with mock.patch.object(os, "scandir", side_effect=lambda p: (sd_hits.append(Path(p).name), (_ for _ in ()).throw(PermissionError("denied")))[1] if Path(p).name == d_act.name else real_sd(p)):
+                    meta_audit._prune_auditor_cache(d_cur); self.assertTrue(d_act.is_dir() and sd_hits == [d_act.name])
+            # 5) 夹具清单损坏 JSON、版本不符、缺键、同源异径重复命题对与期望禁止冲突校验
+            fx = t / "fx"; (fx / "cases").mkdir(parents=True)
+            for fn, txt in (("a.lean", "import Init\n"), ("a2.lean", "import Init\n"), ("c.lean", "import Init\nimport ProjectAxioms\n"), ("c2.lean", "import Init\nimport ProjectAxioms\n")):
+                (fx / "cases" / fn).write_text(txt, encoding="utf-8")
+            base_row = {
+                "case_id": "c1", "category": "positive", "files": {"project_axioms": "cases/a.lean", "claim": "cases/c.lean"},
+                "expected_rejection": False, "rejection_code": None, "expected_claim_status": "OPEN",
+                "expected_delta_status": None, "forbidden_claim_statuses": [], "forbidden_delta_statuses": [],
+            }
+            for bad_raw in (
+                "{corrupt", json.dumps({"lean_version": "4.35.0", "cases": [base_row]}),
+                json.dumps({"lean_version": "4.36.0", "cases": [{k: v for k, v in base_row.items() if k != "expected_claim_status"}]}),
+                json.dumps({"lean_version": "4.36.0", "cases": [base_row, {**base_row, "case_id": "c2"}]}),
+                json.dumps({"lean_version": "4.36.0", "cases": [base_row, {**base_row, "case_id": "c2", "files": {"project_axioms": "cases/a2.lean", "claim": "cases/c2.lean"}}]}),
+                json.dumps({"lean_version": "4.36.0", "cases": [{**base_row, "category": "attack", "expected_rejection": True, "rejection_code": "X", "expected_claim_status": "REJECTED", "forbidden_claim_statuses": ["LOCK_BROKEN"]}]}),
+                json.dumps({"lean_version": "4.36.0", "cases": [{**base_row, "category": "attack", "expected_rejection": True, "rejection_code": "X", "expected_claim_status": "PROVED"}]}), json.dumps({"lean_version": "4.36.0", "cases": [{**base_row, "category": "attack", "expected_rejection": True, "rejection_code": "X", "expected_claim_status": "REJECTED", "expected_delta_status": "UNWITNESSED"}]}),
+                json.dumps({"lean_version": "4.36.0", "cases": [{**base_row, "expected_claim_status": "PREMISES_INCONSISTENT", "expected_delta_status": "STRICT_SUFFICIENT"}]}), json.dumps({"lean_version": "4.36.0", "cases": [{**base_row, "expected_delta_status": "STRICT_SUFFICIENT"}]}), json.dumps({"lean_version": "4.36.0", "cases": [{**base_row, "expected_delta_status": "EQUIVALENT_MOD_GAMMA"}]}),
+            ):
+                (fx / "manifest.json").write_text(bad_raw, encoding="utf-8")
+                self.assertFalse(cae_axioms._verify_static_fixtures_manifest(fx, KERNEL_LEAN)["ok"], bad_raw)
+                self.assertFalse(meta_audit.run_fixture_suite(fx, kernel_lean_path=KERNEL_LEAN)["ok"], bad_raw)
+            (fx / "manifest.json").write_text(json.dumps({"lean_version": "4.36.0", "cases": [{**base_row, "category": "attack", "expected_rejection": True, "rejection_code": "SYNTAX_SCAN_TIMEOUT", "expected_claim_status": "REJECTED"}]}), encoding="utf-8")
+            ac_side = lambda **kw: {"ok": False, "rejected": True, "rejection_code": "SYNTAX_SCAN_TIMEOUT", "claim_status": "LOCK_BROKEN", "delta_status": None} if Path(kw["axioms_path"]).parent == fx / "cases" else ({"ok": True, "rejected": False, "claim_status": "PROVED"} if Path(kw["axioms_path"]).parent.name == "out" else {"ok": True, "rejected": True, "claim_status": "LOCK_BROKEN", "failed_module": "Claim", "rejection_code": "LEAN_COMPILE_ERROR"})
+            with mock.patch.object(meta_audit, "ensure_compiled_auditor", return_value={"ok": True, "mode": "olean", "toolchain": {"lean_version": "4.36.0", "lean_executable": "lean", "lean_bin_dir": "", "lean_sysroot": "", "lean_libdir": ""}}), mock.patch.object(meta_audit, "anonymize_lean_files", return_value={"ok": True, "roundtrip_verified": True}), mock.patch.object(meta_audit, "_run_subprocess", side_effect=lambda cmd, **_: (Path(cmd[2]).write_bytes(b"1"), (subprocess.CompletedProcess(cmd, 0, "", ""), ""))[1]) as sp_m, mock.patch.object(meta_audit, "audit_claim", side_effect=ac_side):
+                s_fail = meta_audit.run_fixture_suite(fx, kernel_lean_path=KERNEL_LEAN); self.assertEqual((s_fail["ok"], s_fail["anonymize_roundtrip_ok"], s_fail["forged_olean_blocked"], [f["case_id"] for f in s_fail["failures"]], "ok 期望 True" in s_fail["failures"][0]["reasons"][0], sp_m.call_count), (False, True, True, ["c1"], True, 2))
+            # 6) anchor_audit 五项修复回归
+            repo = t / "repo"; (repo / "docs").mkdir(parents=True); (repo / ".cae").mkdir()
+            (repo / "docs" / "spec.md").write_text("# spec\n", encoding="utf-8")
+            anc = repo / ".cae" / "project_anchors.md"
+            anc.write_text(_make_valid_anchor_text(
+                sec1="- 通用载体不限定为自然数，上位模型不预设具体实数载体；考察极小多项式、极大理想、极小值与极大值。",
+                sec2="- 现役批次 `BATCH-2026-12-A`，规范见 [条目](../docs/spec.md#test_1)。",
+            ), encoding="utf-8")
+            rep_ok = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+            self.assertTrue(rep_ok["ok"], rep_ok["violations"])
+            for exp_code, bad_txt in (
+                ("ANCHOR_UNCLOSED_CODE_FENCE", _make_valid_anchor_text() + "\n```python\nx = 1\n"),
+                ("ANCHOR_SEC1_CODE_LINE_CITATION", _make_valid_anchor_text(sec1="- 见 [实现](../src/solver%2Epy%23L10)。")),
+                ("ANCHOR_SEC2_NO_FILE_POINTER", _make_valid_anchor_text(sec2="- `BATCH-2026-12-A` [空白]( ../docs/spec.md)。")),
+                ("ANCHOR_INVALID_METADATA_VALUE", _make_valid_anchor_text(
+                    header="---\nactive_batch_id: BATCH-2026-12-A\nlast_reorganized_at: 2026-12-15T18:00Z\n---"
+                )), ("ANCHOR_BATCH_ID_NOT_IN_SEC2", _make_valid_anchor_text(header="---\nactive_batch_id: R1_\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---", sec2="- 批次 R1_2 [规范](../docs/spec.md)。\n\n[R1_]: ../docs/spec.md")), ("ANCHOR_BATCH_ID_NOT_IN_SEC2", _make_valid_anchor_text(header="---\nactive_batch_id: RUN-17\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---", sec2="- 见 [规范][r]。\n\n[r]:\n  ../docs/spec.md\n  \"RUN-17\"")),
+            ):
+                anc.write_text(bad_txt, encoding="utf-8")
+                r_bad = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+                self.assertFalse(r_bad["ok"], exp_code)
+                self.assertIn(exp_code, {v["code"] for v in r_bad["violations"]})
 
 
 class TestZeroDomainAxiomEngine(unittest.TestCase):
@@ -832,6 +924,511 @@ class TestZeroDomainAxiomEngine(unittest.TestCase):
                 with mock.patch.object(meta_audit.core, "read_bounded_bytes", side_effect=_lk_read):
                     lk_rep = meta_audit._lock_project_impl(proj, kernel_lean_path=KERNEL_LEAN, tty_io=lambda ch: ch)
                 self.assertEqual(([(r["t0_ok"], r["t0_reason"], r["delta_status"]) for p in (ig3_cl, ig4_cl) for r in (meta_audit.audit_claim(axioms_path=c3a_ax, claim_path=p, kernel_lean_path=KERNEL_LEAN),)], (lk_rep["ok"], lk_cnt.get(kma_res), lk_cnt.get(ax_resolved), lk_cnt.get(cfg_res), "StagedAxioms.lean" in {p.name for p in lk_cnt})), ([(False, "DELTA_REFERENCES_GAMMA_OR_TARGET", "REJECTED"), (False, "DELTA_CONTAINS_NON_INIT_CONSTANT", "REJECTED")], (True, 1, 1, 1, False)))
+
+    def test_u1_kernel_anonymize_slots_and_d3_lock_regressions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-u1-lean-") as tmp:
+            t = Path(tmp)
+            ax = t / "DepAx.lean"; cl = t / "DepCl.lean"
+            ax.write_text(
+                "import Init\nstructure Ctx where\n  «X» : Type\n  R : «X» → «X» → Prop\n"
+                "def build (X : Type) (R : X → X → Prop) : Ctx := { X, R }\n"
+                "def buildMk (X : Type) (R : X → X → Prop) : Ctx := Ctx.mk (X := X) (R := R)\n"
+                "def helperFlag : Bool := true\n"
+                "def Ctx.topic (c : Ctx) : Prop := ∀ (x : c.X), c.R x x ∨ ¬ c.R x x\ndef Ctx.ndrec (c : Ctx) : Prop := c.topic\ndef Ctx.eq_1 (c : Ctx) : Prop := c.ndrec ∧ Ctx.ndrec c\n"
+                "def Gamma (c : Ctx) : Prop := c.topic ∧ Ctx.topic c\n"
+                "def phi (c : Ctx) : Prop := ∀ (Z_002 Z_003 Z_004 : Bool), helperFlag = true ∧ c.topic\n",
+                encoding="utf-8",
+            )
+            cl.write_text(
+                "import Init\nimport ProjectAxioms -- trailing comment\n"
+                "def ND (c : Ctx) : Prop := (∃ (a b : c.X), a ≠ b) ∧ ((∃ x1 x2, c.R x1 x2) ∧ (∃ y1 y2, ¬ c.R y1 y2))\n"
+                "namespace Claim\ndef localHelper (Z_005 : Bool) : Bool := Z_005\n"
+                "theorem consistent : ∃ (c : Ctx), ND c ∧ Gamma c :=\n"
+                "  ⟨{ X := Bool, R := fun a b => a = true ∧ b = true },\n"
+                "   ⟨⟨true, false, Bool.noConfusion⟩, ⟨⟨true, true, ⟨rfl, rfl⟩⟩, ⟨false, false, fun h => Bool.noConfusion h.1⟩⟩⟩,\n"
+                "   ⟨fun _ => Classical.em _, fun _ => Classical.em _⟩⟩\n"
+                "theorem proved : ∀ (c : Ctx), Gamma c → phi c := fun _ hg _ _ _ => ⟨rfl, hg.1⟩\nend Claim\n",
+                encoding="utf-8",
+            )
+            same = t / "same"; same.mkdir()
+            for fn in ("ProjectAxioms.lean", "AnonProjectAxioms.lean"):
+                (same / fn).write_text(ax.read_text(encoding="utf-8"), encoding="utf-8")
+                self.assertFalse(meta_audit.anonymize_lean_files(axioms_path=same / fn, output_dir=same, kernel_lean_path=KERNEL_LEAN)["ok"])
+            out_d = t / "anon_out"
+            ar = meta_audit.anonymize_lean_files(axioms_path=ax, claim_path=cl, output_dir=out_d, kernel_lean_path=KERNEL_LEAN)
+            self.assertTrue(ar["ok"] and ar["roundtrip_verified"], ar)
+            self.assertIn("Ctx.topic", ar["const_map"]); self.assertTrue("Ctx.ndrec" in ar["const_map"] and "Ctx.eq_1" in ar["const_map"] and "ndrec" not in ar["anonymized_sources"]["project_axioms"])
+            self.assertTrue({"Z_002", "Z_003", "Z_004", "Z_005"}.isdisjoint(set(ar["field_map"].values())))
+            self.assertTrue(":= X" in ar["anonymized_sources"]["project_axioms"] and "(Z_001 := X)" in ar["anonymized_sources"]["project_axioms"] and "«X»" not in ar["anonymized_sources"]["project_axioms"])
+            (out_d / "ProjectAxioms.lean").write_text("OLD_AX", encoding="utf-8"); (out_d / "Claim.lean").write_text("OLD_CL", encoding="utf-8"); real_aw = core.atomic_write_text; real_awb = core.atomic_write_bytes
+            with mock.patch.object(core, "atomic_write_text", side_effect=lambda p, s, **kw: (_ for _ in ()).throw(OSError("boom")) if Path(p) == out_d / "Claim.lean" else real_aw(p, s, **kw)):
+                self.assertFalse(meta_audit.anonymize_lean_files(axioms_path=ax, claim_path=cl, output_dir=out_d, kernel_lean_path=KERNEL_LEAN)["ok"])
+            self.assertEqual(((out_d / "ProjectAxioms.lean").read_text(encoding="utf-8"), (out_d / "Claim.lean").read_text(encoding="utf-8")), ("OLD_AX", "OLD_CL"))
+            with mock.patch.object(core, "atomic_write_text", side_effect=lambda p, s, **kw: ((out_d / "ProjectAxioms.lean").write_text("EXT_AX", encoding="utf-8"), (_ for _ in ()).throw(OSError("boom")))[1] if Path(p) == out_d / "Claim.lean" else real_aw(p, s, **kw)): self.assertTrue(not meta_audit.anonymize_lean_files(axioms_path=ax, claim_path=cl, output_dir=out_d, kernel_lean_path=KERNEL_LEAN)["ok"] and (out_d / "ProjectAxioms.lean").read_text(encoding="utf-8") == "EXT_AX")
+            with mock.patch.object(core, "atomic_write_text", side_effect=lambda p, s, **kw: (_ for _ in ()).throw(OSError("boom")) if Path(p) == out_d / "Claim.lean" else real_aw(p, s, **kw)), mock.patch.object(core, "atomic_write_bytes", side_effect=lambda p, b, **kw: (_ for _ in ()).throw(OSError("rb_err")) if (Path(p) == out_d / "ProjectAxioms.lean" and b == b"EXT_AX") else real_awb(p, b, **kw)): rb_r = meta_audit.anonymize_lean_files(axioms_path=ax, claim_path=cl, output_dir=out_d, kernel_lean_path=KERNEL_LEAN); self.assertTrue(not rb_r["ok"] and rb_r.get("rollback_failed") and "回滚恢复失败" in rb_r["error"])
+            ar = meta_audit.anonymize_lean_files(axioms_path=ax, claim_path=cl, output_dir=out_d, kernel_lean_path=KERNEL_LEAN); reaud = meta_audit.audit_claim(axioms_path=out_d / "ProjectAxioms.lean", claim_path=out_d / "Claim.lean", kernel_lean_path=KERNEL_LEAN)
+            self.assertEqual((reaud["rejected"], reaud["claim_status"]), (False, "PROVED"), reaud)
+            sx = t / "Sx.lean"; sx.write_text("import Init\nstructure Ctx where\n  x : Nat\ndef build (x : Nat) : Ctx := { x }\ndef build2 (x : Nat) : Ctx := Ctx.mk (x := x)\ndef Ctx.make := Ctx.mk\ndef build3 (x : Nat) : Ctx := let make := Ctx.mk; make (x := x)\ndef build4 (x : Nat) : Ctx := Ctx.make (x := x)\ndef userFn (x : Nat) : Ctx := Ctx.mk x\ndef build5 (x : Nat) : Ctx := userFn (x := x)\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := True\n", encoding="utf-8")
+            sr = meta_audit.anonymize_lean_files(axioms_path=sx, kernel_lean_path=KERNEL_LEAN); ssrc = sr["anonymized_sources"]["project_axioms"]; self.assertTrue(sr["ok"] and sr["roundtrip_verified"] and "{ Z_001 := x }" in ssrc and "Ctx.mk (Z_001 := x)" in ssrc and "make (Z_001 := x)" in ssrc and f"{sr['const_map']['Ctx.make']} (Z_001 := x)" in ssrc and f"{sr['const_map']['userFn']} (x := x)" in ssrc, sr)
+            bx = t / "Bx.lean"; bx.write_text("import Init\nstructure Ctx where\n  X : Type\n  R : X → X → Prop\ndef Ctx.sample := (if True then Ctx.mk else Ctx.mk) (X := Bool) Eq\ndef Ctx.sampleD := (if _ : True then Ctx.mk else Ctx.mk) (X := Bool) Eq\ndef Ctx.sampleC := (cond true Ctx.mk Ctx.mk) (X := Bool) Eq\ndef Ctx.sampleId := " + ("id (" * 40) + "Ctx.mk" + (")" * 40) + " (X := Bool) Eq\ndef other (X : Type) (R : X → X → Prop) : Ctx := Ctx.mk X R\ndef Ctx.sampleKeep := (if True then other else Ctx.mk) (X := Bool) Eq\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := True\n", encoding="utf-8"); br = meta_audit.anonymize_lean_files(axioms_path=bx, kernel_lean_path=KERNEL_LEAN); bsrc = br["anonymized_sources"]["project_axioms"]; self.assertTrue(br["ok"] and br["roundtrip_verified"] and bsrc.count("(Z_001 := Bool)") == 4 and bsrc.count("(X := Bool)") == 1, br)
+            mfx = t / "mfx"; mfx.mkdir(); (mfx / "a.lean").write_text(sx.read_text(encoding="utf-8"), encoding="utf-8"); (mfx / "c.lean").write_text("import Init\nimport ProjectAxioms\n", encoding="utf-8"); self.assertEqual([((mfx / "manifest.json").write_text(json.dumps({"lean_version": "4.36.0", "cases": [{"case_id": "m1", "category": "positive", "files": {"project_axioms": "a.lean", "claim": "c.lean"}, "expected_rejection": False, "rejection_code": None, "expected_claim_status": "OPEN", "expected_delta_status": ds, "forbidden_claim_statuses": [], "forbidden_delta_statuses": []}]}), encoding="utf-8"), meta_audit.validate_fixtures_manifest(mfx)["ok"])[1] for ds in (None, "UNWITNESSED", "REJECTED", "STRICT_SUFFICIENT")], [True, True, True, False])
+            qx = t / "Qx.lean"; qx.write_text("import Init\nstructure Ctx where\n  «X.Y» : Type\n  «X Y» : «X.Y» → Prop\ndef _helper : Nat := 1\ndef «a.b» (c : Ctx) («X.Y» : Type) («X Y» : «X.Y» → Prop) : Nat := let _ : Ctx × Ctx := ({ «X.Y», «X Y» }, Ctx.mk («X.Y» := c.«X.Y») («X Y» := c.«X Y»)); _helper\ndef Gamma (c : Ctx) : Prop := «a.b» c c.«X.Y» c.«X Y» = _helper\ndef phi (c : Ctx) : Prop := Gamma c\n", encoding="utf-8"); qr = meta_audit.anonymize_lean_files(axioms_path=qx, kernel_lean_path=KERNEL_LEAN); qsrc = qr.get("anonymized_sources", {}).get("project_axioms", ""); self.assertTrue(qr["ok"] and qr["checked_declarations"] == 6 and "«a." not in qsrc and "c.«" not in qsrc and "{ Z_001 := «X.Y», Z_002 := «X Y» }" in qsrc, qr)
+            # 前导零 delta_t1_01、跨文件 Claim.* 与缺失载体相异见证细分错误码
+            cl_lz, ax_cr, cl_em, cl_nd = t / "Lz.lean", t / "CrAx.lean", t / "EmCl.lean", t / "NdCar.lean"
+            cl_lz.write_text("import Init\nimport ProjectAxioms\nnamespace Claim\ndef delta (c : Ctx) : Prop := ∀ x, c.R x x\ntheorem delta_t1_01 : True := trivial\nend Claim\n", encoding="utf-8")
+            ax_cr.write_text("import Init\nstructure Ctx where\n  X : Type\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := True\ndef Claim.delta (_ : Ctx) : Prop := True\n", encoding="utf-8")
+            cl_em.write_text("import Init\nimport ProjectAxioms\n", encoding="utf-8")
+            cl_nd.write_text(
+                "import Init\nimport ProjectAxioms\nnamespace Claim\n"
+                "theorem consistent : ∃ (c : Ctx), ((∃ x1 x2, c.R x1 x2) ∧ (∃ y1 y2, ¬ c.R y1 y2)) ∧ Gamma c :=\n"
+                "  ⟨{ X := Bool, R := fun a b => a = true ∧ b = true },\n"
+                "   ⟨⟨true, true, ⟨rfl, rfl⟩⟩, ⟨false, false, fun h => Bool.noConfusion h.1⟩⟩,\n"
+                "   ⟨fun _ => Classical.em _, fun _ => Classical.em _⟩⟩\nend Claim\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(meta_audit.audit_claim(axioms_path=ax, claim_path=cl_lz, kernel_lean_path=KERNEL_LEAN)["rejection_code"], "INVALID_SLOT_SIGNATURE")
+            self.assertEqual(meta_audit.audit_claim(axioms_path=ax_cr, claim_path=cl_em, kernel_lean_path=KERNEL_LEAN)["rejection_code"], "INVALID_SLOT_SIGNATURE")
+            self.assertEqual(meta_audit.audit_claim(axioms_path=ax, claim_path=cl_nd, kernel_lean_path=KERNEL_LEAN)["rejection_code"], "INVALID_SLOT_ND_CARRIER")
+            # D3 草稿与外部旧副本区分 + lock-project 挑战后 SHA-256 复核
+            proj = t / "proj"; (proj / ".cae").mkdir(parents=True)
+            p_ax, p_cfg, p_cl = proj / ".cae" / "project_axioms.lean", proj / ".cae" / "axiom_lock.json", proj / "Claim.lean"
+            orig_txt = "import Init\nstructure Ctx where\n  X : Type\ndef Gamma (_ : Ctx) : Prop := True\ndef phi (_ : Ctx) : Prop := True\n"
+            p_ax.write_text(orig_txt, encoding="utf-8")
+            p_cfg.write_text('{"schema_version":"1.0","target":"phi","assume_consistent":true,"exempt_nd_fields":[]}\n', encoding="utf-8")
+            p_cl.write_text("import Init\nimport ProjectAxioms\nnamespace Claim\ntheorem proved : ∀ c, Gamma c → phi c := fun _ _ => trivial\nend Claim\n", encoding="utf-8")
+            race = meta_audit._lock_project_impl(proj, kernel_lean_path=KERNEL_LEAN, tty_io=lambda ch: (p_ax.write_text(orig_txt + "-- race\n", encoding="utf-8"), ch)[1])
+            self.assertFalse(race["ok"]); self.assertEqual((race.get("reverify_reason"), meta_audit._reverify_files_atomic_snapshot([("miss", t / "no.lean", "0" * 64, 64)]), meta_audit._reverify_files_atomic_snapshot([("dir", t, "0" * 64, 64)])), ("digest_mismatch", "existence_changed:miss", "read_or_stat_error:dir")); p_ax.write_text(orig_txt, encoding="utf-8"); real_ac = meta_audit.audit_claim
+            with mock.patch.object(meta_audit, "audit_claim", side_effect=lambda **kw: (p_ax.write_text(orig_txt + "-- mid\n", encoding="utf-8"), real_ac(**kw))[1]):
+                self.assertFalse(meta_audit._lock_project_impl(proj, kernel_lean_path=KERNEL_LEAN, tty_io=lambda ch: ch)["ok"])
+            p_ax.write_text(orig_txt, encoding="utf-8"); saved_cfg = p_cfg.read_text(encoding="utf-8"); real_rv = meta_audit._reverify_files_atomic_snapshot
+            with mock.patch.object(os, "name", "posix"), mock.patch("builtins.open", side_effect=lambda p, mode="r", **_: (_ for _ in ()).throw(OSError("r+")) if "+" in mode else mock.mock_open(read_data="ABCD2345\n")()) as m_op: self.assertEqual((meta_audit._prompt_tty_challenge("ABCD2345", proj, "a" * 64).strip(), [c.args[1] for c in m_op.call_args_list]), ("ABCD2345", ["w", "r"]))
+            p_cfg.unlink()
+            with mock.patch.object(meta_audit, "_reverify_files_atomic_snapshot", side_effect=lambda chks: (p_cfg.write_text('{"ext":1}\n', encoding="utf-8"), "axiom_lock.json")[1] if len(chks) == 5 else real_rv(chks)): self.assertTrue(not meta_audit._lock_project_impl(proj, kernel_lean_path=KERNEL_LEAN, tty_io=lambda ch: ch)["ok"] and p_cfg.read_text(encoding="utf-8") == '{"ext":1}\n')
+            p_cfg.write_text(saved_cfg, encoding="utf-8"); self.assertTrue(meta_audit._lock_project_impl(proj, kernel_lean_path=KERNEL_LEAN, tty_io=lambda ch: ch)["ok"])
+            draft_ax = proj / "draft.lean"; draft_ax.write_text(orig_txt + "-- draft\n", encoding="utf-8")
+            r_draft = meta_audit.audit_claim(project_root=proj, axioms_path=draft_ax, claim_path=p_cl, require_lock=False, kernel_lean_path=KERNEL_LEAN)
+            self.assertEqual((r_draft["rejected"], r_draft["lock_status"], r_draft["claim_status"]), (False, "UNPINNED_DRAFT", "OPEN"), r_draft)
+            old_cp = t / "old.lean"; old_cp.write_text(orig_txt, encoding="utf-8"); self.assertEqual(p_ax.read_text(encoding="utf-8"), orig_txt)
+            r_ext = meta_audit.audit_claim(project_root=proj, axioms_path=old_cp, claim_path=p_cl, require_lock=True, kernel_lean_path=KERNEL_LEAN)
+            self.assertEqual((r_ext["rejected"], r_ext["claim_status"], r_ext["rejection_code"], r_ext["mismatched_fields"]), (True, "LOCK_BROKEN", "LOCK_FINGERPRINT_MISMATCH", ["project_axioms_sha256"]), r_ext)
+            p_ax.write_text(orig_txt + "-- tampered\n", encoding="utf-8")
+            r_old = meta_audit.audit_claim(project_root=proj, axioms_path=old_cp, claim_path=p_cl, require_lock=True, kernel_lean_path=KERNEL_LEAN); self.assertEqual((r_old["rejected"], r_old["claim_status"], r_old["rejection_code"]), (True, "LOCK_BROKEN", "LOCK_FINGERPRINT_MISMATCH"), r_old)
+
+    def test_anonymize_partial_app_typed_args_and_shadowing_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-anon-papp-") as tmp:
+            t = Path(tmp)
+            ax1 = t / "PartialTypedAx.lean"
+            cl1 = t / "PartialTypedCl.lean"
+            ax1.write_text(
+                "import Init\n"
+                "structure Ctx where\n"
+                "  X : Type\n"
+                "  R : X → X → Prop\n\n"
+                "def Ctx.below := (Ctx.mk (Bool : Type)) (R := Eq)\n"
+                "def partialNamedTyped := (Ctx.mk (X := (Bool : Type))) (R := Eq)\n"
+                "def headAscrDirect := (Ctx.mk : (X : Type) → (R : X → X → Prop) → Ctx) (X := Bool) (R := Eq)\n"
+                "def headAscrId := (id Ctx.mk : (X : Type) → (R : X → X → Prop) → Ctx) (X := Bool) (R := Eq)\n"
+                "def headShow := (show (X : Type) → (R : X → X → Prop) → Ctx from Ctx.mk) (X := Bool) (R := Eq)\n"
+                "def headLetTyped := (let f : (X : Type) → (R : X → X → Prop) → Ctx := Ctx.mk; f) (X := Bool) (R := Eq)\n"
+                "def argLetTyped := (let b : Type := Bool; Ctx.mk b) (R := Eq)\n"
+                "def shadowHelper (R : Type) := Ctx.mk R\n"
+                "def useShadowKeep := shadowHelper (R := Bool) Eq\n"
+                "def useShadowConsumed := (shadowHelper Bool) (R := Eq)\n"
+                "def useLamKeep := (fun (X : Type) (R : X → X → Prop) => Ctx.mk X R) (X := Bool) (R := Eq)\n"
+                "def useLamPartialKeep := ((fun (X : Type) (R : X → X → Prop) => Ctx.mk X R) Bool) (R := Eq)\n"
+                "def useLamPartialRen := ((fun (R : Type) => Ctx.mk R) Bool) (R := Eq)\n"
+                "def condRevCtorFirst := (cond (y := fun (A : Type) R => Ctx.mk A R) (x := Ctx.mk) true) (X := Bool) (R := Eq)\n"
+                "def condRevUserFirst := (cond (y := Ctx.mk) (x := fun (X : Type) R => Ctx.mk X R) true) (X := Bool) (R := Eq)\n"
+                "def iteRevCtorFirst := (ite (e := fun (A : Type) R => Ctx.mk A R) (t := Ctx.mk) True) (X := Bool) (R := Eq)\n"
+                "def iteRevUserFirst := (ite (e := Ctx.mk) (t := fun (X : Type) R => Ctx.mk X R) True) (X := Bool) (R := Eq)\n"
+                "def diteRevCtorFirst := (dite (e := fun _ (A : Type) R => Ctx.mk A R) (t := fun _ => Ctx.mk) True) (X := Bool) (R := Eq)\n"
+                "def diteRevUserFirst := (dite (e := fun _ => Ctx.mk) (t := fun _ (X : Type) R => Ctx.mk X R) True) (X := Bool) (R := Eq)\n"
+                "def condNamedCondUser := (cond (c := true) (fun (X : Type) R => Ctx.mk X R) Ctx.mk) (X := Bool) (R := Eq)\n"
+                "def condNamedCondCtor := (cond (c := true) Ctx.mk (fun (X : Type) R => Ctx.mk X R)) (X := Bool) (R := Eq)\n"
+                "def iteNamedCondUser := (ite (c := True) (h := instDecidableTrue) (fun (X : Type) R => Ctx.mk X R) Ctx.mk) (X := Bool) (R := Eq)\n"
+                "def iteNamedCondCtor := (ite (α := _) (c := True) Ctx.mk (fun (X : Type) R => Ctx.mk X R)) (X := Bool) (R := Eq)\n"
+                "def diteNamedCondUser := (dite (c := True) (h := instDecidableTrue) (fun _ (X : Type) R => Ctx.mk X R) (fun _ => Ctx.mk)) (X := Bool) (R := Eq)\n"
+                "def diteNamedCondCtor := (dite (c := True) (fun _ => Ctx.mk) (fun _ (X : Type) R => Ctx.mk X R)) (X := Bool) (R := Eq)\n"
+                "def viaId := fun (T : Type) => id (fun R => Ctx.mk T R)\ndef useViaId := (viaId Bool) (R := Eq)\ndef viaIdAscr := fun (T : Type) => (id (fun R => Ctx.mk T R) : _)\ndef useViaIdAscr := (viaIdAscr Bool) (R := Eq)\ndef viaTwo := (id id) (fun R => Ctx.mk Bool R)\ndef useViaTwo := viaTwo (R := Eq)\ndef viaAtTwo := (@id _ id) (fun R => Ctx.mk Bool R)\ndef useViaAtTwo := viaAtTwo (R := Eq)\ndef ctorViaTwo := (id id) (Ctx.mk Bool)\ndef useCtorViaTwo := ctorViaTwo (R := Eq)\ndef useFlatViaTwo := (id id) (fun R => Ctx.mk Bool R) (R := Eq)\ndef useFlatCtorTwo := (id id) Ctx.mk (X := Bool) (R := Eq)\n"
+                "def pipeL := (cond true <| fun (X : Type) => Ctx.mk X) Ctx.mk\ndef usePipeL := pipeL (X := Bool) (R := Eq)\ndef pipeD := (cond true $ fun (X : Type) => Ctx.mk X) Ctx.mk\ndef usePipeD := pipeD (X := Bool) (R := Eq)\ndef pipeR := ((fun (X : Type) => Ctx.mk X) |> cond true) Ctx.mk\ndef usePipeR := pipeR (X := Bool) (R := Eq)\ndef pipeLet := let f := fun (X : Type) => Ctx.mk X; (cond true <| f) Ctx.mk\ndef usePipeLet := pipeLet (X := Bool) (R := Eq)\ndef grouped := fun (p q : Bool) => Ctx.mk (if p && q then Bool else Nat)\ndef useGrouped := grouped true true (R := Eq)\ndef groupedSh := fun (X q : Bool) => Ctx.mk (if X && q then Bool else Nat)\ndef useGroupedSh := groupedSh (X := true) (q := false) (R := Eq)\n"
+                "def Gamma (c : Ctx) : Prop := ∀ (x : c.X), c.R x x\n"
+                "def phi (c : Ctx) : Prop := ∀ (x : c.X), c.R x x\n",
+                encoding="utf-8",
+            )
+            cl1.write_text(
+                "import Init\n"
+                "import ProjectAxioms\n\n"
+                "def ND (c : Ctx) : Prop :=\n"
+                "  (∃ (a b : c.X), a ≠ b) ∧ ((∃ x1 x2, c.R x1 x2) ∧ (∃ y1 y2, ¬ c.R y1 y2))\n\n"
+                "namespace Claim\n"
+                "theorem consistent : ∃ (c : Ctx), ND c ∧ Gamma c :=\n"
+                "  ⟨Ctx.below, ⟨⟨true, false, Bool.noConfusion⟩, ⟨⟨true, true, rfl⟩, ⟨true, false, Bool.noConfusion⟩⟩⟩, fun _ => rfl⟩\n"
+                "theorem proved : ∀ (c : Ctx), Gamma c → phi c := fun _ h => h\n"
+                "end Claim\n",
+                encoding="utf-8",
+            )
+            out1 = t / "out1"
+            res1 = meta_audit.anonymize_lean_files(
+                axioms_path=ax1,
+                claim_path=cl1,
+                output_dir=out1,
+                kernel_lean_path=KERNEL_LEAN,
+            )
+            self.assertTrue(res1["ok"], res1)
+            self.assertTrue(res1["roundtrip_verified"], res1)
+            f_x = res1["field_map"]["X"]
+            f_r = res1["field_map"]["R"]
+            anon_ax1 = (out1 / "ProjectAxioms.lean").read_text(encoding="utf-8")
+            self.assertIn(f"(Ctx.mk (Bool : Type)) ({f_r} := Eq)", anon_ax1)
+            self.assertIn(f"(Ctx.mk ({f_x} := (Bool : Type))) ({f_r} := Eq)", anon_ax1)
+            self.assertIn(
+                f"(Ctx.mk : (X : Type) → (R : X → X → Prop) → Ctx) ({f_x} := Bool) ({f_r} := Eq)",
+                anon_ax1,
+            )
+            self.assertIn("(id Ctx.mk : (X : Type) → (R : X → X → Prop) → Ctx) (X := Bool) (R := Eq)", anon_ax1)
+            self.assertIn("(show (X : Type) → (R : X → X → Prop) → Ctx from Ctx.mk) (X := Bool) (R := Eq)", anon_ax1)
+            self.assertIn("(let f : (X : Type) → (R : X → X → Prop) → Ctx := Ctx.mk; f) (X := Bool) (R := Eq)", anon_ax1)
+            self.assertIn(f"(let b : Type := Bool; Ctx.mk b) ({f_r} := Eq)", anon_ax1)
+            sh_anon = res1["const_map"]["shadowHelper"]
+            self.assertIn(f"{sh_anon} (R := Bool) Eq", anon_ax1)
+            self.assertIn(f"({sh_anon} Bool) ({f_r} := Eq)", anon_ax1)
+            self.assertIn("(fun (X : Type) (R : X → X → Prop) => Ctx.mk X R) (X := Bool) (R := Eq)", anon_ax1)
+            self.assertIn("((fun (X : Type) (R : X → X → Prop) => Ctx.mk X R) Bool) (R := Eq)", anon_ax1)
+            self.assertIn(f"((fun (R : Type) => Ctx.mk R) Bool) ({f_r} := Eq)", anon_ax1)
+            self.assertIn(
+                f"(cond (y := fun (A : Type) R => Ctx.mk A R) (x := Ctx.mk) true) ({f_x} := Bool) ({f_r} := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                "(cond (y := Ctx.mk) (x := fun (X : Type) R => Ctx.mk X R) true) (X := Bool) (R := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                f"(ite (e := fun (A : Type) R => Ctx.mk A R) (t := Ctx.mk) True) ({f_x} := Bool) ({f_r} := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                "(ite (e := Ctx.mk) (t := fun (X : Type) R => Ctx.mk X R) True) (X := Bool) (R := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                f"(dite (e := fun _ (A : Type) R => Ctx.mk A R) (t := fun _ => Ctx.mk) True) ({f_x} := Bool) ({f_r} := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                "(dite (e := fun _ => Ctx.mk) (t := fun _ (X : Type) R => Ctx.mk X R) True) (X := Bool) (R := Eq)",
+                anon_ax1,
+            )
+            self.assertIn("(cond (c := true) (fun (X : Type) R => Ctx.mk X R) Ctx.mk) (X := Bool) (R := Eq)", anon_ax1)
+            self.assertIn(
+                f"(cond (c := true) Ctx.mk (fun (X : Type) R => Ctx.mk X R)) ({f_x} := Bool) ({f_r} := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                "(ite (c := True) (h := instDecidableTrue) (fun (X : Type) R => Ctx.mk X R) Ctx.mk) (X := Bool) (R := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                f"(ite (α := _) (c := True) Ctx.mk (fun (X : Type) R => Ctx.mk X R)) ({f_x} := Bool) ({f_r} := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                "(dite (c := True) (h := instDecidableTrue) (fun _ (X : Type) R => Ctx.mk X R) (fun _ => Ctx.mk)) (X := Bool) (R := Eq)",
+                anon_ax1,
+            )
+            self.assertIn(
+                f"(dite (c := True) (fun _ => Ctx.mk) (fun _ (X : Type) R => Ctx.mk X R)) ({f_x} := Bool) ({f_r} := Eq)",
+                anon_ax1,
+            )
+            self.assertTrue(all(s in anon_ax1 for s in (f"({res1['const_map']['viaId']} Bool) (R := Eq)", f"({res1['const_map']['viaIdAscr']} Bool) (R := Eq)", f"{res1['const_map']['viaTwo']} (R := Eq)", f"{res1['const_map']['viaAtTwo']} (R := Eq)", f"{res1['const_map']['ctorViaTwo']} ({f_r} := Eq)", "(id id) (fun R => Ctx.mk Bool R) (R := Eq)", f"(id id) Ctx.mk ({f_x} := Bool) ({f_r} := Eq)")), anon_ax1)
+            self.assertTrue(all(s in anon_ax1 for s in (f"{res1['const_map']['pipeL']} (X := Bool) ({f_r} := Eq)", f"{res1['const_map']['pipeD']} (X := Bool) ({f_r} := Eq)", f"{res1['const_map']['pipeR']} (X := Bool) ({f_r} := Eq)", f"{res1['const_map']['pipeLet']} (X := Bool) ({f_r} := Eq)", f"{res1['const_map']['grouped']} true true ({f_r} := Eq)", f"{res1['const_map']['groupedSh']} (X := true) (q := false) ({f_r} := Eq)")), anon_ax1)
+            reaud1 = meta_audit.audit_claim(
+                axioms_path=out1 / "ProjectAxioms.lean",
+                claim_path=out1 / "Claim.lean",
+                kernel_lean_path=KERNEL_LEAN,
+            )
+            self.assertFalse(reaud1["rejected"], reaud1)
+            self.assertEqual(reaud1["claim_status"], "PROVED")
+
+            ax2 = t / "OutOfOrderAx.lean"
+            ax2.write_text(
+                "import Init\n"
+                "structure Ctx where\n"
+                "  a : Nat\n"
+                "  b : Nat\n\n"
+                "def outOfOrderDirect := (Ctx.mk (b := (1 : Nat))) (a := 2)\n"
+                "def helperBindB (b : Nat) := Ctx.mk (b := b)\n"
+                "def helperBindBPickyA := (helperBindB (a := 2)) (b := 1)\n"
+                "def helperBindBPickyB := (helperBindB (b := 1)) (a := 2)\n"
+                "def idNamedOwnArg := (id (a := Ctx.mk)) 1 2\n"
+                "def idNamedOwnAndField := id (a := Ctx.mk) (b := 2) 1\n"
+                "def haveLocalAlias := have f := Ctx.mk; f (a := 1) (b := 2)\n"
+                "def HoleAliasTy (T : Type) := (a : T) → (b : Nat) → Ctx\n"
+                "def letHoleAliasKeep := let f : HoleAliasTy _ := Ctx.mk; f (a := 1) (b := 2)\n"
+                "def idHoleAliasKeep := (id Ctx.mk : HoleAliasTy _) (a := 1) (b := 2)\n"
+                "def plainAlias := Ctx.mk\n"
+                "def plainAliasAscrRen := (plainAlias : (a : Nat) → (b : Nat) → Ctx) (a := 1) (b := 2)\n"
+                "def depArrowTailHolePos := let f1 : (b : Nat) → _ := Ctx.mk; (f1 1) (b := 2)\n"
+                "def idPartialNamedSlice := id Ctx.mk (b := 2)\n"
+                "def letFunViaCondBranch := (let f := fun (b : Nat) => Ctx.mk b; cond true f f) (b := 1) 2\n"
+                "def byTacticAscrKeep := (by exact Ctx.mk : (a : Nat) → (b : Nat) → Ctx) (a := 1) (b := 2)\n"
+                "def defWrapLetFun := let f := fun (b : Nat) => Ctx.mk b; f\n"
+                "def defWrapLetFunCall := defWrapLetFun (b := 1) 2\n"
+                "def defWrapLetFunCheck : defWrapLetFunCall.a = 1 := rfl\n"
+                "def haveInlineSpine := (have f := Ctx.mk; f) (a := 1) (b := 2)\n"
+                "def nonDepArrowHole := let f1 : Nat → _ := Ctx.mk; (f1 1) (b := 2)\n"
+                "def pipeToId := (Ctx.mk |> id) (a := 1) (b := 2)\n"
+                "def helperBindA (a : Nat) := Ctx.mk a\n"
+                "def condFirstBranchCtor := (cond true Ctx.mk helperBindA) (a := 1) 2\n"
+                "def condFirstBranchUser := (cond true helperBindA Ctx.mk) (a := 1) (b := 2)\n"
+                "def condCurriedYUser := ((cond (y := fun (a : Nat) b => Ctx.mk a b) true) Ctx.mk) (a := 1) (b := 2)\n"
+                "def condCurriedYCtor := ((cond (y := Ctx.mk) true) (fun (a : Nat) b => Ctx.mk a b)) (a := 1) (b := 2)\n"
+                "def diteEtaPartialCtor := (dite True (fun _ => Ctx.mk (b := 1)) (fun _ (a : Nat) => Ctx.mk a 1)) (a := 2)\n"
+                "def atIteRevCtor := (@ite _ (c := True) _ (e := fun (a : Nat) b => Ctx.mk a b) (t := Ctx.mk)) (a := 1) (b := 2)\n"
+                "def Function (_ : Ctx) : Prop := match true with | true => True | false => False\n"
+                "def Gamma (c : Ctx) : Prop := (Function ∘ id) c ∧ Function.comp Function id c\n"
+                "def phi (_ : Ctx) : Prop := True\n",
+                encoding="utf-8",
+            )
+            res2 = meta_audit.anonymize_lean_files(axioms_path=ax2, kernel_lean_path=KERNEL_LEAN)
+            self.assertTrue(res2["ok"], res2)
+            self.assertTrue(res2["roundtrip_verified"], res2)
+            f_a = res2["field_map"]["a"]
+            f_b = res2["field_map"]["b"]
+            anon_ax2 = res2["anonymized_sources"]["project_axioms"]
+            self.assertIn(f"(Ctx.mk ({f_b} := (1 : Nat))) ({f_a} := 2)", anon_ax2)
+            hb_anon = res2["const_map"]["helperBindB"]
+            self.assertIn(f"({hb_anon} ({f_a} := 2)) (b := 1)", anon_ax2)
+            self.assertIn(f"({hb_anon} (b := 1)) ({f_a} := 2)", anon_ax2)
+            self.assertIn("(id (a := Ctx.mk)) 1 2", anon_ax2)
+            self.assertIn(f"id (a := Ctx.mk) ({f_b} := 2) 1", anon_ax2)
+            self.assertIn(f"have f := Ctx.mk; f ({f_a} := 1) ({f_b} := 2)", anon_ax2)
+            ha_anon = res2["const_map"]["HoleAliasTy"]
+            self.assertIn(f"let f : {ha_anon} _ := Ctx.mk; f (a := 1) (b := 2)", anon_ax2)
+            self.assertIn(f"(id Ctx.mk : {ha_anon} _) (a := 1) (b := 2)", anon_ax2)
+            pa_anon = res2["const_map"]["plainAlias"]
+            self.assertIn(f"({pa_anon} : (a : Nat) → (b : Nat) → Ctx) ({f_a} := 1) ({f_b} := 2)", anon_ax2)
+            self.assertIn(f"let f1 : (b : Nat) → _ := Ctx.mk; (f1 1) ({f_b} := 2)", anon_ax2)
+            self.assertIn(f"id Ctx.mk ({f_b} := 2)", anon_ax2)
+            self.assertIn("(let f := fun (b : Nat) => Ctx.mk b; cond true f f) (b := 1) 2", anon_ax2)
+            self.assertIn("(by exact Ctx.mk : (a : Nat) → (b : Nat) → Ctx) (a := 1) (b := 2)", anon_ax2)
+            dw_anon = res2["const_map"]["defWrapLetFun"]
+            self.assertIn(f"{dw_anon} (b := 1) 2", anon_ax2)
+            self.assertIn(f"(have f := Ctx.mk; f) ({f_a} := 1) ({f_b} := 2)", anon_ax2)
+            self.assertIn(f"let f1 : Nat → _ := Ctx.mk; (f1 1) ({f_b} := 2)", anon_ax2)
+            self.assertIn(f"(Ctx.mk |> id) ({f_a} := 1) ({f_b} := 2)", anon_ax2)
+            hba_anon = res2["const_map"]["helperBindA"]
+            self.assertIn(f"(cond true Ctx.mk {hba_anon}) ({f_a} := 1) 2", anon_ax2)
+            self.assertIn(f"(cond true {hba_anon} Ctx.mk) (a := 1) ({f_b} := 2)", anon_ax2)
+            self.assertIn("((cond (y := fun (a : Nat) b => Ctx.mk a b) true) Ctx.mk) (a := 1) (b := 2)", anon_ax2)
+            self.assertIn(f"((cond (y := Ctx.mk) true) (fun (a : Nat) b => Ctx.mk a b)) ({f_a} := 1) ({f_b} := 2)", anon_ax2)
+            self.assertIn(
+                f"(dite True (fun _ => Ctx.mk ({f_b} := 1)) (fun _ (a : Nat) => Ctx.mk a 1)) ({f_a} := 2)",
+                anon_ax2,
+            )
+            self.assertIn(
+                f"(@ite _ (c := True) _ (e := fun (a : Nat) b => Ctx.mk a b) (t := Ctx.mk)) ({f_a} := 1) ({f_b} := 2)",
+                anon_ax2,
+            )
+            self.assertIn(f"def Gamma (c : Ctx) : Prop := ({res2['const_map']['Function']} ∘ id) c ∧ Function.comp {res2['const_map']['Function']} id c", anon_ax2)
+
+    def test_anchor_blockquote_blank_line_ref_and_unified_batch_boundaries(self) -> None:
+        svg = panorama.render_panorama_svg()
+        self.assertIn("最多展开 64 轮（&lt;=10,000 节点）", svg)
+        self.assertIn("展开后表达式禁含非 Init、非 Ctx 常量", svg)
+        self.assertNotIn("64 轮展开", svg)
+
+        with tempfile.TemporaryDirectory(prefix="test-anchor-quote-batch-") as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "docs").mkdir(parents=True)
+            (repo / "docs" / "spec.md").write_text("# spec\n", encoding="utf-8")
+            (repo / ".cae").mkdir()
+            anc = repo / ".cae" / "project_anchors.md"
+
+            # 1) 引用块空行 `> [r]:\n>\n> "A \"B\" T"` 不得将孤立 `>` 误判为链接目标，第 3 行正文须完整保留
+            quote_blank_txt = _make_valid_anchor_text(
+                header="---\nactive_batch_id: B1\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                sec2=(
+                    "- 规范见 [说明](../docs/spec.md)。\n"
+                    "> [r]:\n"
+                    ">\n"
+                    '> "A \\"B1\\" T"'
+                ),
+                sec3=(
+                    "> [r2]:\n"
+                    ">\n"
+                    '> "A \\"B\\" T"'
+                ),
+            )
+            anc.write_text(quote_blank_txt, encoding="utf-8")
+            rep_qb = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+            self.assertTrue(rep_qb["ok"], rep_qb["violations"])
+            self.assertEqual(rep_qb["checked_links"], ["../docs/spec.md"])
+
+            # 引用嵌套深度不一致（首行深度 1，次行深度 2）不得跨层级续接为参考链接定义
+            quote_depth_mismatch = _make_valid_anchor_text(
+                header="---\nactive_batch_id: B1\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                sec2=(
+                    "- 规范见 [说明](../docs/spec.md)。\n"
+                    "> [r]:\n"
+                    "> > ../docs/missing.md\n"
+                    '> "批次 B1"'
+                ),
+            )
+            anc.write_text(quote_depth_mismatch, encoding="utf-8")
+            rep_qdm = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+            self.assertTrue(rep_qdm["ok"], rep_qdm["violations"])
+
+            # 相同引用深度下的合法三行参考链接定义，标题行仍按定义行排除于可见正文之外
+            quote_valid_ref = _make_valid_anchor_text(
+                header="---\nactive_batch_id: B42\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                sec2=(
+                    "- 规范见 [说明][r]。\n\n"
+                    "> [r]:\n"
+                    "> ../docs/spec.md\n"
+                    '> "A \\"B42\\" T"'
+                ),
+            )
+            anc.write_text(quote_valid_ref, encoding="utf-8")
+            rep_qvr = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+            self.assertFalse(rep_qvr["ok"])
+            self.assertIn("ANCHOR_BATCH_ID_NOT_IN_SEC2", {v["code"] for v in rep_qvr["violations"]})
+
+            # 列表首行内嵌引用块与多层引用套列表套引用参考定义及跨列表项边界隔离
+            (repo / "docs" / "SPEC.md").write_text("# SPEC\n", encoding="utf-8")
+            list_quote_ref = _make_valid_anchor_text(
+                header="---\nactive_batch_id: B42\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                sec2=(
+                    "- 规范见 [说明][r] 与 [嵌套][r2]。\n"
+                    "- > [r]:\n"
+                    "  > <../docs/SPEC.md>\n"
+                    '  > "B42"\n'
+                    "> - > [r2]:\n"
+                    ">   > <../docs/SPEC.md>\n"
+                    '>   > "B42"'
+                ),
+            )
+            anc.write_text(list_quote_ref, encoding="utf-8")
+            rep_lqr = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+            self.assertFalse(rep_lqr["ok"])
+            self.assertEqual([v["code"] for v in rep_lqr["violations"]], ["ANCHOR_BATCH_ID_NOT_IN_SEC2"])
+            self.assertEqual(rep_lqr["checked_links"], ["../docs/SPEC.md", "../docs/SPEC.md"])
+
+            for cross_boundary_sec2 in (
+                "- 规范见 [说明](../docs/spec.md)。\n- > [r]:\n- > B1",
+                "- 规范见 [说明](../docs/spec.md)。\n- > [r]:\n> B1",
+                "-\n\n  [r]:\n<../docs/SPEC.md>\n\n批次 B1 [说明][r]",
+                "[`r]: <../docs/SPEC.md> \"v1`\"\n\n批次 B1 [说明][`r]",
+            ):
+                anc.write_text(
+                    _make_valid_anchor_text(
+                        header="---\nactive_batch_id: B1\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                        sec2=cross_boundary_sec2,
+                    ),
+                    encoding="utf-8",
+                )
+                rep_cb = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+                self.assertTrue(rep_cb["ok"], (cross_boundary_sec2, rep_cb["violations"]))
+
+            # 第四节正文出现与当前批次仅大小写不同的批次名时，不得误判为已归档旧批次；第二节正文或链接路径混用不同大小写的已归档批次均须拦截
+            case_fold_active = _make_valid_anchor_text(
+                header="---\nactive_batch_id: RUN-01\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                sec2="- 当前批次 RUN-01，规范见 [说明](../docs/spec.md#run-01)。",
+                sec4="- 待抽提反例记录见 run-01 阶段笔记。",
+            )
+            anc.write_text(case_fold_active, encoding="utf-8")
+            rep_cfa = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+            self.assertTrue(rep_cfa["ok"], rep_cfa["violations"])
+
+            (repo / "docs" / "run-01.md").write_text("# retired\n", encoding="utf-8")
+            for retired_sec2 in (
+                "- 当前批次 RUN-02，残留 run-01 [说明](../docs/spec.md)。",
+                "- 当前批次 RUN-02，规范见 [说明](../docs/run-01.md)。",
+            ):
+                case_fold_retired = _make_valid_anchor_text(
+                    header="---\nactive_batch_id: RUN-02\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                    sec2=retired_sec2,
+                    sec4="- 已否决批次 RUN-01 归档记录。",
+                )
+                anc.write_text(case_fold_retired, encoding="utf-8")
+                rep_cfr = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+                self.assertFalse(rep_cfr["ok"], retired_sec2)
+                self.assertIn("ANCHOR_SEC2_MIXES_RETIRED_BATCH", {v["code"] for v in rep_cfr["violations"]})
+
+            # 2) 当前 active_batch_id 与已归档批次号采用统一边界规则对照核验
+            positive_contexts = (
+                "批次{bid}",
+                "{bid}已更新",
+                "Batch {bid}.",
+                "Batch {bid}。",
+            )
+            negative_contexts = (
+                "{bid}A",
+                "{bid}α",
+                "{bid}_",
+                "{bid}-",
+                "{bid}.2",
+                "#{bid}",
+                "XX-.{bid}",
+            )
+
+            for tok in ("B1", "RUN-B1"):
+                for ctx_tpl in positive_contexts:
+                    rendered = ctx_tpl.format(bid=tok)
+                    with self.subTest(mode="active_positive", tok=tok, rendered=rendered):
+                        anc.write_text(
+                            _make_valid_anchor_text(
+                                header=f"---\nactive_batch_id: {tok}\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                                sec2=f"- {rendered} [说明](../docs/spec.md)",
+                            ),
+                            encoding="utf-8",
+                        )
+                        r_pos = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+                        self.assertTrue(r_pos["ok"], (tok, rendered, r_pos["violations"]))
+
+                for ctx_tpl in negative_contexts:
+                    rendered = ctx_tpl.format(bid=tok)
+                    with self.subTest(mode="active_negative", tok=tok, rendered=rendered):
+                        anc.write_text(
+                            _make_valid_anchor_text(
+                                header=f"---\nactive_batch_id: {tok}\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                                sec2=f"- {rendered} [说明](../docs/spec.md)",
+                            ),
+                            encoding="utf-8",
+                        )
+                        r_neg = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+                        self.assertFalse(r_neg["ok"], (tok, rendered))
+                        self.assertIn("ANCHOR_BATCH_ID_NOT_IN_SEC2", {v["code"] for v in r_neg["violations"]})
+
+            retired_tok = "RUN-B1"
+            for ctx_tpl in positive_contexts:
+                rendered = ctx_tpl.format(bid=retired_tok)
+                with self.subTest(mode="retired_positive", rendered=rendered):
+                    anc.write_text(
+                        _make_valid_anchor_text(
+                            header="---\nactive_batch_id: RUN-ACTIVE\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                            sec2=f"- 当前批次 RUN-ACTIVE，残留 {rendered} [说明](../docs/spec.md)",
+                            sec4=f"- 归档批次{retired_tok}已否决。",
+                        ),
+                        encoding="utf-8",
+                    )
+                    r_ret_pos = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+                    self.assertFalse(r_ret_pos["ok"], rendered)
+                    self.assertIn("ANCHOR_SEC2_MIXES_RETIRED_BATCH", {v["code"] for v in r_ret_pos["violations"]})
+
+            for ctx_tpl in negative_contexts:
+                rendered = ctx_tpl.format(bid=retired_tok)
+                with self.subTest(mode="retired_negative", rendered=rendered):
+                    anc.write_text(
+                        _make_valid_anchor_text(
+                            header="---\nactive_batch_id: RUN-ACTIVE\nlast_reorganized_at: 2026-12-15T18:00:00Z\n---",
+                            sec2=f"- 当前批次 RUN-ACTIVE，对照 {rendered} [说明](../docs/spec.md)",
+                            sec4=f"- 归档批次{retired_tok}已否决。",
+                        ),
+                        encoding="utf-8",
+                    )
+                    r_ret_neg = anchor_audit.audit_project_anchors(anc, repo_root=repo)
+                    self.assertTrue(r_ret_neg["ok"], (rendered, r_ret_neg["violations"]))
 
 if __name__ == "__main__":
     unittest.main()

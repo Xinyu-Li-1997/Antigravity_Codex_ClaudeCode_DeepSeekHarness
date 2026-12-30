@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""离线跨端临时选型卡生成器：输出单个离线 HTML 文件与小于 200 字节的 file:/// 链接。"""
+"""离线跨端临时选型卡生成器：输出单个离线 HTML 文件与小于 200 字节的本机文件链接或路径回退。"""
 
 from __future__ import annotations
 
@@ -48,10 +48,20 @@ _CLIENT_LABELS = {
 
 _PRESETS = [
     ("review", "只读审查（保留技能）"),
-    ("clean", "无先验独立审查（只读且禁用技能）"),
+    ("clean", "无先验独立审查（只读禁技能；代码或文档深度审查附加 --audit）"),
     ("work", "工作区可写（允许改文件）"),
     ("interactive", "交互窗口（人工接管）"),
 ]
+
+
+def _pick_default_effort(efforts: list[str], configured: str = "") -> str:
+    norm_effs = [str(e).strip().lower() for e in efforts if str(e).strip().lower() in catalog.ALL_EFFORTS]
+    cfg = str(configured or "").strip().lower()
+    if cfg in catalog.ALL_EFFORTS and (not norm_effs or cfg in norm_effs):
+        return cfg
+    if not norm_effs:
+        return ""
+    return next((e for e in catalog.AUTO_EFFORTS if e in norm_effs), norm_effs[0])
 
 
 def _sanitize_fleet_for_html(fleet: dict[str, Any]) -> dict[str, Any]:
@@ -62,22 +72,36 @@ def _sanitize_fleet_for_html(fleet: dict[str, Any]) -> dict[str, Any]:
         info = raw_clients.get(cid)
         if not isinstance(info, dict):
             continue
+        has_ready_list = cid == "opencode" and isinstance(info.get("ready_providers"), list)
+        ready_provs = {str(p).strip().lower() for p in (info.get("ready_providers") or []) if str(p).strip()}
+        safe_models: list[dict[str, Any]] = []
+        for m in (info.get("models") or []):
+            if not isinstance(m, dict):
+                continue
+            raw_slug = str(m.get("slug") or "")
+            effs = [str(e).strip().lower() for e in (m.get("efforts") or []) if str(e).strip()]
+            prov_ready = True
+            if cid == "opencode":
+                prov = raw_slug.split("/", 1)[0].strip().lower() if "/" in raw_slug else ""
+                if has_ready_list:
+                    prov_ready = bool(prov and prov in ready_provs)
+                elif str(m.get("filter_reason") or "").startswith("provider_auth_unready:"):
+                    prov_ready = False
+            safe_models.append({
+                "slug": raw_slug,
+                "display": str(m.get("display") or ""),
+                "source": str(m.get("source") or ""),
+                "efforts": effs,
+                "default_effort": _pick_default_effort(effs, str(m.get("configured_effort") or "")),
+                "active": bool(m.get("active")),
+                "auto_selectable": bool(m.get("auto_selectable", True)),
+                "provider_ready": prov_ready,
+            })
         safe_clients[cid] = {
             "installed": bool(info.get("installed")),
             "cli_version": str(info.get("cli_version") or ""),
             "auth_ready": bool(info.get("auth_ready")),
-            "models": [
-                {
-                    "slug": str(m.get("slug") or ""),
-                    "display": str(m.get("display") or ""),
-                    "source": str(m.get("source") or ""),
-                    "efforts": list(m.get("efforts") or []),
-                    "active": bool(m.get("active")),
-                    "auto_selectable": bool(m.get("auto_selectable", True)),
-                }
-                for m in (info.get("models") or [])
-                if isinstance(m, dict)
-            ],
+            "models": safe_models,
         }
     return {
         "timestamp": str(fleet.get("timestamp") or ""),
@@ -101,26 +125,54 @@ def _render_html(fleet: dict[str, Any]) -> str:
         ver = html.escape(str(info.get("cli_version") or "未知"))
         hint = "已就绪" if auth_ok else "待认证"
         models = info.get("models") or []
+        ready_models = [m for m in models if m.get("provider_ready", True)]
+        pref_model = (
+            next((m["slug"] for m in ready_models if m.get("active") and m.get("auto_selectable", True)), "")
+            or next((m["slug"] for m in ready_models if m.get("active")), "")
+            or next((m["slug"] for m in ready_models if m.get("auto_selectable", True)), "")
+            or (str(ready_models[0].get("slug") or "") if ready_models else "")
+        )
         opts: list[str] = []
+        has_selectable_opt = False
         if cid == "opencode" and any("/" in str(m.get("slug") or "") for m in models):
             grouped: dict[str, list[dict[str, Any]]] = {}
             for m in models:
                 raw_slug = str(m.get("slug") or "")
                 prov = raw_slug.split("/", 1)[0] if "/" in raw_slug else "default"
                 grouped.setdefault(prov, []).append(m)
-            for prov, items in grouped.items():
+            ordered_groups = sorted(grouped.items(), key=lambda kv: (not any(x.get("provider_ready", True) for x in kv[1]),))
+            if not ready_models:
+                opts.append('<option value="" selected>（无已就绪供应商凭据）</option>')
+            for prov, items in ordered_groups:
+                grp_ready = any(x.get("provider_ready", True) for x in items)
                 group_opts = []
                 for m in items:
-                    slug = html.escape(str(m.get("slug") or ""))
-                    tag = " [当前]" if m.get("active") else ""
-                    group_opts.append(f'<option value="{slug}">{slug}{tag}</option>')
-                opts.append(f'<optgroup label="{html.escape(prov)}">{"".join(group_opts)}</optgroup>')
+                    raw_s = str(m.get("slug") or "")
+                    slug = html.escape(raw_s)
+                    m_ready = bool(m.get("provider_ready", True))
+                    if m_ready:
+                        has_selectable_opt = True
+                        tag = " [当前]" if m.get("active") else ""
+                        sel = " selected" if (raw_s and raw_s == pref_model) else ""
+                        group_opts.append(f'<option value="{slug}"{sel}>{slug}{tag}</option>')
+                    else:
+                        group_opts.append(f'<option value="{slug}" disabled>{slug} [缺凭据]</option>')
+                g_lbl = html.escape(prov if grp_ready else f"{prov}（缺凭据）")
+                g_dis = "" if grp_ready else " disabled"
+                opts.append(f'<optgroup label="{g_lbl}"{g_dis}>{"".join(group_opts)}</optgroup>')
         else:
             for m in models:
-                slug = html.escape(str(m.get("slug") or ""))
-                tag = " [当前]" if m.get("active") else ""
-                opts.append(f'<option value="{slug}">{slug}{tag}</option>')
-        effort_disabled = " disabled" if cid in ("dsh", "opencode") and not opts else ""
+                raw_s = str(m.get("slug") or "")
+                slug = html.escape(raw_s)
+                m_ready = bool(m.get("provider_ready", True))
+                if m_ready:
+                    has_selectable_opt = True
+                    tag = " [当前]" if m.get("active") else ""
+                    sel = " selected" if (raw_s and raw_s == pref_model) else ""
+                    opts.append(f'<option value="{slug}"{sel}>{slug}{tag}</option>')
+                else:
+                    opts.append(f'<option value="{slug}" disabled>{slug} [缺凭据]</option>')
+        effort_disabled = " disabled" if cid in ("dsh", "opencode") and not has_selectable_opt else ""
         if not opts:
             opts.append('<option value="">（沿用客户端默认）</option>')
         preset_opts = [
@@ -195,6 +247,7 @@ def _render_html(fleet: dict[str, Any]) -> str:
   <div id="result">
     <strong>已选组合（复制后直接发回对话）：</strong>
     <code id="token"></code>
+    <p id="mode-note" class="meta" style="display:none;margin:6px 0 0;"></p>
     <button type="button" onclick="copyToken()">复制选择码</button>
   </div>
   <script>
@@ -204,7 +257,8 @@ def _render_html(fleet: dict[str, Any]) -> str:
       const effortSel = card.querySelector('.sel-effort');
       const models = ((FLEET.clients || {{}})[client] || {{}}).models || [];
       const cur = models.find(m => m && m.slug === modelSel.value);
-      effortSel.disabled = !modelSel.value && (client === "dsh" || client === "opencode");
+      const unready = Boolean(cur && cur.provider_ready === false);
+      effortSel.disabled = unready || (!modelSel.value && (client === "dsh" || client === "opencode"));
       if (effortSel.disabled) effortSel.value = '';
       const allowed = cur && Array.isArray(cur.efforts) && cur.efforts.length > 0
         ? new Set(cur.efforts.map(x => String(x).toLowerCase()))
@@ -218,15 +272,46 @@ def _render_html(fleet: dict[str, Any]) -> str:
       if (effortSel.value && effortSel.selectedOptions[0] && effortSel.selectedOptions[0].disabled) {{
         effortSel.value = '';
       }}
+      if (!effortSel.disabled && !effortSel.value && cur && cur.default_effort) {{
+        const targetEff = String(cur.default_effort).toLowerCase();
+        for (const opt of effortSel.options) {{
+          if (opt.value.toLowerCase() === targetEff && !opt.disabled) {{
+            effortSel.value = opt.value;
+            break;
+          }}
+        }}
+      }}
     }}
     function pick(client, card) {{
-      const model = card.querySelector('.sel-model').value;
-      const effort = card.querySelector('.sel-effort').value;
+      const modelSel = card.querySelector('.sel-model');
+      const selOpt = modelSel.selectedOptions && modelSel.selectedOptions[0];
+      const model = (selOpt && selOpt.disabled) ? '' : modelSel.value;
+      const effortSel = card.querySelector('.sel-effort');
+      let effort = effortSel.disabled ? '' : effortSel.value;
+      const models = ((FLEET.clients || {{}})[client] || {{}}).models || [];
+      const cur = models.find(m => m && m.slug === model);
+      if (!effort && !effortSel.disabled && cur && cur.default_effort) {{
+        effort = String(cur.default_effort).toLowerCase();
+      }}
       const preset = card.querySelector('.sel-preset').value;
+      const noHeadedInject = preset === 'interactive' && (client === 'claude' || client === 'dsh');
       const parts = ['--target ' + client, '--preset ' + preset];
-      if (model) parts.push('--model ' + model);
-      if (effort && (model || (client !== "dsh" && client !== "opencode"))) parts.push('--effort ' + effort);
+      if (!noHeadedInject) {{
+        if (model) parts.push('--model ' + model);
+        if (effort && (model || (client !== "dsh" && client !== "opencode"))) parts.push('--effort ' + effort);
+      }}
       document.getElementById('token').textContent = parts.join(' ');
+      const noteEl = document.getElementById('mode-note');
+      if (preset === 'clean') {{
+        noteEl.textContent = '提示：用于代码或文档无先验深度审查时，请附加 --audit（单分片原始 UTF-8 字节上限收紧至 120 KiB）。';
+        noteEl.style.display = 'block';
+      }} else if (noHeadedInject) {{
+        noteEl.textContent = '提示：' + client + ' 前台交互模式不注入无头 --model 与 --effort 参数，沿用客户端界面当前配置。';
+        noteEl.style.display = 'block';
+      }} else {{
+        noteEl.textContent = '';
+        noteEl.style.display = 'none';
+      }}
       document.getElementById('result').style.display = 'block';
     }}
     function copyToken() {{
@@ -246,7 +331,7 @@ _MAX_SHORT_LINE_BYTES = 197
 
 
 def _try_format_short_line(uri: str, ready: list[str], fallback_path: Path) -> str | None:
-    status_tag = "/".join(ready) if ready else "none"
+    status_tag = ",".join(ready) if ready else "none"
     clean_fallback = str(core.strip_win_extended_drive(fallback_path.resolve()))
     for candidate in (
         f"{uri} [ready:{status_tag}]",
@@ -283,7 +368,7 @@ def _check_managed_temp_dir(target_dir: Path, *, strict: bool) -> bool:
 
 
 def _pick_card_path(target_dir: Path, ts: str, token: str, ready: list[str]) -> Path | None:
-    status_tag = "/".join(ready) if ready else "none"
+    status_tag = ",".join(ready) if ready else "none"
     long_path = target_dir / f"peer-card-{ts}-{token}.html"
     long_uri = long_path.resolve().as_uri()
     if len(f"{long_uri} [ready:{status_tag}]".encode("utf-8")) <= _MAX_SHORT_LINE_BYTES:
@@ -299,24 +384,34 @@ _MANAGED_CARD_RE = re.compile(r"(?:peer-card-[0-9]{8}_[0-9]{6}-[0-9a-f]{6}|c-[0-
 
 
 def _prune_selection_cards(current: Path) -> None:
-    """给刚生成的卡片留一个名额，只处理受管目录中的长、短两种卡片名。"""
+    """给刚生成的卡片留一个名额，只处理受管目录中的长、短两种卡片名，删除前复核身份与修改时间。"""
     with contextlib.suppress(TimeoutError, OSError, ValueError), core.advisory_file_lock(
         current.parent / ".prune.lock", timeout_sec=0.0, dir_mode=0o700
     ):
         now = time.time()
         cutoff = now - 86400
-        cards: list[tuple[float, Path]] = []
+        cards: list[tuple[float, os.stat_result, Path]] = []
         for path in current.parent.iterdir():
             if path == current or not _MANAGED_CARD_RE.fullmatch(path.name):
                 continue
             with contextlib.suppress(OSError):
                 st = path.lstat()
-                if stat.S_ISREG(st.st_mode) and not core.is_reparse_or_link(path):
-                    cards.append((st.st_mtime, path))
-        for index, (mtime, path) in enumerate(sorted(cards, reverse=True)):
+                if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and not core.is_reparse_or_link(path):
+                    cards.append((st.st_mtime, st, path))
+        for index, (mtime, anchor_st, path) in enumerate(
+            sorted(cards, key=lambda item: (item[0], item[2].name), reverse=True)
+        ):
             if (index >= 15 and mtime < now - 60) or mtime < cutoff:
                 with contextlib.suppress(OSError):
-                    path.unlink()
+                    cur_st = path.lstat()
+                    if (
+                        stat.S_ISREG(cur_st.st_mode)
+                        and cur_st.st_nlink == 1
+                        and not core.is_reparse_or_link(path)
+                        and os.path.samestat(cur_st, anchor_st)
+                        and cur_st.st_mtime_ns == anchor_st.st_mtime_ns
+                    ):
+                        path.unlink()
 
 
 def generate_selection_card(

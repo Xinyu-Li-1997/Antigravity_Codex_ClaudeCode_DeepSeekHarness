@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
@@ -37,11 +38,11 @@ MANAGED_COMMAND_FILES: tuple[str, ...] = (
     "self-check.md",
 )
 
-_CLIENT_BLOCK_RE = re.compile(r"<!--\s*@client:([A-Za-z,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
-_PLATFORM_BLOCK_RE = re.compile(r"<!--\s*@platform:([A-Za-z,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/platform\s*-->")
-_MODE_BLOCK_RE = re.compile(r"<!--\s*@mode:([A-Za-z_,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/mode\s*-->")
+_CLIENT_BLOCK_RE = re.compile(r"<!--\s*@client:([A-Za-z0-9_,|\s-]*?)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
+_PLATFORM_BLOCK_RE = re.compile(r"<!--\s*@platform:([A-Za-z0-9_,|\s-]*?)\s*-->([\s\S]*?)<!--\s*@/platform\s*-->")
+_MODE_BLOCK_RE = re.compile(r"<!--\s*@mode:([A-Za-z0-9_,|\s-]*?)\s*-->([\s\S]*?)<!--\s*@/mode\s*-->")
 _LEFTOVER_DIRECTIVE_RE = re.compile(r"<!--\s*@/?(?:client|platform|mode)\b")
-_LEFTOVER_PLACEHOLDER_RE = re.compile(r"\{\{[A-Za-z0-9_:]+\}\}")
+_LEFTOVER_PLACEHOLDER_RE = re.compile(r"\{\{\s*[A-Za-z0-9_.:-]+\s*\}\}")
 
 _VALID_CLIENT_TAGS = frozenset({"antigravity", "agy", "codex", "claude", "dsh", "opencode", "oc", "hooks"})
 _VALID_PLATFORM_TAGS = frozenset({"windows", "win32", "posix", "linux", "wsl"})
@@ -162,7 +163,8 @@ def _as_context(client_or_ctx: str | RenderContext) -> RenderContext:
 
 
 _CONTROL_CMD_CHARS = frozenset({"\x00", "\r", "\n"})
-_WIN_SHELL_QUOTE_CHARS = frozenset(" ~:()&;$'`|<>!*?[]{}")
+_WIN_SHELL_QUOTE_CHARS = frozenset(" ~:()&;$'`|<>!*?[]{}%^\u201c\u201d\u201e\u201f")
+_WIN_CMD_PCT_ESCAPE = "%%__CD__:~,0%"
 
 
 def _validate_cmd_path(value: str, label: str, *, platform_name: str = "") -> str:
@@ -183,9 +185,16 @@ def _git_bash_double_quote_arg(raw_path: str, *, always_quote: bool = False) -> 
 
 
 def _powershell_double_quote_arg(raw_path: str) -> str:
-    """在 PowerShell 专属代码块内安全包裹双引号路径，转义反引号与 $ 防止子表达式展开。"""
+    """在 PowerShell 专属代码块内安全包裹双引号路径，转义反引号、$ 与全角弯引号防止子表达式展开或引号提前闭合。"""
     norm = raw_path.replace("\\", "/")
-    escaped = norm.replace("`", "``").replace("$", "`$")
+    escaped = (
+        norm.replace("`", "``")
+        .replace("$", "`$")
+        .replace("\u201c", "`\u201c")
+        .replace("\u201d", "`\u201d")
+        .replace("\u201e", "`\u201e")
+        .replace("\u201f", "`\u201f")
+    )
     return f'"{escaped}"'
 
 
@@ -229,33 +238,35 @@ def _format_script_cmd(ctx: RenderContext, rel_script: str) -> str:
     return f"& {py_ps} -B -X utf8 {sc_ps}"
 
 
+def _parse_directive_tags(raw_expr: str, valid_tags: frozenset[str], directive: str) -> set[str]:
+    raw_parts = [t.strip().lower() for t in re.split(r"[,|]", raw_expr)]
+    if not raw_parts or any(not t for t in raw_parts):
+        raise ValueError(f"模板 {directive} 条件标签包含空项: {raw_expr!r}")
+    tags = set(raw_parts)
+    unknown = tags - valid_tags
+    if unknown:
+        raise ValueError(f"模板包含未知 {directive} 标签: {sorted(unknown)}")
+    return tags
+
+
 def render_text(template_text: str, client_or_ctx: str | RenderContext) -> str:
-    """按目标客户端与平台渲染条件块与固定占位符，严格拒绝未知标签、未闭合标记与残留占位符。"""
+    """按目标客户端与平台单遍渲染条件块与固定占位符，严格拒绝空条件标签、未知标签、未闭合标记与未定义占位符。"""
     ctx = _as_context(client_or_ctx)
     allowed_clients = _CLIENT_SCOPES[ctx.client]
 
     def _sub_client(match: re.Match[str]) -> str:
-        tags = {t.strip().lower() for t in re.split(r"[,|]", match.group(1)) if t.strip()}
-        unknown = tags - _VALID_CLIENT_TAGS
-        if unknown:
-            raise ValueError(f"模板包含未知 @client 标签: {sorted(unknown)}")
+        tags = _parse_directive_tags(match.group(1), _VALID_CLIENT_TAGS, "@client")
         return match.group(2) if (tags & allowed_clients) else ""
 
     def _sub_platform(match: re.Match[str]) -> str:
-        tags = {t.strip().lower() for t in re.split(r"[,|]", match.group(1)) if t.strip()}
-        unknown = tags - _VALID_PLATFORM_TAGS
-        if unknown:
-            raise ValueError(f"模板包含未知 @platform 标签: {sorted(unknown)}")
+        tags = _parse_directive_tags(match.group(1), _VALID_PLATFORM_TAGS, "@platform")
         norm_tags = {"posix" if t in ("linux", "wsl") else ("windows" if t == "win32" else t) for t in tags}
         return match.group(2) if (ctx.platform in norm_tags) else ""
 
     active_mode = "runtime_only" if ctx.runtime_only else "full"
 
     def _sub_mode(match: re.Match[str]) -> str:
-        tags = {t.strip().lower() for t in re.split(r"[,|]", match.group(1)) if t.strip()}
-        unknown = tags - _VALID_MODE_TAGS
-        if unknown:
-            raise ValueError(f"模板包含未知 @mode 标签: {sorted(unknown)}")
+        tags = _parse_directive_tags(match.group(1), _VALID_MODE_TAGS, "@mode")
         return match.group(2) if (active_mode in tags) else ""
 
     rendered = _CLIENT_BLOCK_RE.sub(_sub_client, template_text)
@@ -275,19 +286,24 @@ def render_text(template_text: str, client_or_ctx: str | RenderContext) -> str:
         "{{AXIOMS_CMD}}": _format_script_cmd(ctx, "cae-axioms/scripts/cae_axioms.py"),
         "{{PEER_EXAMPLE_TARGET}}": "claude" if ctx.client == "codex" else "codex",
     }
-    for token, value in replacements.items():
-        if token in rendered:
-            rendered = rendered.replace(token, value)
+    unknown_placeholders: set[str] = set()
 
-    leftover = _LEFTOVER_PLACEHOLDER_RE.findall(rendered)
-    if leftover:
-        raise ValueError(f"模板存在未解析的占位符: {sorted(set(leftover))}")
+    def _sub_placeholder(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok in replacements:
+            return replacements[tok]
+        unknown_placeholders.add(tok)
+        return tok
+
+    rendered = _LEFTOVER_PLACEHOLDER_RE.sub(_sub_placeholder, rendered)
+    if unknown_placeholders:
+        raise ValueError(f"模板存在未解析的占位符: {sorted(unknown_placeholders)}")
 
     return re.sub(r"\n{3,}", "\n\n", rendered).strip() + "\n"
 
 
 def render_client_rules(template_text: str, client_or_ctx: str | RenderContext) -> str:
-    """按目标客户端与平台渲染共用规则并确保带有受管区段起止标记。"""
+    """按目标客户端与平台渲染共用规则，未含起始标记时外包受管区段（半开或损坏标记交由部署合并阶段校验拦截）。"""
     rendered = render_text(template_text, client_or_ctx)
     if MANAGED_START not in rendered:
         rendered = f"{MANAGED_START}\n{rendered}{MANAGED_END}\n"
@@ -385,6 +401,16 @@ def _format_opencode_permission_yaml(perm: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _require_tool_str_list(raw_val: Any, field_name: str, card_name: str, *, allow_empty: bool = False) -> list[str]:
+    if not isinstance(raw_val, list) or any(
+        not isinstance(item, str) or not item.strip() or item != item.strip() for item in raw_val
+    ):
+        raise ValueError(f"子代理卡片 {card_name} 的 {field_name} 必须是非空工具名字符串列表（禁止传入裸字符串）")
+    if not allow_empty and not raw_val:
+        raise ValueError(f"子代理卡片 {card_name} 的 {field_name} 不能为空列表")
+    return list(raw_val)
+
+
 def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> dict[str, str]:
     """从唯一基准文件 agents_spec.json 动态生成四端原生只读与净室代理卡片，并校验 TOML 语法与权限边界。"""
     ctx = _as_context(client_or_ctx)
@@ -410,7 +436,7 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
 
         if client == "antigravity":
             cmeta = cfg.get("antigravity") or {}
-            tools = list(cmeta.get("tools") or [])
+            tools = _require_tool_str_list(cmeta.get("tools"), "antigravity.tools", name)
             if "finish" in tools:
                 raise ValueError(f"Antigravity 子代理卡片禁止声明未映射挂起工具 finish: {name}")
             if "search_web" in tools:
@@ -434,8 +460,17 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
 
         elif client == "claude":
             cmeta = cfg.get("claude") or {}
-            tools = ", ".join(cmeta.get("tools") or [])
-            disallowed = ", ".join(cmeta.get("disallowedTools") or [])
+            tools_list = _require_tool_str_list(cmeta.get("tools"), "claude.tools", name)
+            dis_raw = cmeta.get("disallowedTools")
+            dis_list = (
+                _require_tool_str_list(dis_raw, "claude.disallowedTools", name, allow_empty=True)
+                if dis_raw is not None
+                else []
+            )
+            if not (set(tools_list) - set(dis_list)):
+                raise ValueError(f"Claude 子代理卡片 {name} 允许工具集扣除 disallowedTools 后不能为空")
+            tools = ", ".join(tools_list)
+            disallowed = ", ".join(dis_list)
             fm = [
                 "---",
                 f"name: {name}",
@@ -460,6 +495,13 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
             if cmeta.get("model"):
                 raise ValueError(f"Codex 只读子代理卡片须继承父会话模型，禁止硬编码 model: {name}")
             sandbox = str(cmeta.get("sandbox_mode") or "read-only")
+            if sandbox != "read-only":
+                raise ValueError(f"Codex 只读子代理卡片 sandbox_mode 必须为 read-only: {name}")
+            feats = cmeta.get("features") or {}
+            if name == "readonly-clean":
+                for write_feat in ("shell_tool", "request_permissions_tool", "browser_use", "computer_use", "apps", "plugins"):
+                    if feats.get(write_feat) is not False:
+                        raise ValueError(f"Codex readonly-clean 卡片必须显式关闭 {write_feat}: {name}")
             safe_body = body.replace("\r\n", "\n").replace("\r", "\n").strip().replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
             lines = [
                 f"name = {_toml_str(name)}",
@@ -549,7 +591,7 @@ def _quoted_cmd(
             tail = extra_str
         return f"{py_q} -X utf8 -I -B {sc_q} {tail}".strip()
 
-    # Windows (Claude Code 为 Git Bash POSIX sh，Antigravity 与 Codex 为原生/cmd 兼容执行器；均严禁 & 调用符前缀)
+    # Windows (Claude Code 为 Git Bash POSIX sh，Antigravity 与 Codex 为原生或 cmd 兼容执行器；均严禁 & 调用符前缀)
     py_norm = python_exe.replace("\\", "/")
     sc_norm = script_path.replace("\\", "/")
     if client == "claude":
@@ -567,14 +609,21 @@ def _quoted_cmd(
             tail = extra_str
         return f"{py_q} -X utf8 -I -B {sc_q} {tail}".strip()
 
-    py_q = f'"{py_norm}"' if any(ch in py_norm for ch in (*_WIN_SHELL_QUOTE_CHARS, "/")) else py_norm
-    sc_q = f'"{sc_norm}"' if any(ch in sc_norm for ch in _WIN_SHELL_QUOTE_CHARS) else sc_norm
+    def _win_cmd_quote(raw_p: str, *, always: bool = False, quote_on_slash: bool = False) -> str:
+        norm_p = raw_p.replace("\\", "/")
+        triggers = (*_WIN_SHELL_QUOTE_CHARS, "/") if quote_on_slash else _WIN_SHELL_QUOTE_CHARS
+        if not always and not any(ch in norm_p for ch in triggers):
+            return norm_p
+        escaped_p = norm_p.replace("%", _WIN_CMD_PCT_ESCAPE)
+        return f'"{escaped_p}"'
+
+    py_q = _win_cmd_quote(py_norm, quote_on_slash=True)
+    sc_q = _win_cmd_quote(sc_norm)
     if extra_tokens is not None:
         tail_parts = []
         for idx, tok in enumerate(extra_tokens):
             if idx > 0 and extra_tokens[idx - 1] == "--state-dir":
-                t_norm = tok.replace("\\", "/")
-                tail_parts.append(f'"{t_norm}"')
+                tail_parts.append(_win_cmd_quote(tok, always=True))
             else:
                 tail_parts.append(tok)
         tail = " ".join(tail_parts)
@@ -679,9 +728,85 @@ def _read_settings(raw: str | None) -> dict[str, Any]:
     return data
 
 
-def _managed_command(command: Any, hooks_dir: Path | None) -> bool:
-    """识别由 Python 直接执行的受管脚本，忽略参数或提示文字中的同名词。"""
-    if not isinstance(command, str):
+_LEGACY_HOOK_HASHES_CACHE: dict[str, set[str]] | None = None
+
+
+def _legacy_v7_hook_hashes() -> dict[str, set[str]]:
+    """惰性只读加载 `legacy_v7_hashes.json` 中各端历史受管 `hooks/<name>` 的 SHA-256 集合。"""
+    global _LEGACY_HOOK_HASHES_CACHE
+    if _LEGACY_HOOK_HASHES_CACHE is not None:
+        return _LEGACY_HOOK_HASHES_CACHE
+    out: dict[str, set[str]] = {}
+    lpath = Path(__file__).resolve().parent / "legacy_v7_hashes.json"
+    fs_lpath = core.win_fs_path(lpath)
+    if fs_lpath.is_file():
+        try:
+            obj = json.loads(fs_lpath.read_text(encoding="utf-8-sig"))
+            clients_map = obj.get("clients") if isinstance(obj, dict) else {}
+            if isinstance(clients_map, dict):
+                for cmap in clients_map.values():
+                    if not isinstance(cmap, dict):
+                        continue
+                    for rel, raw_h in cmap.items():
+                        norm_rel = str(rel).replace("\\", "/").lstrip("/")
+                        if not norm_rel.startswith("hooks/") or norm_rel.count("/") != 1:
+                            continue
+                        hname = norm_rel.split("/", 1)[1].lower()
+                        items = [raw_h] if isinstance(raw_h, str) else (raw_h if isinstance(raw_h, list) else [])
+                        for hv in items:
+                            if isinstance(hv, str) and len(hv.strip()) == 64:
+                                out.setdefault(hname, set()).add(hv.strip().lower())
+        except (OSError, ValueError):
+            pass
+    _LEGACY_HOOK_HASHES_CACHE = out
+    return out
+
+
+def _has_unquoted_shell_chain(cmd: str) -> bool:
+    """检测命令字符串是否含任意换行符（任意换行均直接判为多命令）、引号外复合连接符与管道、重定向或进程替换符号，或单引号外未转义命令替换。"""
+    if "\n" in cmd or "\r" in cmd:
+        return True
+    in_sq = in_dq = False
+    idx, n = 0, len(cmd)
+    while idx < n:
+        ch = cmd[idx]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            idx += 1
+            continue
+        if in_dq:
+            if ch == "\\" and idx + 1 < n and cmd[idx + 1] in ('"', "\\", "$", "`"):
+                idx += 2
+                continue
+            if ch == "`" or (ch == "$" and idx + 1 < n and cmd[idx + 1] == "("):
+                return True
+            if ch == '"':
+                in_dq = False
+            idx += 1
+            continue
+        if ch == "\\" and idx + 1 < n and cmd[idx + 1] in ("'", '"', "\\", "$", "`"):
+            idx += 2
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch in (";", "|", "&", "`", "<", ">") or (ch == "$" and idx + 1 < n and cmd[idx + 1] == "("):
+            return True
+        idx += 1
+    return False
+
+
+def _managed_command(
+    command: Any,
+    hooks_dir: Path | None,
+    *,
+    managed_hook_scripts: set[str] | frozenset[str] | None = None,
+    extra_script_names: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """仅识别单一受管钩子命令（uguard_hook.py 或确属受管 hooks_dir 且非用户自建未登记文件的旧受管钩子）；若含未加引号的 &&、||、;、|、<、> 等复合连接符、重定向或进程替换串联用户命令，视为用户自定义复合钩子保留，绝不误删裸相对路径或个人脚本。"""
+    if not isinstance(command, str) or _has_unquoted_shell_chain(command):
         return False
     try:
         # 先解析 Shell 转义。旧版未加引号的盘符路径与 Windows 相对钩子路径保留反斜杠。
@@ -690,33 +815,111 @@ def _managed_command(command: Any, hooks_dir: Path | None) -> bool:
         tokens = shlex.split(command)
     except ValueError:
         return False
-    if not tokens or not re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", PureWindowsPath(tokens[0]).name, re.I):
+    if not tokens:
         return False
+    exe_tok = tokens[0].replace(_WIN_CMD_PCT_ESCAPE, "%")
+    if not re.fullmatch(r"(?:python(?:3(?:\.\d+t?)?)?|py)(?:\.exe)?", PureWindowsPath(exe_tok).name, re.I):
+        return False
+    allowed_legacy = (
+        {x.lower() for x in managed_hook_scripts}
+        if managed_hook_scripts is not None
+        else None
+    )
+    allowed_extra = (
+        {x.lower() for x in extra_script_names}
+        if extra_script_names is not None
+        else frozenset()
+    )
     it = iter(tokens[1:])
+    end_of_opts = False
     for token in it:
-        if token in ("-X", "-W"):
-            next(it, None)
-            continue
-        if token in ("-c", "-m"):
-            return False
-        if token.startswith("-"):
-            continue
-        windows = bool(PureWindowsPath(token).drive) or bool(re.search(r"(?i)\\uguard_hook\.py$", token))
+        if not end_of_opts:
+            if token == "--":
+                end_of_opts = True
+                continue
+            if token == "-":
+                return False
+            if token.startswith("--"):
+                if token == "--check-hash-based-pycs":
+                    next(it, None)
+                continue
+            if token.startswith("-"):
+                consume_next = False
+                for idx, ch in enumerate(token[1:], start=1):
+                    if ch in ("c", "m"):
+                        return False
+                    if ch in ("X", "W"):
+                        consume_next = idx == len(token) - 1
+                        break
+                if consume_next:
+                    next(it, None)
+                continue
+        had_pct_esc = _WIN_CMD_PCT_ESCAPE in token
+        token = token.replace(_WIN_CMD_PCT_ESCAPE, "%")
+        windows = bool(PureWindowsPath(token).drive) or had_pct_esc or bool(re.search(r"(?i)\\[\w.-]+\.py$", token))
         if windows:
             token = token.replace("\\$", "$").replace("\\`", "`")
         path_type = PureWindowsPath if windows else PurePosixPath
         script = path_type(token)
-        if (script.name.lower() if windows else script.name) not in _HOOK_SCRIPTS:
+        sname = script.name.lower() if windows else script.name
+        if sname not in _HOOK_SCRIPTS:
             return False
-        if script.parent in (path_type("."), path_type("hooks")):
-            return True
-        if hooks_dir is not None:
-            target = path_type(hooks_dir.expanduser().as_posix())
-            if script.parent == target:
-                return True
-            if not windows and script.parent.as_posix().casefold() == target.as_posix().casefold():
+
+        in_target_hooks_dir = False
+        in_managed_parent = False
+        if script.parent == path_type("hooks"):
+            in_managed_parent = (sname == "uguard_hook.py")
+        elif hooks_dir is not None:
+            target_posix = hooks_dir.expanduser().as_posix()
+            target = path_type(target_posix)
+            exp_posix = (
+                Path(token).expanduser().as_posix()
+                if token.startswith(("~/", "~\\"))
+                else ""
+            )
+            exp_win = windows or (os.name == "nt" and bool(exp_posix and PureWindowsPath(exp_posix).drive))
+            cmp_type = PureWindowsPath if exp_win else path_type
+            cmp_target = cmp_type(target_posix)
+            cmp_exp_parent = cmp_type(exp_posix).parent if exp_posix else None
+            if script.parent == target or (cmp_exp_parent is not None and cmp_exp_parent == cmp_target):
+                in_target_hooks_dir = True
+                in_managed_parent = True
+            elif not exp_win and (
+                script.parent.as_posix().casefold() == target.as_posix().casefold()
+                or (
+                    cmp_exp_parent is not None
+                    and cmp_exp_parent.as_posix().casefold() == cmp_target.as_posix().casefold()
+                )
+            ):
                 return False
-        return bool(_CROSS_MACHINE_HOOKS_DIR_RE.fullmatch(script.parent.as_posix()))
+        if not in_managed_parent and _CROSS_MACHINE_HOOKS_DIR_RE.fullmatch(script.parent.as_posix()):
+            in_managed_parent = True
+        if not in_managed_parent:
+            return False
+        if sname == "uguard_hook.py":
+            return True
+
+        # 非 uguard_hook.py 的历史旧脚本名：仅匹配当前客户端目标 hooks_dir 内部且通过受管集合或历史哈希核验的脚本
+        sname_low = sname.lower()
+        if not in_target_hooks_dir:
+            return False
+        if sname_low in allowed_extra:
+            return True
+        if allowed_legacy is not None:
+            return sname_low in allowed_legacy
+        if hooks_dir is not None:
+            cand_file = hooks_dir / script.name
+            if not core.is_safe_local_path(cand_file):
+                return False
+            fs_cand = core.win_fs_path(cand_file)
+            if fs_cand.is_file():
+                try:
+                    raw_b = core.read_bounded_bytes(cand_file, limit=4 * 1024 * 1024)
+                except (OSError, ValueError):
+                    return False
+                known_hashes = _legacy_v7_hook_hashes().get(sname_low, set())
+                return hashlib.sha256(raw_b).hexdigest() in known_hashes
+        return False
     return False
 
 
@@ -727,8 +930,10 @@ def merge_settings_hooks(
     remove_only: bool = False,
     hooks_dir: Path | None = None,
     section: str = "hooks",
+    managed_hook_scripts: set[str] | frozenset[str] | None = None,
+    extra_script_names: set[str] | frozenset[str] | None = None,
 ) -> str:
-    """逐条更新命令，保留同一匹配组中的个人钩子、匹配条件和其他配置。"""
+    """逐条更新受管钩子命令，保留同一匹配组中的个人钩子、含 &&、||、;、|、<、> 等连接符或重定向及进程替换的用户自定义复合钩子、匹配条件及其他配置。"""
     data = _read_settings(existing_raw)
     if not isinstance(data.get(section, {}), dict):
         raise ValueError(f"钩子配置根节点和 {section} 必须为 JSON 对象")
@@ -743,13 +948,26 @@ def merge_settings_hooks(
             if not isinstance(group, dict):
                 raise ValueError(f"事件 {event} 的钩子条目须为对象")
             if "hooks" not in group:
-                if not _managed_command(group.get("command"), hooks_dir):
+                if not _managed_command(
+                    group.get("command"),
+                    hooks_dir,
+                    managed_hook_scripts=managed_hook_scripts,
+                    extra_script_names=extra_script_names,
+                ):
                     kept.append(group)
                 continue
             entries = group["hooks"]
             if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
                 raise ValueError(f"事件 {event} 的 hooks 须为对象列表")
-            custom = [e for e in entries if not _managed_command(e.get("command"), hooks_dir)]
+            custom = [
+                e for e in entries
+                if not _managed_command(
+                    e.get("command"),
+                    hooks_dir,
+                    managed_hook_scripts=managed_hook_scripts,
+                    extra_script_names=extra_script_names,
+                )
+            ]
             if custom or not entries:
                 kept.append({**group, "hooks": custom})
         if kept or not groups:
@@ -942,6 +1160,38 @@ def _pop_leaf_if_equal(
     return True
 
 
+def _prune_stale_opencode_preserved_empty(
+    data: dict[str, Any],
+    preserved_empty: set[tuple[str, ...]],
+    owned_paths: set[tuple[str, ...]] | None,
+) -> None:
+    """清理用户已手工删除容器或已手动删空受管 providers.<id>.models 后残留的陈旧 preserved_empty 记录。"""
+    stale: set[tuple[str, ...]] = set()
+    for path_t in preserved_empty:
+        cur: Any = data
+        exists = True
+        for seg in path_t:
+            if not isinstance(cur, dict) or seg not in cur:
+                exists = False
+                break
+            cur = cur[seg]
+        if not exists or not isinstance(cur, (dict, list)):
+            stale.add(path_t)
+            continue
+        if (
+            len(path_t) == 3
+            and path_t[0] == "providers"
+            and path_t[2] == "models"
+            and isinstance(cur, dict)
+            and not cur
+            and owned_paths is not None
+            and any(len(op) > 3 and op[:3] == path_t for op in owned_paths)
+        ):
+            # 用户将原本由安装器填入受管模型的 providers.<id>.models 手动删空，解除空容器锁定以便连同退役供应商协议字段一并回收
+            stale.add(path_t)
+    preserved_empty.difference_update(stale)
+
+
 def _strip_retired_opencode_providers(
     result: dict[str, Any],
     *,
@@ -949,6 +1199,7 @@ def _strip_retired_opencode_providers(
     preserved_empty: set[tuple[str, ...]],
 ) -> None:
     """按供应商级原子规则剥离已退役的 providers.* 默认项，存在保留模型或非受管兄弟键时整组保留协议元数据。"""
+    _prune_stale_opencode_preserved_empty(result, preserved_empty, owned_paths)
     providers = result.get("providers")
     if not isinstance(providers, dict):
         return
@@ -961,6 +1212,7 @@ def _strip_retired_opencode_providers(
         if prov not in providers or not isinstance(providers[prov], dict):
             continue
         prov_obj = providers[prov]
+        prov_had_owned = owned_paths is None or any(len(op) >= 2 and op[:2] == ("providers", prov) for op in owned_paths)
         touched_prov = False
 
         # 1. 先剥离值仍等于已退役默认项的 providers.<prov>.models.<m>.* 叶子，models 变空且未受保护则弹出
@@ -974,10 +1226,20 @@ def _strip_retired_opencode_providers(
                 if ok_def and _pop_leaf_if_equal(result, leaf_path, def_val, preserved_empty, stop_depth=2):
                     touched_prov = True
 
-        # 2. 检查是否仍保留非空 models（含 preserved_empty 保护的空 models）或用户自添非受管兄弟键
+        # 若用户已提前手动删空整个 providers.<prov>.models（等于 {}）且不属于保留空容器，同步移除该空字典对象
+        if (
+            prov_had_owned
+            and isinstance(prov_obj.get("models"), dict)
+            and not prov_obj["models"]
+            and ("providers", prov, "models") not in preserved_empty
+        ):
+            prov_obj.pop("models", None)
+            touched_prov = True
+
+        # 2. 检查是否仍保留非空 models（含实际存在且受 preserved_empty 保护的空 models）或用户自添非受管兄弟键
         models_val = prov_obj.get("models")
         has_kept_models = (
-            ("providers", prov, "models") in preserved_empty
+            ("models" in prov_obj and ("providers", prov, "models") in preserved_empty)
             or (isinstance(models_val, dict) and bool(models_val))
             or ("models" in prov_obj and not isinstance(models_val, dict))
         )
@@ -1064,13 +1326,14 @@ def build_opencode_ownership(
     existing_oc_raw: str | None,
     existing_ownership_raw: str | None = None,
 ) -> tuple[str, str]:
-    """先迁移用户配置并平滑清理已退役的受管 providers.* 默认项，再以当前默认项更新归属清单。"""
+    """先迁移用户配置并按归属清理已退役的受管 providers.* 默认项，再以当前默认项更新归属清单。"""
     original = _read_opencode_config(existing_oc_raw)
     prev = parse_opencode_ownership(existing_ownership_raw)
     if existing_oc_raw is None:
         prev = None
     owned = {tuple(p) for p in prev["added_paths"]} if prev else set()
     preserved_empty = {tuple(p) for p in prev.get("preserved_empty", [])} if prev else set()
+    _prune_stale_opencode_preserved_empty(original, preserved_empty, owned)
     if original.get("plugins") == []:
         preserved_empty.add(("plugins",))
     data = copy.deepcopy(original)

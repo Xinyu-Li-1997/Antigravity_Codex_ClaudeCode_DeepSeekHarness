@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -187,26 +188,27 @@ def verify_skill_bundle(skill_root: Path, *, lean_cmd: str = "") -> dict[str, An
                 if d_name not in identifiers:
                     errors.append({"code": "MISSING_DELTA_STATUS_IN_DOC", "doc": doc_name, "status": d_name})
 
-    aud_res = meta_audit.ensure_compiled_auditor(kernel_lean, lean_cmd=lean_cmd)
-    self_check_ok = False
-    if not aud_res.get("ok"):
-        errors.append({
-            "code": str(aud_res.get("rejection_code") or "AUDITOR_COMPILE_FAILED"),
-            "detail": str(aud_res.get("error") or ""),
-        })
-    else:
-        tc = aud_res["toolchain"]
-        env = meta_audit._lean_runtime_env(tc, [aud_res["cache_dir"]])
-        with meta_audit._auditor_use(aud_res):
-            proc, err = meta_audit._run_subprocess([*aud_res["runner_cmd"], "--self-check"], env=env, timeout=150)
-        sc_json = core.extract_trailing_json_object(proc.stdout if proc else "")
-        if proc is not None and proc.returncode == 0 and isinstance(sc_json, dict) and sc_json.get("ok") is True:
-            self_check_ok = True
-        else:
+    with contextlib.ExitStack() as lease_stack:
+        aud_res = meta_audit.ensure_compiled_auditor(kernel_lean, lean_cmd=lean_cmd, _lease_stack=lease_stack)
+        self_check_ok = False
+        if not aud_res.get("ok"):
             errors.append({
-                "code": "AUDITOR_SELF_CHECK_FAILED",
-                "detail": err or ((proc.stdout + "\n" + proc.stderr).strip() if proc else ""),
+                "code": str(aud_res.get("rejection_code") or "AUDITOR_COMPILE_FAILED"),
+                "detail": str(aud_res.get("error") or ""),
             })
+        else:
+            tc = aud_res["toolchain"]
+            env = meta_audit._lean_runtime_env(tc, [aud_res["cache_dir"]])
+            with meta_audit._auditor_use(aud_res):
+                proc, err = meta_audit._run_subprocess([*aud_res["runner_cmd"], "--self-check"], env=env, timeout=150)
+            sc_json = core.extract_trailing_json_object(proc.stdout if proc else "")
+            if proc is not None and proc.returncode == 0 and isinstance(sc_json, dict) and sc_json.get("ok") is True:
+                self_check_ok = True
+            else:
+                errors.append({
+                    "code": "AUDITOR_SELF_CHECK_FAILED",
+                    "detail": err or ((proc.stdout + "\n" + proc.stderr).strip() if proc else ""),
+                })
 
     return {
         "ok": len(errors) == 0,
@@ -222,35 +224,28 @@ def verify_skill_bundle(skill_root: Path, *, lean_cmd: str = "") -> dict[str, An
 
 
 def _verify_static_fixtures_manifest(fixtures_dir: Path, kernel_lean: Path) -> dict[str, Any]:
-    manifest_path = fixtures_dir / "manifest.json"
     if not core.is_safe_local_path(kernel_lean) or not core.win_fs_path(kernel_lean).is_file():
         return {"ok": False, "error": f"缺少 KernelMetaAudit.lean: {kernel_lean}"}
-    if not core.is_safe_local_path(manifest_path) or not core.win_fs_path(manifest_path).is_file():
-        return {"ok": False, "error": f"缺少夹具清单: {manifest_path}"}
-    try:
-        data = json.loads(core.read_bounded_bytes(manifest_path, 2 * 1024 * 1024).decode("utf-8-sig"))
-    except (OSError, ValueError, RecursionError) as exc:
-        return {"ok": False, "error": f"manifest.json 读取失败: {exc}"}
-    cases = data.get("cases") if isinstance(data, dict) else None
-    if not isinstance(cases, list) or not cases:
-        return {"ok": False, "error": "manifest.json cases 非法"}
-    missing: list[str] = []
-    for index, row in enumerate(cases):
-        files = row.get("files") if isinstance(row, dict) else None
-        for key in ("project_axioms", "claim"):
-            rel = files.get(key) if isinstance(files, dict) else None
-            if (not isinstance(rel, str) or not rel.strip() or "\0" in rel or Path(rel).anchor
-                    or ".." in Path(rel).parts or not rel.isprintable()):
-                return {"ok": False, "error": f"manifest.json cases[{index}].files.{key} 非法"}
-            fp = fixtures_dir / rel
-            if not core.is_safe_local_path(fp) or not core.win_fs_path(fp).is_file():
-                missing.append(str(fp))
+    checked = meta_audit.validate_fixtures_manifest(fixtures_dir)
+    if not checked.get("ok"):
+        out: dict[str, Any] = {
+            "ok": False,
+            "mode": "static-manifest-only",
+            "lean_executed": False,
+            "error": str(checked.get("error") or "manifest.json 校验失败"),
+        }
+        if "total_cases" in checked:
+            out["total_cases"] = checked["total_cases"]
+        if "missing_files" in checked:
+            out["missing_files"] = checked["missing_files"]
+        return out
     return {
-        "ok": len(missing) == 0,
+        "ok": True,
         "mode": "static-manifest-only",
         "lean_executed": False,
-        "total_cases": len(cases),
-        "missing_files": missing,
+        "lean_version": meta_audit.PINNED_LEAN_VERSION,
+        "total_cases": checked["total_cases"],
+        "missing_files": [],
     }
 
 
@@ -281,15 +276,22 @@ def main(argv: list[str] | None = None) -> int:
     p_claim.add_argument("--axioms", default="", help="可选指定 ProjectAxioms.lean 草稿或基准文件路径")
     p_claim.add_argument("--claim", required=True, help="待审计的 Claim.lean 文件路径")
     p_claim.add_argument("--project-root", default="", help="可选指定课题根目录以核对工作区外公理锁定摘要")
-    p_claim.add_argument("--target", default="", help="可选指定目标命题定义名（默认 phi）")
+    p_claim.add_argument("--target", default="", help="可选指定目标命题定义名（已锁定课题默认取锁配置中的目标名，否则为 phi）")
     p_claim.add_argument("--require-lock", action="store_true", help="强制要求目标课题处于 LOCKED_VERIFIED 状态")
     p_claim.add_argument("--lean-cmd", default="", help="可选显式指定 Lean 4.36.0 可执行文件")
 
-    p_anon = sub.add_parser("anonymize", help="基于 Lean 语法树对非 Init 用户标识符执行一对一匿名重命名并重编校验逻辑等价")
+    p_anon = sub.add_parser(
+        "anonymize",
+        help="对 Ctx 字段与非保留用户声明执行语法树级一对一匿名化（保留目标命题、Gamma、规定核验槽位名及非字段局部绑定名）",
+    )
     p_anon.add_argument("--axioms", required=True, help="输入 ProjectAxioms.lean 路径")
     p_anon.add_argument("--claim", default="", help="可选输入 Claim.lean 路径")
-    p_anon.add_argument("--output-dir", default="", help="可选输出匿名化 .lean 文件的目标目录")
-    p_anon.add_argument("--target", default="phi", help="目标命题名（默认 phi）")
+    p_anon.add_argument(
+        "--output-dir",
+        default="",
+        help="可选输出匿名化 .lean 文件的目标目录（指定后标准输出 JSON 回执仍含 const_map 与 field_map 映射供作者留档；双盲外审仅提交该目录中的匿名 .lean 文件，勿附带标准输出映射回执）",
+    )
+    p_anon.add_argument("--target", default="phi", help="目标命题名（默认值为 phi，自定义命题名须显式传入 --target）")
     p_anon.add_argument("--lean-cmd", default="", help="可选显式指定 Lean 4.36.0 可执行文件")
 
     p_anchors = sub.add_parser("audit-anchors", help="核验课题 .cae/project_anchors.md 的元数据、四节结构与相对文件链接")
@@ -297,8 +299,12 @@ def main(argv: list[str] | None = None) -> int:
     p_anchors.add_argument("--repo-root", default="", help="可选指定课题仓库根目录")
 
     p_pano = sub.add_parser("export-panorama", help="确定性导出或核对形式化核验流程静态 SVG 图")
-    p_pano.add_argument("--output", default="", help="可选指定 SVG 输出路径（默认 docs/assets/axiom-machine-panorama.svg）")
-    p_pano.add_argument("--check", action="store_true", help="仅核对磁盘 SVG 是否与当前生成器输出完全一致")
+    p_pano.add_argument("--output", default="", help="可选指定 SVG 输出路径（默认 docs/assets/axiom-machine-panorama.svg，无法定位源码仓时回退临时目录）")
+    p_pano.add_argument(
+        "--check",
+        action="store_true",
+        help="在 8 MiB 读取上限内忽略 UTF-8 BOM 并统一 LF 换行符后，逐字符比对磁盘 SVG 是否与当前生成器输出一致",
+    )
 
     args = parser.parse_args(argv)
     kernel_lean = root / "lean" / "KernelMetaAudit.lean"
@@ -351,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
             lean_cmd=args.lean_cmd,
             kernel_lean_path=kernel_lean,
         )
-        # 写入目录时不在命令行标准输出重复打印长篇完整源码
+        # 写入目录时不在命令行标准输出重复打印完整源码，保留 const_map 与 field_map 映射回执供作者留档（外审勿附带该标准输出）
         out_view = {k: v for k, v in res.items() if k != "anonymized_sources"} if out_dir is not None else res
         print(json.dumps(out_view, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1

@@ -82,7 +82,7 @@ _SERVICE_UNIT_PREFIX = (
 
 
 def _interpreters_equivalent(task_bin: str, cur_bin: str, *, windows: bool) -> bool:
-    """纯只读判定已登记解释器与当前解释器是否解析至同一可执行程序或 Windows 同目录 python/pythonw。"""
+    """纯只读判定已登记解释器与当前解释器是否解析至同一可执行程序或 Windows 同目录 `python` 或 `pythonw`。"""
     if not task_bin or not cur_bin:
         return False
     try:
@@ -318,19 +318,71 @@ def _scripts_equivalent(raw_script: str, cur_script: Path) -> bool:
         return False
 
 
-def _scheduled_sync_args(timing: dict[str, int | str | None]) -> list[str]:
+def _policy_path_local(value: str | Path) -> Path:
+    p = core.strip_win_extended_drive(Path(value))
+    return Path(os.path.normpath(p.expanduser().absolute()))
+
+
+def _resolve_schedule_state_dir(explicit: str | Path | None = None) -> Path:
+    if explicit is not None and str(explicit).strip():
+        return _policy_path_local(explicit)
+    for env_key in ("CAE_HISTORY_HOME", "UGUARD_HISTORY_STATE_DIR"):
+        override = os.environ.get(env_key, "")
+        if override.strip():
+            return _policy_path_local(override)
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else (Path.home() / "AppData/Local")
+    else:
+        base = Path.home() / ".local/state"
+    return _policy_path_local(base / "cae-harness/history")
+
+
+def _scheduled_sync_args(timing: dict[str, int | str | None], state_dir: Path | None = None) -> list[str]:
+    prefix = ["--state-dir", str(_policy_path_local(state_dir))] if state_dir is not None else []
     if timing.get("daily"):
-        return ["sync", "--scheduled", "--daily", str(timing["daily"])]
-    return ["sync", "--scheduled", "--interval-minutes", str(timing["interval_minutes"])]
+        return [*prefix, "sync", "--scheduled", "--daily", str(timing["daily"])]
+    return [*prefix, "sync", "--scheduled", "--interval-minutes", str(timing["interval_minutes"])]
+
+
+def _strip_valid_state_dir_opt(tail: list[str]) -> tuple[list[str], str | None] | None:
+    raw_dir: str | None = None
+    rem = tail
+    if len(tail) >= 2 and tail[0] == "--state-dir":
+        raw_dir = tail[1]
+        rem = tail[2:]
+    elif len(tail) >= 2 and tail[-2] == "--state-dir":
+        raw_dir = tail[-1]
+        rem = tail[:-2]
+    if raw_dir is not None:
+        if not raw_dir.strip() or "\x00" in raw_dir:
+            return None
+        cand = core.strip_win_extended_drive(Path(raw_dir))
+        if not cand.is_absolute() or not core.is_safe_local_path(cand):
+            return None
+        raw_dir = str(_policy_path_local(cand))
+    return rem, raw_dir
+
+
+def _state_dirs_match(recorded_dir: str | None, expected_state: Path) -> bool:
+    if not recorded_dir:
+        return False
+    return os.path.normcase(str(_policy_path_local(recorded_dir))) == os.path.normcase(
+        str(_policy_path_local(expected_state))
+    )
 
 
 def _is_valid_sync_tail(tail: list[str]) -> bool:
-    if tail == ["sync"]:
+    stripped = _strip_valid_state_dir_opt(tail)
+    if stripped is None:
+        return False
+    rem, _ = stripped
+    if rem == ["sync"]:
         return True
-    if len(tail) == 4 and tail[:2] == ["sync", "--scheduled"]:
-        if tail[2] == "--interval-minutes" and re.fullmatch(r"[0-9]{1,4}", tail[3]):
-            return 1 <= int(tail[3]) <= 1439
-        if tail[2] == "--daily" and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", tail[3]):
+    if len(rem) == 4 and rem[:2] == ["sync", "--scheduled"]:
+        if rem[2] == "--interval-minutes" and re.fullmatch(r"[0-9]{1,4}", rem[3]):
+            return 1 <= int(rem[3]) <= 1439
+        if rem[2] == "--daily" and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", rem[3]):
             return True
     return False
 
@@ -580,7 +632,9 @@ def _windows(
     *,
     require_owner: bool = False,
     resume: bool = False,
+    state_dir: str | Path | None = None,
 ) -> dict:
+    eff_state = _resolve_schedule_state_dir(state_dir)
     name, argv = _identity(script)
     result: dict = {"provider": "windows", "task": name}
     if dry_run and operation == "install":
@@ -626,8 +680,13 @@ def _windows(
             needs_command_upgrade = True
         else:
             tail = (_split_windows_cmdline(arguments) or [])[4:]
-            scheduled_entry = tail == _scheduled_sync_args(current)
-            needs_command_upgrade = not scheduled_entry and tail != ["sync"]
+            stripped = _strip_valid_state_dir_opt(tail)
+            rec_tail, rec_state = stripped if stripped is not None else ([], None)
+            scheduled_entry = (
+                rec_tail == _scheduled_sync_args(current)
+                and _state_dirs_match(rec_state, eff_state)
+            )
+            needs_command_upgrade = not scheduled_entry
         if require_owner or operation != "status" or root.find("{*}Principals") is not None:
             _windows_account(root, directory)
         if operation == "remove":
@@ -635,7 +694,7 @@ def _windows(
                 return {**result, **current, "state": "preview"}
             _require_task(query, old_xml)
             _invoke([tool, "/Delete", "/TN", name, "/F"])
-            removed = _windows("status", script, False)
+            removed = _windows("status", script, False, state_dir=eff_state)
             if removed["state"] != "not_registered":
                 raise ValueError("任务尚未移除")
             return {**removed, "state": "removed"}
@@ -652,7 +711,7 @@ def _windows(
         requested = requested or current
 
     desired = requested or _timing(300)
-    gen_arg_tokens = [*argv[1:5], *_scheduled_sync_args(desired)]
+    gen_arg_tokens = [*argv[1:5], *_scheduled_sync_args(desired, eff_state)]
     gen_args_str = subprocess.list2cmdline(gen_arg_tokens)
     if (_split_windows_cmdline(gen_args_str) != gen_arg_tokens
             or not _is_equivalent_windows_command(executable, gen_args_str, "", cur_bins=(executable, argv[0]), script=script)):
@@ -674,7 +733,7 @@ def _windows(
         _require_task(query, old_xml)
         try:
             _invoke(create)
-            actual = _windows("status", script, False, require_owner=True)
+            actual = _windows("status", script, False, require_owner=True, state_dir=eff_state)
             if (actual["state"] != "registered" or not actual.get("scheduled_entry") or actual.get("needs_upgrade")
                     or any(actual[k] != v for k, v in desired.items())):
                 raise ValueError("计划任务回读的命令或触发时间与请求不一致")
@@ -694,7 +753,7 @@ def _windows(
                         _require_task(query, None)
                     else:
                         _invoke(build_windows_create_command(tool, name, backup, replace=current_xml is not None))
-                        if _windows("status", script, False, require_owner=True) != existing:
+                        if _windows("status", script, False, require_owner=True, state_dir=eff_state) != existing:
                             raise ValueError("原计划任务回读不符")
             except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError) as restore_error:
                 raise RuntimeError("计划任务注册失败，且无法确认恢复结果") from restore_error
@@ -749,6 +808,22 @@ def _timer_timing(data: bytes) -> dict[str, int | str | None]:
 _MAX_UNIT_BYTES = 64 * 1024
 
 
+def _stat_matches_opened(path_st: os.stat_result, opened: os.stat_result) -> bool:
+    if (
+        stat.S_ISLNK(path_st.st_mode)
+        or not stat.S_ISREG(path_st.st_mode)
+        or not stat.S_ISREG(opened.st_mode)
+    ):
+        return False
+    if path_st.st_ino == 0 and opened.st_ino != 0:
+        return (
+            path_st.st_dev in (0, opened.st_dev)
+            and path_st.st_size == opened.st_size
+            and path_st.st_mtime_ns == opened.st_mtime_ns
+        )
+    return os.path.samestat(path_st, opened)
+
+
 def _unit_snapshot(path: Path) -> tuple[bytes | None, tuple[int, ...] | None]:
     if not core.is_safe_local_path(path):
         raise ValueError("计划任务目录或文件不安全")
@@ -777,7 +852,7 @@ def _unit_snapshot(path: Path) -> tuple[bytes | None, tuple[int, ...] | None]:
     try:
         opened = os.fstat(fd)
         if (
-            not os.path.samestat(info, opened)
+            not _stat_matches_opened(info, opened)
             or not stat.S_ISREG(opened.st_mode)
             or opened.st_nlink != 1
             or (hasattr(os, "getuid") and opened.st_uid != os.getuid())
@@ -790,10 +865,20 @@ def _unit_snapshot(path: Path) -> tuple[bytes | None, tuple[int, ...] | None]:
     if len(data) > _MAX_UNIT_BYTES:
         raise ValueError("计划任务文件体积超限")
     after = path.lstat()
-    if (not os.path.samestat(opened, after) or after.st_nlink != 1 or len(data) != after.st_size
-            or opened.st_mtime_ns != after.st_mtime_ns):
+    if (
+        not _stat_matches_opened(after, opened)
+        or after.st_nlink != 1
+        or (hasattr(os, "getuid") and after.st_uid != os.getuid())
+        or len(data) != after.st_size
+        or opened.st_mtime_ns != after.st_mtime_ns
+    ):
         raise ValueError("读取期间计划任务发生改变")
-    return data, (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns)
+    if after.st_ino == 0 and opened.st_ino != 0:
+        dev = opened.st_dev if after.st_dev == 0 else after.st_dev
+        ino = opened.st_ino
+    else:
+        dev, ino = after.st_dev, after.st_ino
+    return data, (dev, ino, after.st_mtime_ns, after.st_ctime_ns)
 
 
 def _unit_bytes(path: Path) -> bytes | None:
@@ -842,8 +927,127 @@ def _check_units(expected):
             raise ValueError("计划任务单元已被其他进程更改")
 
 
-def _change_unit(path, before, data):
+def _resolve_reg_dev_ino(path: Path, st: os.stat_result) -> tuple[int, int]:
+    if st.st_ino != 0:
+        return st.st_dev, st.st_ino
+    fs_p = core.win_fs_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    rfd = os.open(fs_p, flags)
+    try:
+        fst = os.fstat(rfd)
+    finally:
+        os.close(rfd)
+    if (
+        _stat_matches_opened(st, fst)
+        and fst.st_nlink == 1
+        and (not hasattr(os, "getuid") or fst.st_uid == os.getuid())
+        and fst.st_ino != 0
+    ):
+        return fst.st_dev, fst.st_ino
+    if os.name == "nt":
+        sst = os.stat(fs_p, follow_symlinks=False)
+        if (
+            not stat.S_ISLNK(sst.st_mode)
+            and stat.S_ISREG(sst.st_mode)
+            and sst.st_nlink == 1
+            and st.st_dev in (0, sst.st_dev)
+            and st.st_size == sst.st_size
+            and st.st_mtime_ns == sst.st_mtime_ns
+        ):
+            return sst.st_dev, sst.st_ino
+    return st.st_dev, st.st_ino
+
+
+def _write_new_unit_bytes(path: Path, data: bytes) -> tuple[int, int]:
+    target = core._ensure_safe_parent(path)
+    if core.is_reparse_or_link(target):
+        raise ValueError(f"拒绝写入链接目标: {target}")
+    fs_target = core.win_fs_path(target)
+    if os.path.lexists(fs_target):
+        raise FileExistsError(f"目标文件已存在: {target}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(fs_target, flags, 0o600 if os.name != "nt" else 0o666)
+    fd_owned = False
+    fp = None
+    try:
+        fp = os.fdopen(fd, "wb")
+        fd_owned = True
+        with fp:
+            fp.write(data)
+            fp.flush()
+            os.fsync(fp.fileno())
+            fst = os.fstat(fp.fileno())
+            dev, ino = fst.st_dev, fst.st_ino
+            if os.name == "nt" and ino == 0:
+                sst = os.stat(fs_target, follow_symlinks=False)
+                dev, ino = sst.st_dev, sst.st_ino
+        return dev, ino
+    except BaseException:
+        if not fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        elif fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        try:
+            fs_target.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_unit_bytes(path: Path, data: bytes) -> tuple[int, int]:
+    target = core._ensure_safe_parent(path)
+    if core.is_reparse_or_link(target):
+        raise ValueError(f"拒绝写入链接目标: {target}")
+    fs_target = core.win_fs_path(target)
+    if os.path.lexists(fs_target):
+        st_cur = fs_target.lstat()
+        if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode) or st_cur.st_nlink != 1:
+            raise ValueError(f"拒绝覆盖非普通文件或硬链接: {target}")
+    tmp_path = target.with_name(f".{secrets.token_hex(6)}-{target.name}")
+    fs_tmp = core.win_fs_path(tmp_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    created_tmp = False
+    fd: int | None = None
+    try:
+        fd = os.open(fs_tmp, flags, 0o600 if os.name != "nt" else 0o666)
+        created_tmp = True
+        fp = os.fdopen(fd, "wb")
+        fd = None
+        with fp:
+            fp.write(data)
+            fp.flush()
+            os.fsync(fp.fileno())
+            fst = os.fstat(fp.fileno())
+            dev, ino = fst.st_dev, fst.st_ino
+            if os.name == "nt" and ino == 0:
+                sst = os.stat(fs_tmp, follow_symlinks=False)
+                dev, ino = sst.st_dev, sst.st_ino
+        os.replace(fs_tmp, fs_target)
+        created_tmp = False
+        return dev, ino
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created_tmp:
+            try:
+                fs_tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _change_unit(path, before, data, *, changed=None, created=None, written=None):
     _check_units({path: before})
+    fd_ident: tuple[int, int] | None = None
     if data is None:
         if os.name == "posix":
             fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
@@ -856,13 +1060,48 @@ def _change_unit(path, before, data):
                 os.close(fd)
         else:
             path.unlink()
+        if changed is not None and path not in changed:
+            changed.append(path)
+        if isinstance(written, dict):
+            written[path] = (None, None)
     elif before[0] is None:
-        core.write_new_bytes(path, data)
+        fd_ident = _write_new_unit_bytes(path, data)
+        if isinstance(written, dict):
+            written[path] = (data, fd_ident if fd_ident[1] != 0 else None)
+        if created is not None:
+            created.add(path)
+        if changed is not None and path not in changed:
+            changed.append(path)
     else:
-        core.atomic_write_bytes(path, data, reject_hardlink=True)
+        fd_ident = _atomic_write_unit_bytes(path, data)
+        if isinstance(written, dict):
+            written[path] = (data, fd_ident if fd_ident[1] != 0 else None)
+        if changed is not None and path not in changed:
+            changed.append(path)
+    w_ident: tuple[int, int, int, int] | None = None
+    if data is not None and fd_ident is not None and fd_ident[1] != 0:
+        st = path.lstat()
+        if (
+            stat.S_ISREG(st.st_mode)
+            and not stat.S_ISLNK(st.st_mode)
+            and st.st_nlink == 1
+            and (not hasattr(os, "getuid") or st.st_uid == os.getuid())
+        ):
+            cur_dev, cur_ino = _resolve_reg_dev_ino(path, st)
+            if (cur_dev, cur_ino) == fd_ident:
+                w_ident = (cur_dev, cur_ino, st.st_mtime_ns, st.st_ctime_ns)
+        if isinstance(written, dict):
+            written[path] = (data, w_ident)
     after = _unit_snapshot(path)
     if after[0] != data:
         raise ValueError("计划任务单元回读不符")
+    if data is not None and (
+        w_ident is None
+        or after[1] is None
+        or after[1][:2] != fd_ident
+        or after[1] != w_ident
+    ):
+        raise ValueError("计划任务单元已被其他进程更改")
     return after
 
 
@@ -873,7 +1112,9 @@ def _systemd(
     requested: dict[str, int | str | None] | None = None,
     *,
     resume: bool = False,
+    state_dir: str | Path | None = None,
 ) -> dict:
+    eff_state = _resolve_schedule_state_dir(state_dir)
     name, argv = _identity(script)
     base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "systemd" / "user"
     if not base.is_absolute():
@@ -885,12 +1126,14 @@ def _systemd(
     existing, old_timer = original[service][0], original[timer][0]
     current = _timer_timing(old_timer) if old_timer is not None else None
     desired = requested or current or _timing(300)
+    sync_tail_args = _scheduled_sync_args(desired, eff_state)
+    quoted_tail = [_unit_arg(arg) if idx == 1 else arg for idx, arg in enumerate(sync_tail_args)]
     command = " ".join(
         [
             _unit_arg(argv[0]),
             "-B -X utf8",
             _unit_arg(argv[4]),
-            *_scheduled_sync_args(desired),
+            *quoted_tail,
         ]
     )
     content = (_SERVICE_UNIT_PREFIX + command + "\n").encode("utf-8")
@@ -905,8 +1148,14 @@ def _systemd(
         else:
             tokens = _split_systemd_exec(existing.decode("utf-8")[len(_SERVICE_UNIT_PREFIX):-1])
             tail = (tokens or [])[5:]
-            scheduled_entry = current is not None and tail == _scheduled_sync_args(current)
-            needs_upgrade = not scheduled_entry and tail != ["sync"]
+            stripped = _strip_valid_state_dir_opt(tail)
+            rec_tail, rec_state = stripped if stripped is not None else ([], None)
+            scheduled_entry = (
+                current is not None
+                and rec_tail == _scheduled_sync_args(current)
+                and _state_dirs_match(rec_state, eff_state)
+            )
+            needs_upgrade = not scheduled_entry
     if old_timer is not None and current is not None and old_timer != _timer(current):
         needs_upgrade = True
     if operation != "status" and existing is None and current is not None:
@@ -934,8 +1183,12 @@ def _systemd(
         if operation == "install":
             base.mkdir(parents=True, exist_ok=True)
         changes = ((service, content), (timer, data)) if operation == "install" else ((timer, None), (service, None))
+        changes_map = dict(changes)
         expected = original.copy()
-        changed = []
+        changed: list[Path] = []
+        created: set[Path] = set()
+        written: dict[Path, tuple[bytes | None, tuple[int, ...] | None]] = {}
+        verified_after: set[Path] = set()
         control_attempted = False
         try:
             _check_units(expected)
@@ -945,8 +1198,10 @@ def _systemd(
             for path, new_data in changes:
                 _check_units(expected)
                 if expected[path][0] != new_data:
-                    expected[path] = _change_unit(path, expected[path], new_data)
-                    changed.append(path)
+                    expected[path] = _change_unit(
+                        path, expected[path], new_data, changed=changed, created=created, written=written
+                    )
+                    verified_after.add(path)
             _check_units(expected)
             _invoke([*ctl, "daemon-reload"])
             _check_units(expected)
@@ -955,24 +1210,55 @@ def _systemd(
             control_attempted = True
             _invoke([*ctl, "enable", "--now", timer.name])
             _check_units(expected)
-            actual = _systemd("status", script, False)
+            actual = _systemd("status", script, False, state_dir=eff_state)
             if actual["state"] != "active" or not actual.get("scheduled_entry") or any(actual[k] != v for k, v in desired.items()):
                 raise ValueError("任务启用状态或时间回读不符")
             return actual
-        except BaseException:
+        except BaseException as primary_exc:
             errors = []
-            if control_attempted and old_timer is None:
+            orphan_timer = old_timer is None and timer in created
+            if old_timer is None and (control_attempted or orphan_timer):
                 try:
-                    _check_units(expected)
                     _invoke([*ctl, "disable", "--now", timer.name])
+                except subprocess.CalledProcessError as err:
+                    if control_attempted:
+                        errors.append(err)
                 except (OSError, ValueError, subprocess.SubprocessError) as err:
                     errors.append(err)
+            cleaned_any = False
             for path in reversed(changed):
                 try:
-                    expected[path] = _change_unit(path, expected[path], original[path][0])
+                    disk_snap = _unit_snapshot(path)
+                    orig_data = original[path][0]
+                    w_data, w_ident = written.get(path, (changes_map.get(path), None))
+                    same_written = (
+                        disk_snap == (None, None)
+                        if w_data is None
+                        else (
+                            w_ident is not None
+                            and len(w_ident) in (2, 4)
+                            and w_ident[1] != 0
+                            and disk_snap[1] is not None
+                            and disk_snap[0] == w_data
+                            and disk_snap[1][:len(w_ident)] == w_ident
+                        )
+                    )
+                    if not same_written:
+                        expected[path] = disk_snap
+                        if path in verified_after or not isinstance(primary_exc, ValueError):
+                            errors.append(ValueError("计划任务单元已被其他进程更改"))
+                    elif orig_data is None:
+                        if path in created and w_data is not None:
+                            expected[path] = _change_unit(path, disk_snap, None)
+                            cleaned_any = True
+                        else:
+                            expected[path] = disk_snap
+                    else:
+                        expected[path] = _change_unit(path, disk_snap, orig_data)
+                        cleaned_any = True
                 except (OSError, ValueError, subprocess.SubprocessError) as err:
                     errors.append(err)
-            if changed:
+            if changed or cleaned_any:
                 try:
                     _invoke([*ctl, "daemon-reload"])
                 except (OSError, subprocess.SubprocessError) as err:
@@ -1006,6 +1292,7 @@ def get_schedule(
     interval_minutes: int | None = None,
     daily: str | None = None,
     resume: bool = False,
+    state_dir: str | Path | None = None,
 ) -> dict:
     if operation not in {"install", "remove", "status"}:
         raise ValueError("未知操作")
@@ -1018,15 +1305,16 @@ def get_schedule(
         requested = _timing(interval_minutes, daily)
     if not (os.name == "nt" or sys.platform.startswith("linux")):
         raise ValueError("当前平台没有受支持的定时任务提供程序")
+    eff_state = _resolve_schedule_state_dir(state_dir)
     provider = _windows if os.name == "nt" else _systemd
     if provider is _windows and operation == "install" and dry_run and requested is None:
-        current = provider("status", script, False, require_owner=True)
+        current = provider("status", script, False, require_owner=True, state_dir=eff_state)
         if current["state"] in ("registered", "disabled"):
             requested = _timing(current["interval_minutes"], current["daily"])
     outcome = (
-        provider(operation, script, dry_run, requested, resume=resume)
+        provider(operation, script, dry_run, requested, resume=resume, state_dir=eff_state)
         if operation == "install"
-        else provider(operation, script, dry_run, requested)
+        else provider(operation, script, dry_run, requested, state_dir=eff_state)
     )
     if operation == "install" and dry_run:
         outcome["keep_existing"] = interval_minutes is None and daily is None

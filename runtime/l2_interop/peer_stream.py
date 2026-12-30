@@ -31,7 +31,7 @@ except ModuleNotFoundError as _exc:
 
 # 流解析可独立离线运行。只接受协议中的模型标识、挡位和客户端别名。
 _STREAM_EFFORTS = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
-_MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")
+_MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,255}")
 _CC_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _CC_SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
@@ -252,6 +252,115 @@ _DSH_COMPACT_TYPES: frozenset[str] = frozenset({
     "context/compacted",
 })
 _OPENCODE_TOP_COMPACT_TYPES: frozenset[str] = frozenset({"compaction", "session.compacted"})
+_NON_ERROR_SOURCE_KINDS: frozenset[str] = frozenset({
+    "tool_result",
+    "tool_use",
+    "tool",
+    "tool_call",
+    "function_call",
+    "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "user",
+})
+_STICKY_FAST_HINTS: tuple[str, ...] = (
+    "error", "Error", "ERROR", "fatal", "Fatal", "FATAL", "fail", "Fail", "FAIL",
+    "turn.failed", "stream_error", "api_error", "abort", "aborted",
+    "Abort", "ABORT", "cancel", "canceled", "cancelled", "Cancel", "CANCEL",
+    "interrupted", "Interrupted", "INTERRUPT", "timeout", "print_timeout",
+    "Timeout", "TIMEOUT", "incomplete", "Incomplete", "INCOMPLETE",
+    "INVALID", "WAITING", "RUNNING", "exit_code", "denied_actions",
+    "deniedActions", "compact", "Compact", "COMPACT", "402", "429", "quota",
+    "Quota", "QUOTA", "balance", "Balance", "BALANCE", "payment", "Payment",
+    "PAYMENT", "credential", "Credential", "CREDENTIAL", "api_key", "auth",
+    "Auth", "AUTH", "logged", "sign_in", "usage limit", "spend", "eligible",
+)
+
+
+def _is_tool_or_user_event_obj(obj: dict[str, Any]) -> bool:
+    """识别工具调用、工具输出帧或用户角色帧，防止工具读取的源码或日志文本误触发停机错误码。"""
+    kind = str(obj.get("type") or "").strip().lower()
+    ev = str(obj.get("event") or "").strip().lower()
+    role = str(obj.get("role") or "").strip().lower()
+    if (
+        kind in _NON_ERROR_SOURCE_KINDS
+        or ev in _NON_ERROR_SOURCE_KINDS
+        or role in _POLLUTED_ROLES
+        or obj.get("tool_use_id") is not None
+        or obj.get("call_id") is not None
+    ):
+        return True
+    sub_keys: tuple[str, ...] = (
+        ("message", "item", "part", "payload", "result")
+        if (ev == "result" or kind in ("result", "session.result"))
+        else ("message", "item", "part", "payload")
+    )
+    for sub_k in sub_keys:
+        sub_obj = obj.get(sub_k)
+        if not isinstance(sub_obj, dict):
+            continue
+        sub_role = str(sub_obj.get("role") or "").strip().lower()
+        sub_type = str(sub_obj.get("type") or "").strip().lower()
+        if (
+            sub_role in _POLLUTED_ROLES
+            or sub_obj.get("tool_use_id") is not None
+            or sub_obj.get("call_id") is not None
+            or sub_type in _NON_ERROR_SOURCE_KINDS
+            or sub_type in _CODEX_TOOL_ITEM_TYPES
+            or sub_type in _CODEX_TOOL_PAYLOAD_TYPES
+        ):
+            return True
+        sub_content = sub_obj.get("content")
+        if isinstance(sub_content, list) and sub_content and all(
+            isinstance(blk, dict) and str(blk.get("type") or "").strip().lower() in _NESTED_TOOL_OUTPUT_BLOCK_TYPES
+            for blk in sub_content
+        ):
+            return True
+    return False
+
+
+def _is_excluded_answer_role(obj: dict[str, Any], *subs: Any) -> bool:
+    msg = obj.get("message")
+    for rec in (obj, msg if isinstance(msg, dict) else None, *subs):
+        if isinstance(rec, dict) and str(rec.get("role") or "").strip().lower() in _POLLUTED_ROLES:
+            return True
+    return False
+
+
+def _obj_has_compaction_marker(obj: dict[str, Any]) -> bool:
+    raw_type = str(obj.get("type") or "").strip().lower()
+    raw_event = str(obj.get("event") or "").strip().lower()
+    kind = raw_type or raw_event
+    sub = str(obj.get("subtype") or "").strip().lower()
+    msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else None
+    if (
+        obj.get("isCompactSummary") is True
+        or obj.get("is_compact_summary") is True
+        or (msg_obj is not None and (msg_obj.get("isCompactSummary") is True or msg_obj.get("is_compact_summary") is True))
+        or (raw_type == "system" and (sub in _CLAUDE_COMPACT_SUBTYPES or sub in _DSH_COMPACT_TYPES))
+        or raw_type in _CODEX_TOP_COMPACT_TYPES
+        or raw_type in _OPENCODE_TOP_COMPACT_TYPES
+        or kind in _DSH_COMPACT_TYPES
+        or str(obj.get("method") or "").strip().lower() in _DSH_COMPACT_TYPES
+    ):
+        return True
+    item_obj = obj.get("item") if isinstance(obj.get("item"), dict) else None
+    if item_obj is not None and str(item_obj.get("type") or "").strip().lower() in _CODEX_ITEM_COMPACT_TYPES:
+        return True
+    pay_obj = obj.get("payload") if isinstance(obj.get("payload"), dict) else None
+    if raw_type == "event_msg" and pay_obj is not None and str(pay_obj.get("type") or "").strip().lower() in _CODEX_PAYLOAD_COMPACT_TYPES:
+        return True
+    part_obj = obj.get("part") if isinstance(obj.get("part"), dict) else None
+    if part_obj is not None and raw_type not in ("text", "reasoning", "tool", "tool_use", "tool_result") and str(part_obj.get("type") or "").strip().lower() == "compaction":
+        return True
+    step_obj = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else (obj.get("step") if isinstance(obj.get("step"), dict) else None)
+    tokens = [raw_type, raw_event, sub]
+    if step_obj is not None:
+        for sk in ("type", "event", "subtype", "step_type", "stepType"):
+            sv = step_obj.get(sk)
+            if isinstance(sv, str) and sv.strip():
+                tokens.append(sv.strip().lower())
+    return any(tok and tok.removeprefix("cortex_step_type_") in _AGY_COMPACT_TOKENS for tok in tokens)
 
 
 def _mask_quoted_or_plain_kv(match: re.Match[str]) -> str:
@@ -281,33 +390,293 @@ def _redact_diagnostic_text(text: str, *, max_chars: int = 320) -> str:
     return out
 
 
+_STATUS_SUB_KEYS: tuple[str, ...] = (
+    "part",
+    "response",
+    "turn",
+    "result",
+    "message",
+    "item",
+    "payload",
+)
+
+
+def _is_benign_codex_warning_obj(obj: dict[str, Any]) -> bool:
+    if _failed_client_record(obj):
+        return False
+    if str(obj.get("type") or "").strip().lower() == "item.completed" and isinstance(obj.get("item"), dict):
+        item = obj["item"]
+        return str(item.get("type") or "").strip().lower() == "error" and _codex_warning(item)
+    return False
+
+
+def _has_failed_status_record(obj: dict[str, Any], canon: str = "") -> bool:
+    if _is_benign_codex_warning_obj(obj):
+        return False
+    records = (
+        obj,
+        *(_client_records(canon, obj) if canon else ()),
+        *(
+            sub_d
+            for sub_k in _STATUS_SUB_KEYS
+            if isinstance((sub_d := obj.get(sub_k)), dict)
+        ),
+    )
+    return any(_failed_client_record(r) for r in records)
+
+
+def _sticky_stream_level(line: str) -> int:
+    """判定有界行缓冲区的粘性等级：2 为终态错误、被拒动作或压缩帧，1 为非终态重试帧，0 为普通帧。"""
+    if not line or not any(h in line for h in _STICKY_FAST_HINTS):
+        return 0
+    s = line.strip()
+    if not s:
+        return 0
+    try:
+        obj = json.loads(s)
+    except (ValueError, RecursionError):
+        return 2 if _match_stop_error_text(s) else 0
+    if not isinstance(obj, dict):
+        return 0
+    if _obj_has_compaction_marker(obj):
+        return 2
+    if _is_tool_or_user_event_obj(obj):
+        return 0
+    if _is_non_terminal_retry_event(obj):
+        return 1 if _classify_error_object_stop_code(obj, treat_retry_as_terminal=True) else 0
+    if _classify_error_object_stop_code(obj, treat_retry_as_terminal=False) or _collect_denied_actions(obj):
+        return 2
+    kind = str(obj.get("type") or "").strip().lower()
+    ev = str(obj.get("event") or "").strip().lower()
+    sub = str(obj.get("subtype") or "").strip().lower()
+    if (
+        kind in ("turn.failed", "response.failed", "response.incomplete", "fatal", "stream_error", "api_error", "error")
+        or ev in ("error", "failed")
+        or obj.get("is_error") is True
+        or sub.startswith("error")
+        or _has_failed_status_record(obj)
+    ):
+        return 2
+    if kind == "item.completed" and isinstance(obj.get("item"), dict):
+        item = obj["item"]
+        if str(item.get("type") or "").strip().lower() == "error" and not _codex_warning(item):
+            return 2
+    if kind == "event_msg" and isinstance(obj.get("payload"), dict):
+        if str(obj["payload"].get("type") or "").strip().lower() in ("error", "turn_aborted", "stream_error", "failed"):
+            return 2
+    agy_res = _agy_result(obj)
+    if agy_res is not None:
+        st = str(agy_res.get("status") or "").strip().upper()
+        if (st and st not in _AGY_TERMINAL_OK_STATUSES) or agy_res.get("error") or (type(agy_res.get("exit_code")) is int and agy_res["exit_code"] != 0):
+            return 2
+    return 0
+
+
+def _is_sticky_stream_line(line: str) -> bool:
+    """判定是否需要在有界行缓冲区中优先保留的控制、错误、被拒动作或压缩事件行。"""
+    return _sticky_stream_level(line) > 0
+
+
+def _event_clears_pending_retry(obj: dict[str, Any], canon: str = "") -> bool:
+    """判定事件帧是否表明先前非终态自动重试已恢复解除。"""
+    if _is_tool_or_user_event_obj(obj) or _is_non_terminal_retry_event(obj):
+        return False
+    kind = str(obj.get("type") or "").strip().lower()
+    ev = str(obj.get("event") or "").strip().lower()
+    sub = str(obj.get("subtype") or "").strip().lower()
+    if (
+        kind in ("turn.failed", "response.failed", "response.incomplete", "fatal", "stream_error", "api_error", "error")
+        or ev in ("error", "failed")
+        or obj.get("is_error") is True
+        or sub.startswith("error")
+        or _has_failed_status_record(obj, canon)
+    ):
+        return False
+    if (not canon or canon == "codex") and kind == "turn.completed":
+        return True
+    if (not canon or canon == "opencode") and kind == "step_finish":
+        return True
+    if not canon or canon == "agy":
+        agy_res = _agy_result(obj)
+        if agy_res is not None:
+            st = str(agy_res.get("status") or "").strip().upper()
+            agy_sub = str(agy_res.get("subtype") or "").strip().lower()
+            if (
+                (not st or st in _AGY_TERMINAL_OK_STATUSES)
+                and not agy_res.get("error")
+                and agy_res.get("is_error") is not True
+                and not agy_sub.startswith("error")
+                and not (type(agy_res.get("exit_code")) is int and agy_res["exit_code"] != 0)
+                and not _is_excluded_answer_role(obj, agy_res)
+            ):
+                return True
+            if canon == "agy":
+                return False
+    if not canon or canon == "codex":
+        if kind == "item.completed" and isinstance(obj.get("item"), dict):
+            item = obj["item"]
+            if (
+                item.get("type") == "agent_message"
+                and item.get("phase") != "commentary"
+                and not _is_excluded_answer_role(obj, item)
+                and isinstance(item.get("text"), str)
+                and bool(item["text"].strip())
+            ):
+                return True
+        elif kind == "event_msg" and isinstance(obj.get("payload"), dict):
+            pay = obj["payload"]
+            if (
+                str(pay.get("type") or "").strip().lower() == "agent_message"
+                and pay.get("phase") != "commentary"
+                and not _is_excluded_answer_role(obj, pay)
+                and isinstance(pay.get("message"), str)
+                and bool(pay["message"].strip())
+            ):
+                return True
+    if (not canon or canon == "claude") and kind == "result" and ev != "result":
+        if (
+            obj.get("is_error") is not True
+            and not sub.startswith("error")
+            and not (isinstance(obj.get("result"), dict) and str(obj["result"].get("status") or "").strip().upper() in _AGY_TERMINAL_ERR_STATUSES)
+            and not _is_excluded_answer_role(obj)
+        ):
+            return True
+    if (not canon or canon == "dsh") and kind == "final":
+        if not _is_excluded_answer_role(obj) and isinstance(obj.get("text"), str) and bool(obj["text"].strip()):
+            return True
+    if (not canon or canon == "opencode") and kind == "text":
+        part_obj = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+        if all(str(src.get("role") or "assistant").strip().lower() == "assistant" for src in (obj, part_obj)):
+            txt = part_obj.get("text") if isinstance(part_obj.get("text"), str) else (obj.get("text") if isinstance(obj.get("text"), str) else "")
+            if txt.strip():
+                return True
+    return False
+
+
 class _BoundedLineBuffer:
-    """有界内存行缓冲（超预算时淘汰最旧行，保留完整磁盘日志与精确行计数）。"""
+    """有界内存行缓冲（超预算时淘汰最旧普通行并粘性保留关键终态错误或压缩帧，保留精确行计数）。"""
+
+    _MAX_STICKY_LINES = 64
 
     def __init__(self, max_bytes: int) -> None:
         self.max_bytes = max(1024, max_bytes)
         self.lines: deque[str] = deque()
         self._sizes: deque[int] = deque()
+        self._sticky: deque[int] = deque()
+        self._sticky_bytes = 0
+        self._sticky_count = 0
+        self._has_unsettled_retry = False
         self.total_bytes = 0
         self.total_count = 0
         self.dropped_oversize = False
 
+    def _clear_retry_sticky(self, *, drop_lines: bool = False) -> None:
+        if not self._has_unsettled_retry:
+            return
+        if drop_lines:
+            kept_l: deque[str] = deque()
+            kept_s: deque[int] = deque()
+            kept_k: deque[int] = deque()
+            while self.lines:
+                ln, lsz, klv = self.lines.popleft(), self._sizes.popleft(), self._sticky.popleft()
+                is_rt = klv == 1
+                if not is_rt and "retry" in ln:
+                    try:
+                        parsed_o = json.loads(ln)
+                        is_rt = isinstance(parsed_o, dict) and _is_non_terminal_retry_event(parsed_o)
+                    except (ValueError, RecursionError):
+                        pass
+                if is_rt:
+                    self.total_bytes -= lsz
+                    if klv:
+                        self._sticky_bytes -= lsz
+                        self._sticky_count -= 1
+                else:
+                    kept_l.append(ln)
+                    kept_s.append(lsz)
+                    kept_k.append(klv)
+            self.lines, self._sizes, self._sticky = kept_l, kept_s, kept_k
+        else:
+            for idx, klv in enumerate(self._sticky):
+                if klv == 1:
+                    self._sticky[idx] = 0
+                    self._sticky_bytes -= self._sizes[idx]
+                    self._sticky_count -= 1
+        self._has_unsettled_retry = False
+
     def append(self, line: str) -> None:
         self.total_count += 1
         sz = len(line.encode("utf-8", errors="replace")) or 1
+        # 缓冲区自身仅对单行不超过 4 MiB 的事件解析重试解除信号；超长帧或跨淘汰周期的完整状态同步须由调用方逐行维护并传入 telemetry_state。
+        if self._has_unsettled_retry and sz <= 4 * 1024 * 1024:
+            s_trim = line.strip()
+            if s_trim.startswith("{"):
+                try:
+                    cand_obj = json.loads(s_trim)
+                except (ValueError, RecursionError):
+                    cand_obj = None
+                if isinstance(cand_obj, dict) and _event_clears_pending_retry(cand_obj):
+                    self._clear_retry_sticky(drop_lines=(sz > self.max_bytes))
         if sz > self.max_bytes:
             self.dropped_oversize = True
             return
         while self.lines and (self.total_bytes + sz) > self.max_bytes:
-            self.lines.popleft()
-            self.total_bytes -= self._sizes.popleft()
+            if not self._sticky[0]:
+                self.lines.popleft()
+                self.total_bytes -= self._sizes.popleft()
+                self._sticky.popleft()
+                continue
+            kept: list[tuple[str, int, int]] = []
+            while self.lines and self._sticky[0]:
+                kept.append((self.lines.popleft(), self._sizes.popleft(), self._sticky.popleft()))
+            if self.lines:
+                self.lines.popleft()
+                self.total_bytes -= self._sizes.popleft()
+                self._sticky.popleft()
+            elif kept:
+                drop_idx = next((idx for idx, it in enumerate(kept) if it[2] == 1), 0)
+                _, old_sz, _ = kept.pop(drop_idx)
+                self.total_bytes -= old_sz
+                self._sticky_bytes -= old_sz
+                self._sticky_count -= 1
+            for k_ln, k_sz, k_lv in reversed(kept):
+                self.lines.appendleft(k_ln)
+                self._sizes.appendleft(k_sz)
+                self._sticky.appendleft(k_lv)
+        raw_lv = _sticky_stream_level(line)
+        if raw_lv == 1:
+            self._has_unsettled_retry = True
+        if raw_lv == 2 and sz <= (self.max_bytes // 2):
+            while (
+                (self._sticky_count >= self._MAX_STICKY_LINES or (self._sticky_bytes + sz) > (self.max_bytes // 2))
+                and 1 in self._sticky
+            ):
+                for idx, lv in enumerate(self._sticky):
+                    if lv == 1:
+                        self._sticky[idx] = 0
+                        self._sticky_bytes -= self._sizes[idx]
+                        self._sticky_count -= 1
+                        break
+        sticky_lv = (
+            raw_lv
+            if (
+                raw_lv > 0
+                and self._sticky_count < self._MAX_STICKY_LINES
+                and (self._sticky_bytes + sz) <= (self.max_bytes // 2)
+            )
+            else 0
+        )
         self.lines.append(line)
         self._sizes.append(sz)
+        self._sticky.append(sticky_lv)
+        if sticky_lv:
+            self._sticky_bytes += sz
+            self._sticky_count += 1
         self.total_bytes += sz
 
 
 def _is_benign_codex_error(message: str) -> bool:
-    """Codex 0.178 启动时以 item.completed/error 输出配置告警，不能当作失败事件。"""
+    """Codex 0.178 启动时以 item.completed 错误帧输出配置告警，不能当作失败事件。"""
     return any(message.lstrip().startswith(prefix) for prefix in _CODEX_BENIGN_ERROR_PREFIXES)
 
 
@@ -368,65 +737,291 @@ def _parse_http_code(val: Any) -> int | None:
     return None
 
 
+def _iter_error_containers(
+    obj: dict[str, Any],
+    err_val: Any = None,
+    extra_container: dict[str, Any] | Sequence[dict[str, Any] | None] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    clean_obj = _strip_excluded_diag_content(obj) if isinstance(obj, dict) else {}
+    err_dict = _strip_excluded_diag_content(err_val) if isinstance(err_val, dict) else {}
+    err_data = err_dict.get("data") if isinstance(err_dict.get("data"), dict) else {}
+    data_err = err_data.get("error") if isinstance(err_data.get("error"), dict) else {}
+    direct_err = err_dict.get("error") if isinstance(err_dict.get("error"), dict) else {}
+    extras = extra_container if isinstance(extra_container, (tuple, list)) else (extra_container,)
+    expanded_extras: list[dict[str, Any]] = []
+    for raw_c in extras:
+        c = _strip_excluded_diag_content(raw_c) if isinstance(raw_c, dict) else {}
+        if not isinstance(c, dict) or not c:
+            continue
+        expanded_extras.append(c)
+        c_data = c.get("data") if isinstance(c.get("data"), dict) else {}
+        if c_data:
+            expanded_extras.append(c_data)
+            if isinstance(c_data.get("error"), dict):
+                expanded_extras.append(c_data["error"])
+        if isinstance(c.get("error"), dict):
+            expanded_extras.append(c["error"])
+    return tuple(
+        c
+        for c in (err_dict, err_data, data_err, direct_err, *expanded_extras, clean_obj)
+        if isinstance(c, dict) and c and not _is_excluded_diag_tool_block(c)
+    )
+
+
+def _container_http_code(container: dict[str, Any]) -> int | None:
+    for key in ("status", "statusCode", "status_code", "httpStatus", "http_status"):
+        code = _parse_http_code(container.get(key))
+        if code is not None:
+            return code
+    return None
+
+
+def _container_structured_class(container: dict[str, Any]) -> str:
+    hits: set[str] = set()
+    for key in ("type", "code", "error_code"):
+        raw = container.get(key)
+        if not isinstance(raw, str):
+            continue
+        t = raw.strip().lower()
+        if t in (
+            "provider.quota",
+            "provider.rate-limit",
+            "provider.rate_limit",
+            "quota_exhausted",
+            "rate_limit_exceeded",
+            "rate_limit_error",
+            "insufficient_quota",
+        ):
+            hits.add("quota_exhausted")
+        elif t in ("insufficient_balance", "balance_insufficient"):
+            hits.add("insufficient_balance")
+        elif t in ("provider.auth", "missing_credential", "authentication_error", "invalid_api_key", "account_sign_in_required"):
+            hits.add("missing_credential")
+    for prio in ("insufficient_balance", "missing_credential", "quota_exhausted"):
+        if prio in hits:
+            return prio
+    return ""
+
+
+_HTTP_TEXT_CODE_RE = re.compile(r"\bhttp(?:/[123](?:\.\d)?)?[ \t]+([45]\d{2})\b", re.I)
+_NON_STOP_CONFLICT_ERROR_TYPES: frozenset[str] = frozenset({
+    "server_error",
+    "internal_error",
+    "internal_server_error",
+    "bad_gateway",
+    "service_unavailable",
+    "gateway_timeout",
+    "overloaded_error",
+    "invalid_request_error",
+    "bad_request",
+    "bad_request_error",
+    "not_found",
+    "not_found_error",
+    "permission_error",
+    "forbidden",
+    "conflict",
+    "unprocessable_entity",
+    "timeout_error",
+    "connection_error",
+})
+
+
+def _container_explicit_http_error_code(container: dict[str, Any]) -> int | None:
+    code = _container_http_code(container)
+    if code is not None and 400 <= code <= 599:
+        return code
+    c_code = _parse_http_code(container.get("code"))
+    if c_code is not None and 400 <= c_code <= 599:
+        return c_code
+    for key in ("status", *_ERROR_DETAIL_MSG_KEYS):
+        val = container.get(key)
+        if isinstance(val, str) and (m := _HTTP_TEXT_CODE_RE.search(val)):
+            return int(m.group(1), 10)
+    return None
+
+
+def _container_has_non_stop_error_type(container: dict[str, Any]) -> bool:
+    if _container_structured_class(container):
+        return False
+    for key in ("type", "code", "error_code"):
+        raw = container.get(key)
+        if not isinstance(raw, str):
+            continue
+        t = raw.strip().lower()
+        if t in _NON_STOP_CONFLICT_ERROR_TYPES or t.endswith("_server_error"):
+            return True
+    return False
+
+
+def _container_effective_class(container: dict[str, Any]) -> str:
+    c_cls = _container_structured_class(container)
+    c_http = _container_http_code(container)
+    if c_cls == "insufficient_balance" or c_http == 402:
+        return "insufficient_balance"
+    if c_cls == "missing_credential":
+        return "missing_credential"
+    if c_cls == "quota_exhausted" or c_http == 429:
+        return "quota_exhausted"
+    return ""
+
+
+_RESP_DIAG_KEYS: tuple[str, ...] = (
+    "error",
+    "status_details",
+    "incomplete_details",
+    "message",
+    "detail",
+    "reason",
+    "code",
+    "error_code",
+    "status",
+)
+_RESP_EXCLUDED_CONTENT_KEYS: frozenset[str] = frozenset({
+    "output",
+    "input",
+    "instructions",
+    "tools",
+    "messages",
+    "prompt",
+})
+_ERROR_DETAIL_MSG_KEYS: tuple[str, ...] = (
+    "message",
+    "detail",
+    "reason",
+    "error_description",
+    "description",
+    "text",
+)
+
+
+_DIAG_EXCLUDED_TOOL_TYPES: frozenset[str] = frozenset({
+    "tool_result",
+    "function_call_output",
+    "tool_output",
+    "tool_use",
+    "function_call",
+    "mcp_tool_result",
+    "custom_tool_call_output",
+    "tool_call",
+    "custom_tool_call",
+    "mcp_tool_call",
+})
+_OMIT_DIAG_NODE = object()
+
+
+def _is_excluded_diag_tool_block(obj: dict[str, Any]) -> bool:
+    kind = str(obj.get("type") or "").strip().lower()
+    role = str(obj.get("role") or "").strip().lower()
+    return (
+        kind in _DIAG_EXCLUDED_TOOL_TYPES
+        or role == "tool"
+        or obj.get("tool_use_id") is not None
+        or obj.get("tool_call_id") is not None
+        or obj.get("call_id") is not None
+    )
+
+
+def _strip_excluded_diag_content(val: Any, *, _depth: int = 0) -> Any:
+    if _depth > 64:
+        return ""
+    if isinstance(val, dict):
+        if _is_excluded_diag_tool_block(val):
+            return {} if _depth == 0 else _OMIT_DIAG_NODE
+        out_d: dict[str, Any] = {}
+        for k, v in val.items():
+            if k in _RESP_EXCLUDED_CONTENT_KEYS:
+                continue
+            cleaned_v = _strip_excluded_diag_content(v, _depth=_depth + 1)
+            if cleaned_v is _OMIT_DIAG_NODE or (bool(v) and isinstance(cleaned_v, (dict, list)) and not cleaned_v):
+                continue
+            out_d[k] = cleaned_v
+        if not out_d and val and _depth > 0:
+            return _OMIT_DIAG_NODE
+        return out_d
+    if isinstance(val, (list, tuple)):
+        out_l: list[Any] = []
+        for item in val:
+            cleaned_item = _strip_excluded_diag_content(item, _depth=_depth + 1)
+            if cleaned_item is _OMIT_DIAG_NODE or (bool(item) and isinstance(cleaned_item, (dict, list)) and not cleaned_item):
+                continue
+            out_l.append(cleaned_item)
+        if not out_l and val and _depth > 0:
+            return _OMIT_DIAG_NODE
+        return out_l
+    return val
+
+
+def _dump_diag_dict_excluding_content(mapping: Any) -> str:
+    if isinstance(mapping, str):
+        return mapping
+    filtered = _strip_excluded_diag_content(mapping)
+    return json.dumps(filtered, ensure_ascii=False) if filtered else ""
+
+
+def _collect_response_diag_texts(resp_obj: dict[str, Any]) -> list[str]:
+    """仅从响应对象的错误与状态元数据字段提取停机诊断文本，排除会话输入与工具输出数组。"""
+    parts: list[str] = []
+    for key in _RESP_DIAG_KEYS:
+        val = resp_obj.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+        elif isinstance(val, (dict, list, tuple)) and val:
+            dumped = _dump_diag_dict_excluding_content(val)
+            if dumped:
+                parts.append(dumped)
+    return parts
+
+
 def _extract_http_status_code(
     obj: dict[str, Any],
     err_val: Any = None,
     *,
-    extra_container: dict[str, Any] | None = None,
+    extra_container: dict[str, Any] | Sequence[dict[str, Any] | None] | None = None,
 ) -> int | None:
-    err_dict = err_val if isinstance(err_val, dict) else {}
-    err_data = err_dict.get("data") if isinstance(err_dict.get("data"), dict) else {}
-    nested_err = (
-        err_data.get("error")
-        if isinstance(err_data.get("error"), dict)
-        else (err_dict.get("error") if isinstance(err_dict.get("error"), dict) else {})
-    )
-    for container in (err_dict, err_data, nested_err, extra_container, obj):
-        if not isinstance(container, dict):
-            continue
+    codes: list[int] = []
+    for container in _iter_error_containers(obj, err_val, extra_container):
         for key in ("status", "statusCode", "status_code", "httpStatus", "http_status"):
             code = _parse_http_code(container.get(key))
             if code is not None:
-                return code
-    return None
+                codes.append(code)
+    if 402 in codes:
+        return 402
+    if 429 in codes:
+        return 429
+    return codes[0] if codes else None
 
 
 def _classify_structured_error_type(
     obj: dict[str, Any],
     err_val: Any = None,
     *,
-    extra_container: dict[str, Any] | None = None,
+    extra_container: dict[str, Any] | Sequence[dict[str, Any] | None] | None = None,
 ) -> str:
-    err_dict = err_val if isinstance(err_val, dict) else {}
-    err_data = err_dict.get("data") if isinstance(err_dict.get("data"), dict) else {}
-    nested_err = (
-        err_data.get("error")
-        if isinstance(err_data.get("error"), dict)
-        else (err_dict.get("error") if isinstance(err_dict.get("error"), dict) else {})
-    )
-    for container in (err_dict, err_data, nested_err, extra_container, obj):
-        if not isinstance(container, dict):
-            continue
-        for key in ("type", "code", "error_code"):
-            raw = container.get(key)
-            if not isinstance(raw, str):
-                continue
-            t = raw.strip().lower()
-            if t in (
-                "provider.quota",
-                "provider.rate-limit",
-                "provider.rate_limit",
-                "quota_exhausted",
-                "rate_limit_exceeded",
-                "rate_limit_error",
-                "insufficient_quota",
-            ):
-                return "quota_exhausted"
-            if t in ("insufficient_balance", "balance_insufficient"):
-                return "insufficient_balance"
-            if t in ("provider.auth", "missing_credential", "authentication_error", "invalid_api_key", "account_sign_in_required"):
-                return "missing_credential"
+    hits = {
+        cls
+        for container in _iter_error_containers(obj, err_val, extra_container)
+        if (cls := _container_structured_class(container))
+    }
+    for prio in ("insufficient_balance", "missing_credential", "quota_exhausted"):
+        if prio in hits:
+            return prio
     return ""
+
+
+def _resolve_stop_code_priority(structured: str, http_code: int | None, txt: str) -> str:
+    matched = _match_stop_error_text(txt)
+    if (
+        structured == "insufficient_balance"
+        or http_code == 402
+        or bool(txt and _EXPLICIT_BALANCE_RE.search(txt))
+        or matched == "insufficient_balance"
+    ):
+        return "insufficient_balance"
+    if structured == "missing_credential" or matched == "missing_credential":
+        return "missing_credential"
+    if structured == "quota_exhausted" or http_code == 429 or matched == "quota_exhausted":
+        return "quota_exhausted"
+    return structured or matched
 
 
 def _is_agy_flat_terminal_obj(obj: dict[str, Any]) -> bool:
@@ -444,9 +1039,34 @@ def _is_agy_flat_terminal_obj(obj: dict[str, Any]) -> bool:
 
 
 def _agy_result(obj: dict[str, Any]) -> dict[str, Any] | None:
+    if _is_tool_or_user_event_obj(obj):
+        return None
     if obj.get("event") == "result" or obj.get("type") in ("result", "session.result"):
         return obj["result"] if isinstance(obj.get("result"), dict) else obj
     return obj if _is_agy_flat_terminal_obj(obj) else None
+
+
+def _classify_nested_container_stop_code(
+    obj: dict[str, Any],
+    sub_container: dict[str, Any],
+    *,
+    exclude_prose_keys: tuple[str, ...] = (),
+) -> str:
+    sub_err = sub_container.get("error") if sub_container.get("error") is not None else obj.get("error")
+    diag_src = (
+        {k: v for k, v in sub_container.items() if k not in exclude_prose_keys}
+        if exclude_prose_keys
+        else sub_container
+    )
+    top_err = obj.get("error") if (sub_container.get("error") is not None and isinstance(obj.get("error"), dict)) else None
+    extra_c = (diag_src, top_err)
+    structured = _classify_structured_error_type(obj, sub_err, extra_container=extra_c)
+    txt_parts = [_dump_diag_dict_excluding_content(diag_src)]
+    if top_err is not None:
+        txt_parts.append(_dump_diag_dict_excluding_content(top_err))
+    txt = _normalize_quotes("\n".join(p for p in txt_parts if p))
+    http_code = _extract_http_status_code(obj, sub_err, extra_container=extra_c)
+    return _resolve_stop_code_priority(structured, http_code, txt)
 
 
 def _classify_error_object_stop_code(obj: dict[str, Any], *, treat_retry_as_terminal: bool = False) -> str:
@@ -454,22 +1074,50 @@ def _classify_error_object_stop_code(obj: dict[str, Any], *, treat_retry_as_term
     ev = str(obj.get("event") or "").strip().lower()
     sub = str(obj.get("subtype") or "").strip().lower()
     if (
-        kind in ("tool_result", "tool_use", "user", "item.started", "item.updated", "reasoning", "step_start", "background_wait")
+        _is_tool_or_user_event_obj(obj)
+        or kind in ("item.started", "item.updated", "reasoning", "step_start", "background_wait")
         or (not treat_retry_as_terminal and _is_non_terminal_retry_event(obj))
-        or obj.get("tool_use_id") is not None
     ):
         return ""
     if kind == "item.completed" and isinstance(obj.get("item"), dict):
-        item_type = str(obj["item"].get("type") or "").lower()
-        if item_type != "error" or _codex_warning(obj["item"]):
+        item = obj["item"]
+        item_type = str(item.get("type") or "").lower()
+        if item_type == "error":
+            if _is_benign_codex_warning_obj(obj):
+                return ""
+            nested_code = _classify_nested_container_stop_code(obj, item)
+            if nested_code:
+                return nested_code
+        elif _failed_client_record(item) or _failed_client_record(obj):
+            nested_code = _classify_nested_container_stop_code(obj, item, exclude_prose_keys=("text",))
+            if nested_code:
+                return nested_code
+        else:
             return ""
-        return _match_stop_error_text(json.dumps(obj["item"], ensure_ascii=False))
+    if kind == "event_msg" and isinstance(obj.get("payload"), dict):
+        pay = obj["payload"]
+        pay_type = str(pay.get("type") or "").lower()
+        if pay_type in ("error", "turn_aborted", "stream_error", "failed"):
+            nested_code = _classify_nested_container_stop_code(obj, pay)
+            if nested_code:
+                return nested_code
+        elif _failed_client_record(pay) or _failed_client_record(obj):
+            nested_code = _classify_nested_container_stop_code(obj, pay, exclude_prose_keys=("message", "text"))
+            if nested_code:
+                return nested_code
+        else:
+            return ""
     resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else None
     resp_failed = bool(
         resp_obj is not None
         and (kind == "response.failed" or str(resp_obj.get("status") or "").strip().lower() == "failed")
     )
     part_obj = obj.get("part") if isinstance(obj.get("part"), dict) else None
+    res_nest = obj.get("result") if (ev == "result" or kind in ("result", "session.result")) and isinstance(obj.get("result"), dict) else None
+    res_nest_err = bool(
+        res_nest is not None
+        and (res_nest.get("error") or str(res_nest.get("status") or "").strip().upper() in _AGY_TERMINAL_ERR_STATUSES)
+    )
     allow_part_err = bool(
         treat_retry_as_terminal
         or kind in ("error", "fatal", "turn.failed", "response.failed", "stream_error", "api_error")
@@ -477,27 +1125,35 @@ def _classify_error_object_stop_code(obj: dict[str, Any], *, treat_retry_as_term
         or sub.startswith("error")
         or obj.get("is_error") is True
     )
-    err_val = obj.get("error")
-    if err_val is None and resp_failed and resp_obj is not None:
-        err_val = resp_obj.get("error")
-    if err_val is None and allow_part_err and part_obj is not None:
-        err_val = part_obj.get("error")
-    extra_c = part_obj if allow_part_err else None
+    err_val: Any = None
+    for cand_ev in (
+        obj.get("error"),
+        resp_obj.get("error") if (resp_failed and resp_obj is not None) else None,
+        res_nest.get("error") if (res_nest_err and res_nest is not None) else None,
+        part_obj.get("error") if (allow_part_err and part_obj is not None) else None,
+    ):
+        if cand_ev is None:
+            continue
+        cleaned_ev = _strip_excluded_diag_content(cand_ev) if isinstance(cand_ev, (dict, list, tuple)) else cand_ev
+        if cleaned_ev:
+            err_val = cleaned_ev
+            break
+    extra_c = tuple(
+        c
+        for c in (
+            resp_obj if resp_failed else None,
+            res_nest if res_nest_err else None,
+            part_obj if allow_part_err else None,
+        )
+        if c is not None
+    )
     if err_val:
         structured = _classify_structured_error_type(obj, err_val, extra_container=extra_c)
-        if structured:
-            return structured
-        err_txt = _normalize_quotes(err_val if isinstance(err_val, str) else json.dumps(err_val, ensure_ascii=False))
-        code = _match_stop_error_text(err_txt)
+        err_txt = _normalize_quotes(_dump_diag_dict_excluding_content(err_val))
         http_code = _extract_http_status_code(obj, err_val, extra_container=extra_c)
-        if http_code == 402 or _EXPLICIT_BALANCE_RE.search(err_txt):
-            return "insufficient_balance"
-        if code == "missing_credential":
-            return "missing_credential"
-        if http_code == 429:
-            return "quota_exhausted"
-        if code:
-            return code
+        resolved = _resolve_stop_code_priority(structured, http_code, err_txt)
+        if resolved:
+            return resolved
     is_err_event = (
         allow_part_err
         or resp_failed
@@ -505,40 +1161,35 @@ def _classify_error_object_stop_code(obj: dict[str, Any], *, treat_retry_as_term
     )
     if is_err_event:
         structured = _classify_structured_error_type(obj, err_val, extra_container=extra_c)
-        if structured:
-            return structured
         candidates: list[str] = []
         for k in ("code", "error_code", "type", "message", "result", "detail", "reason", "text"):
             v = obj.get(k)
             if isinstance(v, str) and v:
                 candidates.append(v)
             elif isinstance(v, dict):
-                candidates.append(json.dumps(v, ensure_ascii=False))
+                dumped = _dump_diag_dict_excluding_content(v)
+                if dumped:
+                    candidates.append(dumped)
+        if resp_failed and resp_obj is not None:
+            candidates.extend(_collect_response_diag_texts(resp_obj))
         if part_obj is not None:
-            candidates.append(json.dumps(part_obj, ensure_ascii=False))
+            dumped_part = _dump_diag_dict_excluding_content(part_obj)
+            if dumped_part:
+                candidates.append(dumped_part)
         joined_cand = _normalize_quotes("\n".join(candidates))
-        matched = _match_stop_error_text(joined_cand)
         http_code = _extract_http_status_code(obj, err_val, extra_container=extra_c)
-        if http_code == 402 or _EXPLICIT_BALANCE_RE.search(joined_cand):
-            return "insufficient_balance"
-        if matched == "missing_credential":
-            return "missing_credential"
-        if http_code == 429:
-            return "quota_exhausted"
-        if matched:
-            return matched
-        return ""
-    if (ev == "result" or kind in ("result", "session.result")) and isinstance(obj.get("result"), dict):
-        res_obj = obj["result"]
-        if res_obj.get("error") or str(res_obj.get("status") or "").strip().upper() in _AGY_TERMINAL_ERR_STATUSES:
-            return _match_stop_error_text(json.dumps(res_obj, ensure_ascii=False))
+        return _resolve_stop_code_priority(structured, http_code, joined_cand)
+    if res_nest_err and res_nest is not None:
+        structured = _classify_structured_error_type(obj, None, extra_container=res_nest)
+        res_txt = _normalize_quotes(_dump_diag_dict_excluding_content(res_nest))
+        http_code = _extract_http_status_code(obj, None, extra_container=res_nest)
+        return _resolve_stop_code_priority(structured, http_code, res_txt)
     if not ev and not kind and isinstance(obj.get("status"), str):
         if obj["status"].strip().upper() in _AGY_TERMINAL_ERR_STATUSES:
-            return _match_stop_error_text(json.dumps(obj, ensure_ascii=False))
-    if kind == "event_msg" and isinstance(obj.get("payload"), dict):
-        pay = obj["payload"]
-        if str(pay.get("type") or "").lower() in ("error", "turn_aborted", "stream_error"):
-            return _match_stop_error_text(json.dumps(pay, ensure_ascii=False))
+            structured = _classify_structured_error_type(obj)
+            flat_txt = _normalize_quotes(_dump_diag_dict_excluding_content(obj))
+            http_code = _extract_http_status_code(obj)
+            return _resolve_stop_code_priority(structured, http_code, flat_txt)
     return ""
 
 
@@ -625,16 +1276,32 @@ def _client_records(canon: str, obj: dict[str, Any]) -> tuple[dict[str, Any], ..
     return (obj, detail) if isinstance(detail, dict) else (obj,)
 
 
+_FAILED_RECORD_STATUSES: frozenset[str] = frozenset({
+    "failed",
+    "failure",
+    "error",
+    "abort",
+    "aborted",
+    "cancel",
+    "canceled",
+    "cancelled",
+    "interrupted",
+    "timeout",
+    "print_timeout",
+    "incomplete",
+})
+
+
 def _failed_client_record(record: dict[str, Any]) -> bool:
-    if record.get("is_error") or record.get("error") or str(record.get("subtype") or "").startswith("error"):
+    err = record.get("error")
+    has_err = bool(err.strip()) if isinstance(err, str) else bool(err)
+    if record.get("is_error") is True or has_err or str(record.get("subtype") or "").strip().lower().startswith("error"):
         return True
-    for key in ("status", "reason", "finish_reason", "finished_reason"):
+    for key in ("status", "reason", "finish_reason", "finished_reason", "stop_reason"):
         value = record.get(key)
         if isinstance(value, dict):
-            value = value.get("kind")
-        if str(value or "").strip().lower() in (
-            "failed", "failure", "error", "canceled", "cancelled", "aborted", "interrupted", "timeout", "print_timeout", "incomplete",
-        ):
+            value = value.get("kind") or value.get("type") or value.get("reason")
+        if str(value or "").strip().lower() in _FAILED_RECORD_STATUSES:
             return True
     return False
 
@@ -642,8 +1309,11 @@ def _failed_client_record(record: dict[str, Any]) -> bool:
 def _confirmed_settings(canon: str, obj: dict[str, Any]) -> tuple[str, str]:
     """仅在同一客户端事件内补全挡位，不跨模型或跨事件推断。"""
     records = _client_records(canon, obj)
-    if any(record.get("role") not in (None, "assistant", "model", "system")
-           or _failed_client_record(record) for record in records):
+    if (
+        not records
+        or _has_failed_status_record(obj, canon)
+        or any(record.get("role") not in (None, "assistant", "model", "system") for record in records)
+    ):
         return "", ""
     fallback = ""
     for record in records:
@@ -685,6 +1355,15 @@ def _new_telemetry_state() -> dict[str, Any]:
         "step_count": 0,
         "turn_count": 0,
         "compaction_detected": False,
+        "sticky_error_code": "",
+        "sticky_error_detail": "",
+        "sticky_terminal_error": False,
+        "sticky_denied_actions": [],
+        "retry_gen": 0,
+        "cleared_retry_gen": 0,
+        "live_pending_retry": False,
+        "live_pending_retry_obj": None,
+        "live_pending_retry_detail": "",
     }
 
 
@@ -975,6 +1654,73 @@ def _observe_stream_telemetry(canon: str, obj: dict[str, Any], telemetry_state: 
                     _record_step_tokens(telemetry_state, raw_in)
 
 
+def _observe_sticky_errors(canon: str, obj: dict[str, Any], telemetry_state: dict[str, Any]) -> None:
+    """在有界缓冲区可能淘汰早期行之前，以 O(1) 状态粘性记录已出现的被拒动作、停机错误码、重试解除代次与终态错误帧。"""
+    if _is_tool_or_user_event_obj(obj):
+        return
+    if canon == "agy":
+        da_hits = _collect_denied_actions(obj)
+        if da_hits:
+            sticky_da = telemetry_state.setdefault("sticky_denied_actions", [])
+            if len(sticky_da) < 64:
+                for hit in da_hits:
+                    if hit not in sticky_da and len(sticky_da) < 64:
+                        sticky_da.append(hit)
+    if _is_non_terminal_retry_event(obj):
+        telemetry_state["retry_gen"] = telemetry_state.get("retry_gen", 0) + 1
+        telemetry_state["live_pending_retry"] = True
+        telemetry_state["live_pending_retry_obj"] = obj
+        telemetry_state["live_pending_retry_detail"] = _extract_error_detail_from_obj(obj, allow_retry=True)
+        return
+    if _event_clears_pending_retry(obj, canon):
+        telemetry_state["cleared_retry_gen"] = telemetry_state.get("retry_gen", 0)
+        telemetry_state["live_pending_retry"] = False
+        telemetry_state["live_pending_retry_obj"] = None
+        telemetry_state["live_pending_retry_detail"] = ""
+    stop_code = _classify_error_object_stop_code(obj, treat_retry_as_terminal=False)
+    if stop_code and not telemetry_state.get("sticky_error_code"):
+        telemetry_state["sticky_error_code"] = stop_code
+        telemetry_state["sticky_error_detail"] = _extract_error_detail_from_obj(obj) or _fallback_stop_error_detail(
+            obj, stop_code
+        )
+    kind = str(obj.get("type") or "").strip().lower()
+    ev = str(obj.get("event") or "").strip().lower()
+    sub = str(obj.get("subtype") or "").strip().lower()
+    if canon == "codex" and _is_benign_codex_warning_obj(obj):
+        return
+    if canon == "codex" and kind == "item.completed" and isinstance(obj.get("item"), dict):
+        item = obj["item"]
+        if item.get("type") == "error":
+            if not _codex_warning(item):
+                telemetry_state["sticky_terminal_error"] = True
+                if not telemetry_state.get("sticky_error_code"):
+                    telemetry_state["sticky_error_code"] = "peer_error"
+                if not telemetry_state.get("sticky_error_detail"):
+                    telemetry_state["sticky_error_detail"] = _extract_error_detail_from_obj(obj)
+            return
+    if (
+        kind in ("turn.failed", "response.failed", "response.incomplete", "fatal", "stream_error", "api_error", "error")
+        or ev in ("error", "failed")
+        or (obj.get("is_error") is True and kind != "result")
+        or (canon == "claude" and kind == "result" and (obj.get("is_error") is True or sub.startswith("error")))
+        or (canon == "codex" and kind == "event_msg" and isinstance(obj.get("payload"), dict) and str(obj["payload"].get("type") or "").strip().lower() in ("error", "turn_aborted", "stream_error", "failed"))
+        or _has_failed_status_record(obj, canon)
+    ):
+        telemetry_state["sticky_terminal_error"] = True
+        if canon == "codex" and not telemetry_state.get("sticky_error_code"):
+            telemetry_state["sticky_error_code"] = "peer_error"
+        if not telemetry_state.get("sticky_error_detail"):
+            telemetry_state["sticky_error_detail"] = _extract_error_detail_from_obj(obj)
+    elif canon == "agy":
+        agy_res = _agy_result(obj)
+        if agy_res is not None:
+            st = str(agy_res.get("status") or "").strip().upper()
+            if (st and st not in _AGY_TERMINAL_OK_STATUSES) or agy_res.get("error") or (type(agy_res.get("exit_code")) is int and agy_res["exit_code"] != 0):
+                telemetry_state["sticky_terminal_error"] = True
+                if not telemetry_state.get("sticky_error_detail"):
+                    telemetry_state["sticky_error_detail"] = _extract_error_detail_from_obj(obj)
+
+
 def _observe_client_settings(
     canon: str,
     line: str,
@@ -989,7 +1735,23 @@ def _observe_client_settings(
     if isinstance(obj, dict):
         if telemetry_state is not None:
             _observe_stream_telemetry(canon, obj, telemetry_state)
+            _observe_sticky_errors(canon, obj, telemetry_state)
         _update_confirmation(info, canon, obj)
+
+
+def _fallback_stop_error_detail(obj: dict[str, Any], stop_code: str) -> str:
+    """当结构化错误容器剥离工具输出块后无剩余文本字段时，回退至净化后的兼容 HTTP 状态标签或已确认停机错误码。"""
+    clean_obj = _strip_excluded_diag_content(obj)
+    if isinstance(clean_obj, dict):
+        http_code = _extract_http_status_code(clean_obj)
+        if http_code is not None and (
+            (stop_code == "insufficient_balance" and http_code == 402)
+            or (stop_code == "quota_exhausted" and http_code in (429, 403))
+            or (stop_code == "missing_credential" and http_code in (401, 403))
+            or not stop_code
+        ):
+            return f"HTTP {http_code}"
+    return stop_code
 
 
 def _extract_error_detail_from_obj(obj: dict[str, Any], *, allow_retry: bool = False) -> str:
@@ -998,98 +1760,396 @@ def _extract_error_detail_from_obj(obj: dict[str, Any], *, allow_retry: bool = F
     ev = str(obj.get("event") or "").strip().lower()
     sub = str(obj.get("subtype") or "").strip().lower()
     if (
-        kind in ("tool_result", "tool_use", "user", "item.started", "item.updated", "reasoning", "step_start", "background_wait")
+        _is_tool_or_user_event_obj(obj)
+        or kind in ("item.started", "item.updated", "reasoning", "step_start", "background_wait")
         or (not allow_retry and _is_non_terminal_retry_event(obj))
-        or obj.get("tool_use_id") is not None
     ):
         return ""
-    if kind == "item.completed" and isinstance(obj.get("item"), dict):
-        item = obj["item"]
-        if str(item.get("type") or "").strip().lower() != "error" or _codex_warning(item):
+    item_raw = obj.get("item") if (kind == "item.completed" and isinstance(obj.get("item"), dict)) else None
+    item_diag: dict[str, Any] | None = None
+    item_type = ""
+    if item_raw is not None:
+        item_type = str(item_raw.get("type") or "").strip().lower()
+        if item_type == "error":
+            if _is_benign_codex_warning_obj(obj):
+                return ""
+        elif not (_failed_client_record(item_raw) or _failed_client_record(obj)):
             return ""
-        msg = str(item.get("message") or "").strip()
-        return "" if _is_benign_codex_error(msg) else _redact_diagnostic_text(msg)
+        clean_item_val = _strip_excluded_diag_content(item_raw)
+        clean_item = clean_item_val if isinstance(clean_item_val, dict) else {}
+        drop_ik = ("type", "text", "message") if item_type != "error" else (("type", "message") if _codex_warning(item_raw) else ("type",))
+        item_diag = {k: v for k, v in clean_item.items() if k not in drop_ik}
+
+    pay_raw = obj.get("payload") if (kind == "event_msg" and isinstance(obj.get("payload"), dict)) else None
+    pay_diag: dict[str, Any] | None = None
+    ptype = ""
+    is_pay_err_kind = False
+    if pay_raw is not None:
+        ptype = str(pay_raw.get("type") or "").strip().lower()
+        is_pay_err_kind = ptype in ("error", "turn_aborted", "stream_error", "failed")
+        if not is_pay_err_kind and not (_failed_client_record(pay_raw) or _failed_client_record(obj)):
+            return ""
+        clean_pay_val = _strip_excluded_diag_content(pay_raw)
+        clean_pay = clean_pay_val if isinstance(clean_pay_val, dict) else {}
+        drop_pk = ("type",) if is_pay_err_kind else ("type", "message", "text")
+        pay_diag = {k: v for k, v in clean_pay.items() if k not in drop_pk}
+
     resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else None
     resp_failed = bool(
         resp_obj is not None
         and (kind == "response.failed" or str(resp_obj.get("status") or "").strip().lower() == "failed")
     )
     part_obj = obj.get("part") if isinstance(obj.get("part"), dict) else None
+    res_nest = obj.get("result") if (ev == "result" or kind in ("result", "session.result")) and isinstance(obj.get("result"), dict) else None
+    res_nest_err = bool(
+        res_nest is not None
+        and (res_nest.get("error") or str(res_nest.get("status") or "").strip().upper() in _AGY_TERMINAL_ERR_STATUSES)
+    )
     allow_part_err = bool(allow_retry or kind in ("error", "retry") or ev in ("error", "retry"))
-    err_val = obj.get("error")
-    if err_val is None and resp_failed and resp_obj is not None:
-        err_val = resp_obj.get("error")
-    if err_val is None and allow_part_err and part_obj is not None:
-        err_val = part_obj.get("error")
-        if err_val is None and isinstance(part_obj.get("message"), str) and part_obj["message"].strip():
-            err_val = part_obj["message"]
-    if err_val:
-        if isinstance(err_val, str):
-            return _redact_diagnostic_text(err_val)
-        if isinstance(err_val, dict):
-            err_data = err_val.get("data") if isinstance(err_val.get("data"), dict) else {}
-            nested_err = (
-                err_data.get("error")
-                if isinstance(err_data.get("error"), dict)
-                else (err_val.get("error") if isinstance(err_val.get("error"), dict) else {})
+    err_cands: list[tuple[dict[str, Any] | None, Any]] = []
+    for raw_src, cand_ev in (
+        (obj, obj.get("error")),
+        (item_diag, item_diag.get("error") if item_diag is not None else None),
+        (pay_diag, pay_diag.get("error") if pay_diag is not None else None),
+        (resp_obj, resp_obj.get("error") if (resp_failed and resp_obj is not None) else None),
+        (res_nest, res_nest.get("error") if (res_nest_err and res_nest is not None) else None),
+        (part_obj, part_obj.get("error") if (allow_part_err and part_obj is not None) else None),
+    ):
+        if cand_ev is None:
+            continue
+        cleaned_ev = _strip_excluded_diag_content(cand_ev) if isinstance(cand_ev, (dict, list, tuple)) else cand_ev
+        if cleaned_ev:
+            err_cands.append((raw_src, cleaned_ev))
+    if not err_cands and allow_part_err and part_obj is not None:
+        clean_part = _strip_excluded_diag_content(part_obj)
+        if isinstance(clean_part, dict) and isinstance(clean_part.get("message"), str) and clean_part["message"].strip():
+            err_cands.append((part_obj, clean_part["message"]))
+    if err_cands:
+        clean_obj_val = _strip_excluded_diag_content(obj)
+        clean_obj = clean_obj_val if isinstance(clean_obj_val, dict) else {}
+        src_clean_map: dict[int, dict[str, Any]] = {id(obj): clean_obj} if clean_obj else {}
+        extra_list: list[dict[str, Any]] = []
+        for raw_ec in (
+            item_diag,
+            pay_diag,
+            resp_obj if resp_failed else None,
+            res_nest if res_nest_err else None,
+            part_obj if allow_part_err else None,
+        ):
+            if raw_ec is not None and isinstance(sc := _strip_excluded_diag_content(raw_ec), dict) and sc:
+                extra_list.append(sc)
+                src_clean_map[id(raw_ec)] = sc
+        extra_c = tuple(extra_list)
+
+        allowed_cls_http: dict[str, frozenset[int]] = {
+            "insufficient_balance": frozenset({402}),
+            "missing_credential": frozenset({401, 403}),
+            "quota_exhausted": frozenset({429, 403}),
+        }
+        forced_conflict_ids: set[int] = set()
+
+        def _build_conflict_ctx(
+            lead_err: dict[str, Any] | None,
+            all_cands_seq: Sequence[dict[str, Any]],
+            ext_seq: Sequence[dict[str, Any]],
+        ) -> tuple[int | None, str, list[dict[str, Any]], int | None, Any]:
+            a_http = _extract_http_status_code(clean_obj, lead_err, extra_container=ext_seq)
+            w_cls = _classify_structured_error_type(clean_obj, lead_err, extra_container=ext_seq)
+            if w_cls == "insufficient_balance" or a_http == 402:
+                e_cls = "insufficient_balance"
+            elif w_cls == "missing_credential":
+                e_cls = "missing_credential"
+            elif w_cls == "quota_exhausted" or a_http == 429:
+                e_cls = "quota_exhausted"
+            else:
+                e_cls = ""
+            w_cands = (
+                [c for c in all_cands_seq if _container_effective_class(c) == e_cls]
+                if e_cls
+                else [c for c in all_cands_seq if a_http is not None and _container_explicit_http_error_code(c) == a_http]
             )
-            etype = str(
-                err_val.get("type")
-                or err_val.get("code")
-                or err_val.get("name")
-                or nested_err.get("type")
-                or nested_err.get("code")
-                or ""
-            ).strip()
-            http_code = _extract_http_status_code(
-                obj,
-                err_val,
-                extra_container=(part_obj if allow_part_err else None),
+            w_codes = [code for c in w_cands if (code := _container_http_code(c)) is not None]
+            w_http = (
+                402
+                if 402 in w_codes
+                else (429 if 429 in w_codes else (w_codes[0] if w_codes else (a_http if not e_cls else None)))
+            )
+
+            def _pred(c: dict[str, Any]) -> bool:
+                if id(c) in forced_conflict_ids:
+                    return True
+                c_eff = _container_effective_class(c)
+                if e_cls and c_eff and c_eff != e_cls:
+                    return True
+                is_win_cand = any(c is w for w in w_cands)
+                c_http = _container_explicit_http_error_code(c)
+                if w_http is not None and c_http is not None and c_http != w_http:
+                    return True
+                if not is_win_cand and e_cls:
+                    if w_http is None and c_http is not None and c_http not in allowed_cls_http.get(e_cls, frozenset()):
+                        return True
+                    if _container_has_non_stop_error_type(c):
+                        return True
+                return False
+
+            return a_http, e_cls, w_cands, w_http, _pred
+
+        def _make_str_err_node(s: str) -> dict[str, Any]:
+            s_norm = _normalize_quotes(s)
+            s_cls = ("insufficient_balance" if _EXPLICIT_BALANCE_RE.search(s_norm) else "") or _match_stop_error_text(s_norm)
+            m_h = _HTTP_TEXT_CODE_RE.search(s_norm)
+            s_http = int(m_h.group(1), 10) if m_h else None
+            node: dict[str, Any] = {"message": s}
+            if s_cls:
+                node["code"] = s_cls
+            if s_http is not None:
+                node["statusCode"] = s_http
+            return node
+
+        err_val: Any = err_cands[0][1]
+        if isinstance(err_val, str):
+            cand_str_nodes: dict[int, dict[str, Any]] = {
+                idx: _make_str_err_node(cev)
+                for idx, (_rsrc, cev) in enumerate(err_cands)
+                if isinstance(cev, str)
+            }
+            eval_extra = (
+                *extra_c,
+                *(cev for _rsrc, cev in err_cands if isinstance(cev, dict)),
+                *cand_str_nodes.values(),
+            )
+            _, _, s_win_cands, _, _str_cand_conflicts = _build_conflict_ctx(
+                None, (*eval_extra, clean_obj), eval_extra
+            )
+            chosen: Any = None
+            for idx, (rsrc, cev) in enumerate(err_cands):
+                if isinstance(cev, str):
+                    snode = cand_str_nodes[idx]
+                    src_c = src_clean_map.get(id(rsrc)) if rsrc is not None else None
+                    is_s_win = any(snode is w for w in s_win_cands)
+                    if not (_str_cand_conflicts(snode) or (not is_s_win and src_c is not None and _str_cand_conflicts(src_c))):
+                        return _redact_diagnostic_text(cev)
+                    forced_conflict_ids.add(id(snode))
+                elif isinstance(cev, dict):
+                    chosen = cev
+                    break
+            err_val = chosen if chosen is not None else cand_str_nodes[0]
+
+        if isinstance(err_val, dict):
+            err_roots: list[dict[str, Any]] = [err_val]
+            for ec in extra_c:
+                ec_err = ec.get("error")
+                if isinstance(ec_err, dict) and ec_err and not any(ec_err is r for r in err_roots):
+                    err_roots.append(ec_err)
+            raw_cands: list[dict[str, Any]] = []
+            err_data_nodes: list[dict[str, Any]] = []
+            err_data_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for er in err_roots:
+                e_data = er.get("data") if isinstance(er.get("data"), dict) else {}
+                d_err = e_data.get("error") if isinstance(e_data.get("error"), dict) else {}
+                dir_err = er.get("error") if isinstance(er.get("error"), dict) else {}
+                if e_data:
+                    err_data_nodes.append(e_data)
+                    if d_err:
+                        err_data_pairs.append((e_data, d_err))
+                for cand_d in (er, e_data, d_err, dir_err):
+                    if cand_d and not any(cand_d is x for x in raw_cands):
+                        raw_cands.append(cand_d)
+
+            all_http, eff_cls, win_cands, win_http, _is_conflicting = _build_conflict_ctx(
+                err_val, (*raw_cands, *extra_c, clean_obj), extra_c
+            )
+
+            def _strip_conflicts(val: Any, *, _depth: int = 0) -> Any:
+                if _depth > 64:
+                    return _OMIT_DIAG_NODE
+                if isinstance(val, dict):
+                    if _is_excluded_diag_tool_block(val) or _is_conflicting(val):
+                        return _OMIT_DIAG_NODE
+                    out_d: dict[str, Any] = {}
+                    for k, v in val.items():
+                        if k in _RESP_EXCLUDED_CONTENT_KEYS:
+                            continue
+                        sub_v = _strip_conflicts(v, _depth=_depth + 1)
+                        if sub_v is _OMIT_DIAG_NODE:
+                            continue
+                        if isinstance(v, (dict, list, tuple)) and not sub_v:
+                            continue
+                        out_d[k] = sub_v
+                    return out_d
+                if isinstance(val, (list, tuple)):
+                    out_l: list[Any] = []
+                    for it in val:
+                        sub_it = _strip_conflicts(it, _depth=_depth + 1)
+                        if sub_it is _OMIT_DIAG_NODE:
+                            continue
+                        if isinstance(it, (dict, list, tuple)) and not sub_it:
+                            continue
+                        out_l.append(sub_it)
+                    return out_l
+                return val
+
+            def _is_tainted_err_data(c: dict[str, Any]) -> bool:
+                for e_data, d_err in err_data_pairs:
+                    if c is e_data and _is_conflicting(d_err):
+                        if not (eff_cls and _container_effective_class(e_data) == eff_cls) and not (
+                            not eff_cls and win_http is not None and _container_explicit_http_error_code(e_data) == win_http
+                        ):
+                            return True
+                return False
+
+            compat_cands = [
+                c
+                for c in raw_cands
+                if not (
+                    _is_tainted_err_data(c)
+                    or _is_conflicting(c)
+                    or (not any(c is w for w in win_cands) and not _strip_conflicts(c))
+                )
+            ]
+            compat_codes = [
+                code
+                for c in (*compat_cands, *(ec for ec in extra_c if not _is_conflicting(ec)), *(() if _is_conflicting(clean_obj) else (clean_obj,)))
+                if (code := _container_http_code(c)) is not None
+            ]
+            http_code = (
+                402 if 402 in compat_codes else (429 if 429 in compat_codes else (compat_codes[0] if compat_codes else None))
+            )
+            ordered_cands = sorted(
+                compat_cands,
+                key=lambda c: (
+                    0 if (eff_cls and _container_effective_class(c) == eff_cls) else 1,
+                    0 if (eff_cls and _container_structured_class(c) == eff_cls) else 1,
+                    0 if (http_code is not None and _container_http_code(c) == http_code) else 1,
+                ),
+            )
+            etype = next(
+                (
+                    s
+                    for c in ordered_cands
+                    if not any(c is ed for ed in err_data_nodes)
+                    for k in ("type", "code", "name")
+                    if (v := c.get(k)) and (s := str(v).strip())
+                ),
+                "",
             )
             st_tag = f"HTTP {http_code}" if http_code is not None else ""
-            emsg = str(
-                err_val.get("message")
-                or err_data.get("message")
-                or nested_err.get("message")
-                or err_val.get("detail")
-                or ""
-            ).strip()
+            emsg = next(
+                (
+                    s
+                    for c in ordered_cands
+                    for k in _ERROR_DETAIL_MSG_KEYS
+                    if isinstance(v := c.get(k), str) and (s := v.strip())
+                ),
+                "",
+            )
+            if not emsg:
+                for sub_d in (item_diag, pay_diag):
+                    if sub_d is not None and not _is_conflicting(sub_d):
+                        sub_m = sub_d.get("message")
+                        if isinstance(sub_m, str) and sub_m.strip():
+                            emsg = sub_m.strip()
+                            break
             head = f"{etype} ({st_tag})" if (etype and st_tag) else (etype or st_tag)
-            combined = f"{head}: {emsg}" if (head and emsg) else (emsg or head or json.dumps(err_val, ensure_ascii=False))
+            cleaned_fb = next(
+                (sf for er in err_roots if isinstance((sf := _strip_conflicts(er)), dict) and sf),
+                None,
+            )
+            dumped_fb = json.dumps(cleaned_fb, ensure_ascii=False) if cleaned_fb else ""
+            fallback_diag = dumped_fb or eff_cls or st_tag
+            combined = f"{head}: {emsg}" if (head and emsg) else (emsg or head or fallback_diag)
             return _redact_diagnostic_text(combined)
+    clean_top_val = _strip_excluded_diag_content(obj)
+    clean_top = clean_top_val if isinstance(clean_top_val, dict) else {}
+    if item_diag is not None:
+        ev_http = _extract_http_status_code(clean_top, None, extra_container=item_diag)
+        if item_type == "error":
+            msg = str(item_diag.get("message") or "").strip()
+            if msg and not (ev_http in (402, 429) and _container_explicit_http_error_code(item_diag) not in (None, ev_http)):
+                return _redact_diagnostic_text(msg)
+        if ev_http in (402, 429):
+            return f"HTTP {ev_http}"
+        raw_ie = item_diag.get("error") or clean_top.get("error") or item_diag.get("reason") or clean_top.get("reason")
+        if not raw_ie and ev_http is not None:
+            return f"HTTP {ev_http}"
+        raw_ie = raw_ie or item_diag.get("status") or clean_top.get("status")
+        return _redact_diagnostic_text(_dump_diag_dict_excluding_content(raw_ie)) if raw_ie else ""
+    if pay_diag is not None:
+        ev_http = _extract_http_status_code(clean_top, None, extra_container=pay_diag)
+        if is_pay_err_kind:
+            msg_e = pay_diag.get("message") or pay_diag.get("reason")
+            if isinstance(msg_e, str) and msg_e.strip() and not (
+                ev_http in (402, 429) and _container_explicit_http_error_code(pay_diag) not in (None, ev_http)
+            ):
+                return _redact_diagnostic_text(msg_e)
+            if ev_http in (402, 429):
+                return f"HTTP {ev_http}"
+            raw_e = pay_diag.get("error") or msg_e or ptype
+            if raw_e:
+                return _redact_diagnostic_text(_dump_diag_dict_excluding_content(raw_e))
+        else:
+            if ev_http in (402, 429):
+                return f"HTTP {ev_http}"
+            raw_e = pay_diag.get("error") or clean_top.get("error") or pay_diag.get("reason") or clean_top.get("reason")
+            if not raw_e and ev_http is not None:
+                return f"HTTP {ev_http}"
+            raw_e = raw_e or pay_diag.get("status") or clean_top.get("status")
+            if raw_e:
+                return _redact_diagnostic_text(_dump_diag_dict_excluding_content(raw_e))
+        return ""
+    if resp_failed and resp_obj is not None:
+        clean_resp_val = _strip_excluded_diag_content(resp_obj)
+        clean_resp = clean_resp_val if isinstance(clean_resp_val, dict) else {}
+        resp_http = _extract_http_status_code(clean_top, None, extra_container=clean_resp)
+        st_tag = f"HTTP {resp_http}" if resp_http is not None else ""
+        for key in ("message", "detail", "reason", "code"):
+            val = clean_resp.get(key)
+            if isinstance(val, str) and val.strip():
+                msg_s = val.strip()
+                return _redact_diagnostic_text(f"{st_tag}: {msg_s}" if st_tag else msg_s)
+        for sub_k in ("status_details", "incomplete_details"):
+            sub_d = clean_resp.get(sub_k)
+            if isinstance(sub_d, dict):
+                for key in ("message", "detail", "reason", "type"):
+                    val = sub_d.get(key)
+                    if isinstance(val, str) and val.strip():
+                        msg_s = val.strip()
+                        return _redact_diagnostic_text(f"{st_tag}: {msg_s}" if st_tag else msg_s)
+        if st_tag:
+            return st_tag
     if kind in ("error", "fatal", "turn.failed", "stream_error", "api_error") or ev in ("error", "failed") or obj.get("is_error") is True or (
         kind == "result" and (obj.get("is_error") is True or sub.startswith("error"))
     ):
-        for key in ("message", "result", "detail", "reason", "text", "code"):
-            val = obj.get(key)
+        for key in ("message", "result", "detail", "reason", "text", "code", "error_code"):
+            val = clean_top.get(key)
             if isinstance(val, str) and val.strip():
                 return _redact_diagnostic_text(val)
+        top_http = _extract_http_status_code(clean_top)
+        if top_http is not None:
+            return f"HTTP {top_http}"
     if ev == "result" and isinstance(obj.get("result"), dict):
-        res_obj = obj["result"]
+        clean_res_val = _strip_excluded_diag_content(obj["result"])
+        res_obj = clean_res_val if isinstance(clean_res_val, dict) else {}
         if str(res_obj.get("status") or "").strip().upper() in _AGY_TERMINAL_ERR_STATUSES:
             raw_e = res_obj.get("error") or res_obj.get("message") or res_obj.get("response") or res_obj.get("status")
             if raw_e:
-                return _redact_diagnostic_text(raw_e if isinstance(raw_e, str) else json.dumps(raw_e, ensure_ascii=False))
-    if not ev and not kind and isinstance(obj.get("status"), str) and obj["status"].strip().upper() in _AGY_TERMINAL_ERR_STATUSES:
-        raw_e = obj.get("error") or obj.get("message") or obj.get("response") or obj.get("status")
+                return _redact_diagnostic_text(_dump_diag_dict_excluding_content(raw_e))
+    if not ev and not kind and isinstance(clean_top.get("status"), str) and clean_top["status"].strip().upper() in _AGY_TERMINAL_ERR_STATUSES:
+        raw_e = clean_top.get("error") or clean_top.get("message") or clean_top.get("response") or clean_top.get("status")
         if raw_e:
-            return _redact_diagnostic_text(raw_e if isinstance(raw_e, str) else json.dumps(raw_e, ensure_ascii=False))
-    if kind == "event_msg" and isinstance(obj.get("payload"), dict):
-        pay = obj["payload"]
-        if str(pay.get("type") or "").strip().lower() in ("error", "turn_aborted", "stream_error", "failed"):
-            raw_e = pay.get("message") or pay.get("reason") or pay.get("type")
-            if raw_e:
-                return _redact_diagnostic_text(str(raw_e))
+            return _redact_diagnostic_text(_dump_diag_dict_excluding_content(raw_e))
     return ""
 
 
 def _collect_denied_actions(obj: dict[str, Any]) -> list[dict[str, str]]:
-    """提取事件帧中非空的 denied_actions 列表并脱敏拒绝原因。"""
+    """提取事件帧中非空的 denied_actions 列表并脱敏拒绝原因（自动排除工具与用户事件帧）。"""
+    if _is_tool_or_user_event_obj(obj):
+        return []
     found: list[dict[str, str]] = []
     containers: list[dict[str, Any]] = [obj]
     for sub_k in ("result", "step_update", "stepUpdate", "step"):
         sub_obj = obj.get(sub_k)
-        if isinstance(sub_obj, dict):
+        if isinstance(sub_obj, dict) and not _is_tool_or_user_event_obj(sub_obj):
             containers.append(sub_obj)
     for container in containers:
         for key in ("denied_actions", "deniedActions"):
@@ -1117,7 +2177,7 @@ def _extract_stream_info(
     telemetry_state: dict[str, Any] | None = None,
     process_exit_code: int | None = None,
 ) -> dict[str, Any]:
-    """解析五端 stream-json 日志，提取最终可见答复、确认型号、峰值水位、压缩标记、被拒动作、终态错误码与脱敏错误详情。"""
+    """解析五端 stream-json 日志，提取最终可见答复、确认型号、峰值输入词元数、压缩标记、被拒动作、终态错误码与脱敏错误详情。"""
     confirmation = {"confirmed_model": None, "confirmed_effort": None, "confirmation_status": "unconfirmed_by_stream"}
     answers: list[str] = []
     oc_msg_order: list[str] = []
@@ -1157,33 +2217,33 @@ def _extract_stream_info(
             continue
         if local_telemetry is not None:
             _observe_stream_telemetry(canon, obj, local_telemetry)
-        if canon == "agy":
-            da_hits = _collect_denied_actions(obj)
-            if da_hits:
-                denied_actions.extend(da_hits)
+            _observe_sticky_errors(canon, obj, local_telemetry)
         if first_stop_hit:
-            error_detail = _extract_error_detail_from_obj(obj) or _redact_diagnostic_text(s)
+            error_detail = _extract_error_detail_from_obj(obj) or _fallback_stop_error_detail(obj, hit_code)
         elif hit_code and not error_detail:
-            error_detail = _extract_error_detail_from_obj(obj)
+            error_detail = _extract_error_detail_from_obj(obj) or _fallback_stop_error_detail(obj, hit_code)
 
         # 提取最终文本
         ev = obj.get("event")
         kind = obj.get("type")
-        if canon == "codex" and kind == "item.completed" and isinstance(obj.get("item"), dict):
-            if obj["item"].get("type") == "error" and _codex_warning(obj["item"]):
-                continue
+        if _is_tool_or_user_event_obj(obj):
+            continue
+        if canon == "agy":
+            da_hits = _collect_denied_actions(obj)
+            if da_hits:
+                denied_actions.extend(da_hits)
+        if canon == "codex" and _is_benign_codex_warning_obj(obj):
+            continue
         if _is_non_terminal_retry_event(obj):
             pending_retry = True
             pending_retry_obj = obj
-            r_det = _extract_error_detail_from_obj(obj, allow_retry=True)
-            if r_det:
-                pending_retry_detail = r_det
+            pending_retry_detail = _extract_error_detail_from_obj(obj, allow_retry=True)
             continue
         if (
             kind in ("turn.failed", "response.failed", "response.incomplete", "fatal", "stream_error", "api_error", "error")
             or ev in ("error", "failed")
             or (obj.get("is_error") is True and kind != "result")
-            or any(_failed_client_record(record) for record in _client_records(canon, obj))
+            or _has_failed_status_record(obj, canon)
         ):
             terminal_error = True
             if canon == "codex":
@@ -1206,8 +2266,11 @@ def _extract_stream_info(
                 if type(agy_res.get("exit_code")) is int and agy_res["exit_code"] != 0:
                     terminal_error = True
                     continue
+                if _is_excluded_answer_role(obj, agy_res):
+                    continue
                 pending_retry = False
                 pending_retry_obj = None
+                pending_retry_detail = ""
                 resp = agy_res.get("response") if isinstance(agy_res.get("response"), str) else agy_res.get("output")
                 if not isinstance(resp, str):
                     resp = agy_res.get("result")
@@ -1215,8 +2278,10 @@ def _extract_stream_info(
                     answers.append(resp.strip())
         elif canon == "codex":
             if kind == "turn.completed":
-                pending_retry = False
-                pending_retry_obj = None
+                if _event_clears_pending_retry(obj, canon):
+                    pending_retry = False
+                    pending_retry_obj = None
+                    pending_retry_detail = ""
             elif kind == "item.completed" and isinstance(obj.get("item"), dict):
                 item = obj["item"]
                 itype = item.get("type")
@@ -1227,12 +2292,13 @@ def _extract_stream_info(
                         error_detail = error_detail or _extract_error_detail_from_obj(obj)
                     continue
                 if itype == "agent_message":
-                    if item.get("phase") == "commentary":
+                    if item.get("phase") == "commentary" or _is_excluded_answer_role(obj, item):
                         continue
                     txt = item.get("text")
                     if isinstance(txt, str) and txt.strip():
                         pending_retry = False
                         pending_retry_obj = None
+                        pending_retry_detail = ""
                         answers.append(txt.strip())
             elif kind == "event_msg" and isinstance(obj.get("payload"), dict):
                 payload = obj["payload"]
@@ -1242,28 +2308,32 @@ def _extract_stream_info(
                     error_code = error_code or "peer_error"
                     continue
                 if ptype == "agent_message":
-                    if payload.get("phase") == "commentary":
+                    if payload.get("phase") == "commentary" or _is_excluded_answer_role(obj, payload):
                         continue
                     txt = payload.get("message")
                     if isinstance(txt, str) and txt.strip():
                         pending_retry = False
                         pending_retry_obj = None
+                        pending_retry_detail = ""
                         answers.append(txt.strip())
         elif canon == "claude":
             if kind == "result":
                 if obj.get("is_error") is True or str(obj.get("subtype") or "").startswith("error"):
                     terminal_error = True
-                else:
+                elif not _is_excluded_answer_role(obj):
                     pending_retry = False
                     pending_retry_obj = None
+                    pending_retry_detail = ""
                     if isinstance(obj.get("result"), str) and obj["result"].strip():
                         answers.append(obj["result"].strip())
         elif canon == "dsh" and kind == "final":
-            txt = obj.get("text")
-            if isinstance(txt, str) and txt.strip():
-                pending_retry = False
-                pending_retry_obj = None
-                answers.append(txt.strip())
+            if not _is_excluded_answer_role(obj):
+                txt = obj.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    pending_retry = False
+                    pending_retry_obj = None
+                    pending_retry_detail = ""
+                    answers.append(txt.strip())
         elif canon == "opencode":
             part_obj = obj.get("part") if isinstance(obj.get("part"), dict) else {}
             if kind == "text":
@@ -1274,23 +2344,55 @@ def _extract_stream_info(
                     if txt.strip():
                         pending_retry = False
                         pending_retry_obj = None
+                        pending_retry_detail = ""
                     mid = str(part_obj.get("messageID") or obj.get("messageID") or "")
                     if mid not in oc_msg_chunks:
                         oc_msg_order.append(mid)
                         oc_msg_chunks[mid] = []
                     oc_msg_chunks[mid].append(txt)
             elif kind == "step_finish":
-                pending_retry = False
-                pending_retry_obj = None
+                if _event_clears_pending_retry(obj, canon):
+                    pending_retry = False
+                    pending_retry_obj = None
+                    pending_retry_detail = ""
+
+    eff_telemetry = telemetry_state if telemetry_state is not None else local_telemetry
+    assert eff_telemetry is not None
+    for s_da in eff_telemetry.get("sticky_denied_actions") or ():
+        if s_da not in denied_actions:
+            denied_actions.append(s_da)
+    sticky_code = str(eff_telemetry.get("sticky_error_code") or "")
+    sticky_detail = str(eff_telemetry.get("sticky_error_detail") or "")
+    if eff_telemetry.get("sticky_terminal_error"):
+        terminal_error = True
+    if sticky_code:
+        error_code = sticky_code
+        if sticky_detail:
+            error_detail = sticky_detail
+    elif sticky_detail and not error_detail:
+        error_detail = sticky_detail
+
+    if telemetry_state is not None and telemetry_state.get("retry_gen", 0) > 0:
+        if telemetry_state.get("cleared_retry_gen", 0) >= telemetry_state.get("retry_gen", 0):
+            pending_retry = False
+            pending_retry_obj = None
+            pending_retry_detail = ""
+        elif telemetry_state.get("live_pending_retry") and not pending_retry:
+            pending_retry = True
+            pending_retry_obj = telemetry_state.get("live_pending_retry_obj")
+            pending_retry_detail = str(telemetry_state.get("live_pending_retry_detail") or "")
 
     if pending_retry:
-        terminal_error = True
-        if not error_code and pending_retry_obj is not None:
-            retry_stop = _classify_error_object_stop_code(pending_retry_obj, treat_retry_as_terminal=True)
-            if retry_stop:
-                error_code = retry_stop
-        if not error_detail and pending_retry_detail and error_code != "peer_error":
-            error_detail = pending_retry_detail
+        if not terminal_error and not error_code:
+            terminal_error = True
+            if pending_retry_obj is not None:
+                retry_stop = _classify_error_object_stop_code(pending_retry_obj, treat_retry_as_terminal=True)
+                if retry_stop:
+                    error_code = retry_stop
+            if not error_detail and pending_retry_detail and error_code != "peer_error":
+                error_detail = pending_retry_detail
+        else:
+            terminal_error = True
 
     if canon == "opencode":
         oc_answers = [
@@ -1310,8 +2412,6 @@ def _extract_stream_info(
             error_detail = f"denied_actions ({t_summary}): {first_reason}" if first_reason else f"denied_actions ({t_summary})"
     if not error_code and terminal_error:
         error_code = "peer_error"
-    eff_telemetry = telemetry_state if telemetry_state is not None else local_telemetry
-    assert eff_telemetry is not None
     if canon == "agy":
         agy_error = "timeout" if process_exit_code == 3 else eff_telemetry.get("agy_error")
         if agy_error:

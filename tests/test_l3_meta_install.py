@@ -49,6 +49,11 @@ class TestL3MetaInstall(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.attacks = _read_json(L3_ATTACKS_FIXTURE)
 
+    def setUp(self) -> None:
+        td = Path(tempfile.gettempdir())
+        pre = set(td.glob("cae-sbx-bak-*"))
+        self.addCleanup(lambda: [shutil.rmtree(p, ignore_errors=True) for p in set(td.glob("cae-sbx-bak-*")) - pre])
+
     def _assert_absent(self, container, keys, *message):
         for key in keys:
             self.assertNotIn(key, container, *message)

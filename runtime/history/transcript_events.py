@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import deque
 from copy import deepcopy
+import json
 import re
 import sys
 from typing import NamedTuple
@@ -36,7 +37,9 @@ def kind(row: dict) -> str:
 
 def carriers(row: dict):
     """只检查承载消息的外层与内层记录，不进入工具参数和返回正文。"""
-    for record in (row, row.get("payload"), row.get("message"), row.get("userInput")):
+    data = row.get("data") if isinstance(row.get("data"), dict) else None
+    data_msg = data.get("message") if (data is not None and isinstance(data.get("message"), dict)) else None
+    for record in (row, row.get("payload"), row.get("message"), row.get("userInput"), data, data_msg):
         if isinstance(record, dict):
             yield record
             if isinstance(record.get("plannerResponse"), dict):
@@ -50,13 +53,25 @@ def _metadata(row: dict):
             yield row[key]
 
 
+def _is_truthy_flag(val) -> bool:
+    if val is None or val is False or val == 0:
+        return False
+    if isinstance(val, str):
+        return val.strip().casefold() not in ("", "0", "false", "no", "off")
+    return bool(val)
+
+
 def sidechain(row: dict) -> bool:
-    return any(obj.get("isSidechain") for record in carriers(row) for obj in _metadata(record))
+    return any(
+        _is_truthy_flag(obj.get("isSidechain")) or _is_truthy_flag(obj.get("is_sidechain"))
+        for record in carriers(row)
+        for obj in _metadata(record)
+    )
 
 
 def agent_source(source) -> bool:
     if isinstance(source, dict):
-        return (bool(source.get("subagent")) or "guardian_review" in source or "thread_spawn" in source
+        return (_is_truthy_flag(source.get("subagent")) or "guardian_review" in source or "thread_spawn" in source
                 or source.get("type") in ("subagent", "guardian_review"))
     return isinstance(source, str) and source.strip().casefold() in {"agent", "subagent", "guardian_review"}
 
@@ -73,7 +88,8 @@ def subagent(row: dict) -> bool:
     for record in carriers(row):
         for obj in _metadata(record):
             source = obj.get("source")
-            if (obj.get("isSidechain") or obj.get("agent_id") or obj.get("agentId")
+            if (_is_truthy_flag(obj.get("isSidechain")) or _is_truthy_flag(obj.get("is_sidechain"))
+                    or obj.get("agent_id") or obj.get("agentId")
                     or agent_source(source)
                     or any(str(obj.get(k)).strip().casefold() in {"agent", "subagent"}
                            for k in ("role", "author"))):
@@ -116,8 +132,6 @@ def _session_fields(row: dict, *, include_thread=False):
     records = list(_session_carriers(row))
     if include_thread:
         fields += ("thread_id", "threadId")
-        if isinstance(row.get("data"), dict):
-            records.append(row["data"])
     for record in records:
         for obj in _metadata(record):
             for k in fields:
@@ -208,7 +222,8 @@ class UserEchoes:
             if (not isinstance(obj, dict) or _hidden_fields(obj)
                     or any(str(obj[k]).casefold() not in {"user", "human", "user_explicit"}
                            for k in ("role", "source", "author") if k in obj)
-                    or any(obj.get(k) for k in ("isSidechain", "agent_id", "agentId", *cls._attachments))
+                    or _is_truthy_flag(obj.get("isSidechain")) or _is_truthy_flag(obj.get("is_sidechain"))
+                    or any(obj.get(k) for k in ("agent_id", "agentId", *cls._attachments))
                     or any(k in obj for k in ("toolResult", "tool_result", "userInput", "functionCall"))
                     or any(k in obj and (not turn or obj[k] != turn) for k in ("turn_id", "turnId"))):
                 return ""
@@ -269,13 +284,28 @@ def hidden(row: dict, *, allow_tool_role: bool = False) -> bool:
     return any(_hidden_fields(obj, allow_tool_role=allow_tool_role) for obj in _metadata(row))
 
 
+_HIDDEN_BOOL_KEYS = (
+    "hidden",
+    "isHidden",
+    "is_hidden",
+    "isMeta",
+    "is_meta",
+    "isCompactSummary",
+    "is_compact_summary",
+    "internal",
+    "is_internal",
+    "isThought",
+    "is_thought",
+)
+
+
 def _hidden_fields(row: dict, *, allow_tool_role: bool = False) -> bool:
     """含独立思考文本的记录仍可有可见回复，布尔思考标记则作用于整条记录。"""
     thought = row.get("thought")
     tag = kind(row)
     internal = (_INTERNAL - {"tool"}) if allow_tool_role else _INTERNAL
-    return (bool(thought) and (not isinstance(thought, str) or thought.strip().lower() in {"true", "1"})
-            or any(row.get(k) for k in ("hidden", "isHidden", "isMeta", "isCompactSummary"))
+    return ((bool(thought) and (not isinstance(thought, str) or thought.strip().lower() in {"true", "1"}))
+            or any(_is_truthy_flag(row.get(k)) for k in _HIDDEN_BOOL_KEYS)
             or row.get("visible") == 0 or str(row.get("visible")).strip().lower() in {"0", "false", "no", "off"}
             or str(row.get("visibility")).strip().lower() in {"hidden", "internal", "private"}
             or str(row.get("channel")).strip().lower() in {"analysis", "thinking", "reasoning", "internal"}
@@ -290,7 +320,7 @@ def opencode_hidden(row: dict, *, allow_tool_role: bool = False) -> bool:
         return True
     if hidden(row, allow_tool_role=allow_tool_role) or sidechain(row) or subagent(row):
         return True
-    if row.get("ignored") or row.get("synthetic"):
+    if _is_truthy_flag(row.get("ignored")) or _is_truthy_flag(row.get("synthetic")):
         return True
     part_type = str(row.get("type") or "").strip().casefold()
     return part_type in {"reasoning", "thinking", "analysis", "redacted_thinking"}
@@ -450,12 +480,12 @@ def tool_calls(row: dict):
             yield from tool_calls(row["payload"])
         return
     calls = [row] if tag in _CALL_TYPES else []
-    if isinstance(row.get("toolCall"), dict):
-        calls.append(row["toolCall"])
     for container in (row, row.get("plannerResponse")):
         if not isinstance(container, dict) or (container is not row and (
                 subagent(container) or hidden(container) or _failed(container))):
             continue
+        if isinstance(container.get("toolCall"), dict):
+            calls.append(container["toolCall"])
         for key in ("tool_calls", "toolCalls"):
             if isinstance(container.get(key), list):
                 calls.extend(container[key])
@@ -479,8 +509,159 @@ class CardReply(NamedTuple):
     answer: str = ""
 
 
+def _pick_card_field(obj: dict, keys: tuple[str, ...]) -> str:
+    for k in keys:
+        val = obj.get(k)
+        if val is not None and not isinstance(val, bool):
+            s = str(val).strip()
+            if s:
+                return s
+    return ""
+
+
+def _extract_codex_questions(payload: dict) -> list[tuple[str, str]]:
+    fn = payload.get("function") if isinstance(payload.get("function"), dict) else {}
+    raw_args = None
+    for src in (payload, fn):
+        for k in ("arguments", "args", "input"):
+            if src.get(k) is not None:
+                raw_args = src[k]
+                break
+        if raw_args is not None:
+            break
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return []
+        try:
+            raw_args = json.loads(s)
+        except (ValueError, RecursionError):
+            return []
+    items = []
+    if isinstance(raw_args, dict):
+        if isinstance(raw_args.get("questions"), list):
+            items = raw_args["questions"]
+        elif any(k in raw_args for k in ("question", "prompt", "header", "id", "question_id", "questionId")):
+            items = [raw_args]
+    elif isinstance(raw_args, list):
+        items = raw_args
+    out: list[tuple[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        qid = _pick_card_field(item, ("id", "question_id", "questionId"))
+        qtxt = _pick_card_field(item, ("question", "prompt", "header"))
+        out.append((qid, qtxt))
+    return out
+
+
+def _format_codex_answer_value(entry) -> str:
+    if isinstance(entry, dict):
+        raw = entry.get("answers") if "answers" in entry else entry.get("answer")
+    else:
+        raw = entry
+    if isinstance(raw, list):
+        parts = [str(x).strip() for x in raw if x is not None and str(x).strip()]
+        return "；".join(parts)
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip()
+
+
+def _extract_codex_card_reply(payload: dict, questions: list[tuple[str, str]]) -> CardReply:
+    if _failed(payload):
+        return CardReply("failed")
+    raw_out = payload.get("output") if payload.get("output") is not None else payload.get("content")
+    if isinstance(raw_out, str):
+        s = raw_out.strip()
+        if not s:
+            return CardReply("completed")
+        try:
+            out_obj = json.loads(s)
+        except (ValueError, RecursionError):
+            return CardReply("completed")
+    elif isinstance(raw_out, (dict, list)):
+        out_obj = raw_out
+    else:
+        return CardReply("completed")
+    if isinstance(out_obj, dict):
+        if (
+            _failed(out_obj)
+            or out_obj.get("cancelled") is True
+            or out_obj.get("canceled") is True
+            or str(out_obj.get("status") or "").casefold() in _CANCEL
+        ):
+            return CardReply("skipped")
+        if "answers" not in out_obj and "answer" not in out_obj:
+            return CardReply("completed")
+        ans_src = out_obj["answers"] if "answers" in out_obj else out_obj.get("answer")
+    else:
+        ans_src = out_obj
+    q_by_id = {qid: qtxt for qid, qtxt in questions if qid}
+    pairs: list[tuple[str, str]] = []
+    if isinstance(ans_src, dict):
+        seen_qids: set[str] = set()
+        for qid, qtxt in questions:
+            if qid and qid in ans_src and qid not in seen_qids:
+                seen_qids.add(qid)
+                ans = _format_codex_answer_value(ans_src[qid])
+                if ans:
+                    pairs.append((qtxt, ans))
+        for k, v in ans_src.items():
+            ks = str(k).strip()
+            if ks in seen_qids:
+                continue
+            ans = _format_codex_answer_value(v)
+            if ans:
+                qtxt = ""
+                vid = ""
+                if isinstance(v, dict):
+                    qtxt = _pick_card_field(v, ("question", "prompt", "header"))
+                    vid = _pick_card_field(v, ("id", "question_id", "questionId"))
+                if not qtxt and ks in q_by_id:
+                    seen_qids.add(ks)
+                    qtxt = q_by_id[ks]
+                elif not qtxt and vid in q_by_id:
+                    qtxt = q_by_id[vid]
+                elif not qtxt and not ks and not vid and len(questions) == 1 and len(ans_src) == 1:
+                    qtxt = questions[0][1]
+                pairs.append((qtxt, ans))
+    elif isinstance(ans_src, list):
+        if ans_src and all(isinstance(x, dict) for x in ans_src):
+            for idx_item, entry in enumerate(ans_src):
+                ans = _format_codex_answer_value(entry)
+                if not ans:
+                    continue
+                eid = _pick_card_field(entry, ("id", "question_id", "questionId"))
+                qtxt = _pick_card_field(entry, ("question", "prompt", "header"))
+                if not qtxt and eid in q_by_id:
+                    qtxt = q_by_id[eid]
+                elif not qtxt and not eid and idx_item < len(questions):
+                    qtxt = questions[idx_item][1]
+                pairs.append((qtxt, ans))
+        else:
+            ans = _format_codex_answer_value(ans_src)
+            if ans:
+                qtxt = questions[0][1] if len(questions) == 1 else ""
+                pairs.append((qtxt, ans))
+    else:
+        ans = _format_codex_answer_value(ans_src)
+        if ans:
+            qtxt = questions[0][1] if len(questions) == 1 else ""
+            pairs.append((qtxt, ans))
+    if not pairs:
+        return CardReply("completed")
+    lines: list[str] = []
+    for idx, (qtxt, ans) in enumerate(pairs, start=1):
+        if qtxt:
+            lines.append(f"Q{idx}: {qtxt}\nA{idx}: {ans}")
+        else:
+            lines.append(f"A{idx}: {ans}")
+    return CardReply("answered", "\n".join(lines))
+
+
 def _native_tool_events(row: dict):
-    """识别 Codex、Claude 与 DSH 的具名提问调用和工具返回。返回内容本身不作为真人作答。"""
+    """识别 Codex、Claude 与 DSH 的具名提问调用和工具返回；Codex 配对提取 request_user_input 的 answers。"""
     payload = row.get("payload") if kind(row) == "response_item" else row
     allow_tool_role = isinstance(payload, dict) and kind(payload) in {
         "tool/result",
@@ -497,7 +678,7 @@ def _native_tool_events(row: dict):
         ident = _call_id(payload)
         if ident and (tag != call_type or any(
                 name.casefold() in CARD_NAMES for name, _ in tool_calls(payload))):
-            yield (call_type, ident), tag == call_type
+            yield (call_type, ident), tag == call_type, payload
         return
     if tag == "tool/call" and isinstance(row.get("data"), dict):
         data = row["data"]
@@ -505,7 +686,7 @@ def _native_tool_events(row: dict):
             ident = _call_id(data, call=True)
             name = str(data.get("name") or "").strip()
             if ident and name.casefold() in CARD_NAMES:
-                yield ("dsh_tool_call", ident), True
+                yield ("dsh_tool_call", ident), True, None
         return
     if tag == "tool/result" and isinstance(row.get("data"), dict):
         data = row["data"]
@@ -517,7 +698,7 @@ def _native_tool_events(row: dict):
         ):
             ident = _call_id(data, msg)
             if ident:
-                yield ("dsh_tool_call", ident), False
+                yield ("dsh_tool_call", ident), False, None
         return
     message = row.get("message", row)
     if not isinstance(message, dict) or hidden(message):
@@ -532,11 +713,11 @@ def _native_tool_events(row: dict):
         if role == "assistant" and kind(block) == "tool_use":
             for name, ident in tool_calls(block):
                 if ident and name.casefold() in CARD_NAMES:
-                    yield ("tool_use", ident), True
+                    yield ("tool_use", ident), True, None
         elif role == "user" and kind(block) == "tool_result":
             ident = block.get("tool_use_id")
             if isinstance(ident, str) and ident.strip():
-                yield ("tool_use", ident), False
+                yield ("tool_use", ident), False, None
 
 
 def _agy_reply(value: str) -> CardReply:
@@ -566,10 +747,12 @@ class CardTracker:
         self.session_id = session_id
         self.pending: deque[tuple[str, str]] = deque()
         self.native = None
+        self.native_codex: dict[tuple[str, str], list[tuple[str, str]]] = {}
 
     def reset(self) -> None:
         self.pending.clear()
         self.native = None
+        self.native_codex.clear()
 
     def observe(self, row: dict) -> CardReply | None:
         if subagent(row):
@@ -585,9 +768,16 @@ class CardTracker:
         if tag == "system_message":
             self._drop_unidentified()
             return None
-        for key, started in _native_tool_events(row):
+        for key, started, codex_pay in _native_tool_events(row):
             if started:
                 self.native = key
+                if codex_pay is not None:
+                    self.native_codex[key] = _extract_codex_questions(codex_pay)
+            elif key in self.native_codex:
+                qs = self.native_codex.pop(key, [])
+                if self.native == key:
+                    self.native = None
+                return _extract_codex_card_reply(codex_pay, qs) if codex_pay is not None else CardReply("completed")
             elif key == self.native:
                 self.reset()
                 return CardReply("completed")
@@ -599,9 +789,17 @@ class CardTracker:
             if tag in _AGY_CALLS or (
                     isinstance(row.get("plannerResponse"), dict) or isinstance(row.get("askQuestion"), dict)):
                 calls = list(tool_calls(row))
-                declared = sum(len(container[key]) for container in (row, row.get("plannerResponse"))
-                               if isinstance(container, dict) for key in ("toolCalls", "tool_calls")
-                               if isinstance(container.get(key), list))
+                declared = sum(
+                    len(container[key])
+                    for container in (row, row.get("plannerResponse"))
+                    if isinstance(container, dict)
+                    for key in ("toolCalls", "tool_calls")
+                    if isinstance(container.get(key), list)
+                ) + sum(
+                    1
+                    for container in (row, row.get("plannerResponse"))
+                    if isinstance(container, dict) and container.get("toolCall") is not None
+                )
                 # 跳过的畸形调用会打乱无标识结果的位置，不得压缩队列继续配对。
                 if (len(calls) >= declared and all(ident is not None for _, ident in calls)
                         and any(name.casefold() in CARD_NAMES for name, _ in calls)):

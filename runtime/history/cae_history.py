@@ -85,7 +85,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="action", required=True)
 
     p_init = sub.add_parser("init", help="接入或创建私人历史库并首次回填")
-    p_init.add_argument("--dest", default="", help="私人历史库云盘上级目录（可选；省略时仅启用本机归档与检索）")
+    p_init.add_argument("--dest", default="", help="私人历史库云盘上级目录（首次省略仅启用本机归档；已配置云盘后再次 init 省略则保留既有云盘）")
     p_init.add_argument("--device", default="local", help="本机设备别名")
     p_init.add_argument("--project", action="append", default=[], help="课题映射 alias=path，可重复")
     p_init.add_argument("--exclude", action="append", default=[], help="排除路径或 glob 规则，可重复")
@@ -108,7 +108,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="查看本机归档、检索索引与云盘同步状态、批次序号及最近同步摘要")
     p_reindex = sub.add_parser("reindex", help="重建本机全文检索索引")
-    p_disable = sub.add_parser("disable", help="暂停自动采集")
+    p_disable = sub.add_parser("disable", help="暂停自动与手动写入采集（保留既有本机索引只读 status、search、since 可用）")
 
     p_search = sub.add_parser("search", help="检索本机历史索引")
     p_search.add_argument("query")
@@ -197,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 2
+        sched_kw = {"state_dir": explicit_state} if explicit_state is not None else {}
         return history_schedule.schedule_history(
             args.op,
             Path(__file__).resolve(),
@@ -204,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             interval_minutes=args.interval_minutes,
             daily=args.daily,
             resume=args.resume,
+            **sched_kw,
         )
     if any(not v.strip() for v in cli_dirs):
         print(json.dumps({"ok": False, "status": "error", "error": "invalid_state_dir"}, ensure_ascii=False))
@@ -222,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
                 decompress_zstd_lines,
                 state_dir=explicit_state,
             )
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, sqlite3.Error) as exc:
             print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
             return 2
         if res is not None:

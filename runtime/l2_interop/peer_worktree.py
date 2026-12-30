@@ -5,15 +5,18 @@
 from __future__ import annotations
 
 import contextlib
+from collections import deque
 import hashlib
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 sys.dont_write_bytecode = True
 
@@ -43,18 +46,42 @@ def _normalize_git_relpath(raw: str) -> str:
     return clean.replace("\\", "/") if os.name == "nt" else clean
 
 
-def _is_excluded_receipt_relpath(rel_path: str, work_rel_prefix: str = "") -> bool:
+def _is_excluded_receipt_relpath(
+    rel_path: str, work_rel_prefix: str = "", extra_untracked: frozenset[str] = frozenset(),
+) -> bool:
     p = rel_path.replace("\\", "/") if os.name == "nt" else rel_path
     while p.startswith("./"):
         p = p[2:]
     if os.name == "nt":
         p = p.lower()
+    if extra_untracked and p in extra_untracked:
+        return True
     prefixes = [".agents/subagent_receipts", "state/receipts", ".cae/cloud_status"]
     if work_rel_prefix:
         wp = (work_rel_prefix.replace("\\", "/").lower() if os.name == "nt" else work_rel_prefix).strip("/")
         if wp:
             prefixes.extend((f"{wp}/.agents/subagent_receipts", f"{wp}/state/receipts", f"{wp}/.cae/cloud_status"))
     return any(p == pref or p.startswith(pref + "/") for pref in prefixes)
+
+
+def _build_own_receipt_exclusions(git_root: Path | None, rdir: Path, stem: str) -> frozenset[str]:
+    """当实际 receipt_dir 位于当前 Git 仓库内（例如子目录 --cwd src 指定兄弟目录 --receipt-dir out）时，精确豁免本次未跟踪回执与流日志。"""
+    if git_root is None:
+        return frozenset()
+    try:
+        rdir_res = core.strip_win_extended_drive(rdir.resolve())
+        groot_res = core.strip_win_extended_drive(git_root.resolve())
+        if not rdir_res.is_relative_to(groot_res):
+            return frozenset()
+        rel_dir = rdir_res.relative_to(groot_res).as_posix()
+    except (OSError, ValueError):
+        return frozenset()
+    pref = "" if rel_dir in ("", ".") else f"{rel_dir}/"
+    names = [
+        f"{pref}.prune.lock",
+        *(f"{pref}{stem}{sfx}" for sfx in (".running.json", ".stream.jsonl", ".md", ".json", ".final.json")),
+    ]
+    return frozenset(n.lower() if os.name == "nt" else n for n in names)
 
 
 def _resolve_git_root(cwd: Path) -> Path | None:
@@ -399,8 +426,6 @@ def _git_paths_changed_since_head(
                     return None
                 if not raw_rel or Path(raw_rel).anchor or ".." in Path(raw_rel).parts:
                     return None
-                if _is_excluded_receipt_relpath(raw_rel, work_rel):
-                    continue
                 found.add(raw_rel)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -470,10 +495,38 @@ def _is_gitignore_relpath(rel: str) -> bool:
 
 
 _GIT_IGNORED_EXACT_MAX_BYTES = 32 * 1024 * 1024
+_GIT_IGNORED_HASH_BUDGET_BYTES = 8 * 1024 * 1024
+_IgnoredBaseline = dict[str, tuple[int, int, int, int, str]]
 
 
-def _git_ignored_entries(root: Path, work_rel: str = "") -> frozenset[str] | None:
-    """只读采集启动前精确被忽略的文件集合（排除回执与状态投射目录），失败或超上限闭锁返回 None。"""
+class _IgnoredEntries(frozenset[str]):
+    """携带违规判定时刻被忽略文件基线签名的只读集合（与普通 frozenset 等价比较）。"""
+
+    __slots__ = ("baseline", "baseline_incomplete")
+    baseline: _IgnoredBaseline | None
+    baseline_incomplete: bool
+
+    def __new__(
+        cls,
+        items: Any = (),
+        *,
+        baseline: _IgnoredBaseline | None = None,
+        baseline_incomplete: bool = False,
+    ) -> _IgnoredEntries:
+        obj = super().__new__(cls, items)
+        obj.baseline = baseline
+        obj.baseline_incomplete = bool(baseline_incomplete)
+        return obj
+
+
+def _git_ignored_entries(
+    root: Path,
+    work_rel: str = "",
+    *,
+    excluded_untracked: frozenset[str] = frozenset(),
+    capture_baseline: bool = True,
+) -> frozenset[str] | None:
+    """只读采集启动前精确被忽略的文件集合（排除回执与状态投射目录），枚举失败或超上限返回 None；基线采集遇 OSError 或枚举后文件消失时标记 baseline_incomplete=True。"""
     base_root = core.strip_win_extended_drive(root)
     cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
@@ -503,10 +556,114 @@ def _git_ignored_entries(root: Path, work_rel: str = "") -> frozenset[str] | Non
         clean_rel = raw_rel.rstrip("/")
         if not clean_rel or Path(clean_rel).anchor or ".." in Path(clean_rel).parts:
             return None
-        if _is_excluded_receipt_relpath(clean_rel, work_rel):
+        if _is_excluded_receipt_relpath(clean_rel, work_rel, excluded_untracked):
             continue
         ig_files.add(clean_rel)
-    return frozenset(ig_files)
+    entries = frozenset(ig_files)
+    if not capture_baseline:
+        return _IgnoredEntries(entries, baseline=None, baseline_incomplete=False)
+    baseline = _capture_ignored_baseline(base_root, entries)
+    incomplete = baseline is None or any(
+        (rec := baseline.get(p)) is None or rec[0] < 0 for p in entries
+    )
+    return _IgnoredEntries(entries, baseline=baseline, baseline_incomplete=incomplete)
+
+
+def _capture_ignored_baseline(root: Path, ig_files: frozenset[str]) -> _IgnoredBaseline | None:
+    """只读采集既有被忽略文件的基线 (size, mtime_ns, mode, ino, sha256) 签名，用于检出只读改写与改名覆盖保护。"""
+    if not ig_files:
+        return {}
+    staged: list[tuple[str, Path, os.stat_result | None]] = []
+    for rel in sorted(ig_files):
+        path = root / rel
+        fs_p = core.win_fs_path(path)
+        try:
+            st = fs_p.lstat()
+        except FileNotFoundError:
+            staged.append((rel, path, None))
+            continue
+        except OSError:
+            return None
+        staged.append((rel, path, st))
+    digests: dict[str, str] = {}
+    hashed_bytes = 0
+    hash_cands = sorted(
+        (
+            (int(st.st_size), rel, path)
+            for rel, path, st in staged
+            if st is not None and stat.S_ISREG(st.st_mode) and 0 <= int(st.st_size) <= _GIT_HASH_MAX_BYTES
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    for size, rel, path in hash_cands:
+        if (hashed_bytes + size) > _GIT_IGNORED_HASH_BUDGET_BYTES:
+            break
+        if not core.is_reparse_or_link(path) and core.is_safe_local_path(path):
+            try:
+                digests[rel] = hashlib.sha256(core.read_bounded_bytes(path, _GIT_HASH_MAX_BYTES)).hexdigest()
+                hashed_bytes += size
+            except (OSError, ValueError):
+                return None
+    out: _IgnoredBaseline = {}
+    for rel, _path, st in staged:
+        if st is None:
+            out[rel] = (-1, -1, -1, -1, "")
+        else:
+            out[rel] = (
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                stat.S_IMODE(st.st_mode),
+                int(st.st_ino),
+                digests.get(rel, ""),
+            )
+    return out
+
+
+def _find_modified_ignored_files(
+    root: Path, baseline: _IgnoredBaseline, after_ig: frozenset[str],
+) -> list[str] | None:
+    """在只读模式下核对仍处于被忽略列表中的既有文件是否被原位改写（含 Windows 大小写改名配对）。"""
+    if not baseline or not after_ig:
+        return []
+    pairs: list[tuple[str, str]] = [(rel, rel) for rel in sorted(set(baseline) & set(after_ig))]
+    if os.name == "nt":
+        rem_base = sorted(set(baseline) - set(after_ig))
+        rem_after = sorted(set(after_ig) - set(baseline))
+        if rem_base and rem_after:
+            base_by_nc: dict[str, list[str]] = {}
+            for b_rel in rem_base:
+                base_by_nc.setdefault(os.path.normcase(b_rel), []).append(b_rel)
+            used_base: set[str] = set()
+            for a_rel in rem_after:
+                for b_rel in base_by_nc.get(os.path.normcase(a_rel), ()):
+                    if b_rel not in used_base and _same_nt_file(root, a_rel, b_rel):
+                        used_base.add(b_rel)
+                        pairs.append((a_rel, b_rel))
+                        break
+    modified: list[str] = []
+    for cur_rel, base_rel in pairs:
+        b_sz, b_mt, b_md, b_ino, b_sha = baseline[base_rel]
+        path = root / cur_rel
+        fs_p = core.win_fs_path(path)
+        try:
+            st = fs_p.lstat()
+        except FileNotFoundError:
+            if b_sz != -1:
+                modified.append(cur_rel)
+            continue
+        except OSError:
+            return None
+        if (int(st.st_size), int(st.st_mtime_ns), stat.S_IMODE(st.st_mode), int(st.st_ino)) != (b_sz, b_mt, b_md, b_ino):
+            modified.append(cur_rel)
+            continue
+        if b_sha and stat.S_ISREG(st.st_mode) and not core.is_reparse_or_link(path) and 0 <= st.st_size <= _GIT_HASH_MAX_BYTES:
+            try:
+                cur_sha = hashlib.sha256(core.read_bounded_bytes(path, _GIT_HASH_MAX_BYTES)).hexdigest()
+            except (OSError, ValueError):
+                return None
+            if cur_sha != b_sha:
+                modified.append(cur_rel)
+    return sorted(modified)
 
 
 def _directory_baseline(root: Path) -> set[Path] | None:
@@ -613,6 +770,9 @@ def _rollback_changed_files(
     work_rel: str = "",
     ignored_before: frozenset[str] | None = None,
     ignored_current: frozenset[str] | None = None,
+    ignored_baseline: _IgnoredBaseline | None = None,
+    ignored_current_baseline: _IgnoredBaseline | None = None,
+    excluded_untracked: frozenset[str] = frozenset(),
     head_before: _GitHeadState | None = None,
     index_before: _GitIndexEntries | None = None,
     allow_write_globs: Sequence[str] | None = None,
@@ -620,6 +780,7 @@ def _rollback_changed_files(
     """回滚越界或违规变更（含彻底清理新建未跟踪文件 ?? 与越界新建 .gitignore，同时保护既有被忽略文件与疑似改名副本）。"""
     target_set = set(target_files)
     shared = not expect_full_restore
+    snap_kw = {"excluded_untracked": excluded_untracked} if excluded_untracked else {}
     if shared:
         # 共享树的既有修改没有归属证据。连同本轮新文件一并保留。
         if before and not _clean_hidden_baseline(before, backups, index_before):
@@ -627,7 +788,7 @@ def _rollback_changed_files(
         if head_before is not None and _git_head_state(root) != head_before:
             return "not_attempted_shared"
         if ignored_before is not None:
-            if ignored_current is None or _git_ignored_entries(root, work_rel) != ignored_current:
+            if ignored_current is None or _git_ignored_entries(root, work_rel, capture_baseline=False, **snap_kw) != ignored_current:
                 return "not_attempted_shared"
         # 回滚范围只能来自违规判定时已记录的差异，禁止补扫后扩大删除范围。
         observed = {rel for rel in set(before) | set(after) if before.get(rel) != after.get(rel)}
@@ -635,7 +796,7 @@ def _rollback_changed_files(
             observed.update(ignored_current ^ ignored_before)
         if not target_set <= observed or not observed <= set(all_changed_files):
             return "not_attempted_shared"
-    if _index_identity(root) != index_identity or _git_worktree_snapshot(cwd) != after:
+    if _index_identity(root) != index_identity or _git_worktree_snapshot(cwd, **snap_kw) != after:
         return "not_attempted_shared" if shared else "unavailable"
     unreverted_gitignore = any(_is_gitignore_relpath(p) for p in all_changed_files if p not in target_set)
     if unreverted_gitignore and any(
@@ -671,15 +832,70 @@ def _rollback_changed_files(
     mutated = False
     blocked_pre_ignored = False
     shared_files: dict[str, tuple[int, ...]] = {}
+    ig_base: _IgnoredBaseline | None = (
+        ignored_baseline
+        if ignored_baseline is not None
+        else getattr(ignored_before, "baseline", None)
+    )
+    ig_base_incomplete = bool(
+        (ignored_baseline is None and getattr(ignored_before, "baseline_incomplete", False))
+        or (ig_base is not None and any((rec := ig_base.get(p)) is None or rec[0] < 0 for p in ig_files))
+    )
+    if ig_files and (ig_base is None or ig_base_incomplete or any(p not in ig_base for p in ig_files)):
+        return "not_attempted_shared" if shared else "unavailable"
+    ig_cur_incomplete = bool(
+        ignored_current_baseline is None
+        and getattr(ignored_current, "baseline", None) is None
+        and getattr(ignored_current, "baseline_incomplete", False)
+    )
+    ig_cur_base: _IgnoredBaseline | None = (
+        ignored_current_baseline
+        if ignored_current_baseline is not None
+        else (None if ig_cur_incomplete else getattr(ignored_current, "baseline", None))
+    )
+    check_suspect_rename: Callable[[str], bool] | None = None
 
     def _signature(st: os.stat_result) -> tuple[int, ...]:
         # 读取内容可能刷新访问时间。只比较文件身份、权限、链接数和写入相关字段。
         return st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
+    def _file_sha256_bounded(target_path: Path, max_b: int) -> str | None:
+        fs_t = core.win_fs_path(target_path)
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(fs_t, open_flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size < 0 or fst.st_size > max_b:
+                return None
+            h = hashlib.sha256()
+            total_r = 0
+            while chunk := os.read(fd, 65536):
+                total_r += len(chunk)
+                if total_r > max_b:
+                    return None
+                h.update(chunk)
+            return h.hexdigest() if total_r == fst.st_size else None
+        finally:
+            os.close(fd)
+
+    def _violation_new_file_digest(rel: str, cur_snap: _GitSnapshot | None = None) -> str:
+        if rel in after and after[rel][3]:
+            return after[rel][3]
+        if ig_cur_base is not None and rel in ig_cur_base and ig_cur_base[rel][4]:
+            return ig_cur_base[rel][4]
+        if not shared and cur_snap is not None and rel in cur_snap and cur_snap[rel][3]:
+            return cur_snap[rel][3]
+        return ""
+
     def _try_unlink_new_file(rel: str, cur_snap: _GitSnapshot | None, *, check_digest: bool) -> bool:
-        nonlocal mutated
-        if shared and rel not in shared_files:
+        nonlocal mutated, blocked_pre_ignored
+        if check_suspect_rename is not None and check_suspect_rename(rel):
+            blocked_pre_ignored = True
             return False
+        if shared:
+            if rel not in shared_files:
+                return False
+            check_digest = True
         path = root / rel
         fs_path = core.win_fs_path(path)
         if not os.path.lexists(fs_path):
@@ -692,14 +908,10 @@ def _rollback_changed_files(
         if not (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 <= st.st_size <= _GIT_HASH_MAX_BYTES):
             return False
         if check_digest:
-            exp_sha = (
-                after[rel][3]
-                if rel in after
-                else (cur_snap[rel][3] if (cur_snap is not None and rel in cur_snap) else "")
-            )
+            exp_sha = _violation_new_file_digest(rel, cur_snap)
             if not exp_sha:
                 return False
-            cur_sha = hashlib.sha256(core.read_bounded_bytes(path, _GIT_HASH_MAX_BYTES)).hexdigest()
+            cur_sha = _file_sha256_bounded(path, _GIT_HASH_MAX_BYTES)
             if cur_sha != exp_sha:
                 return False
         if shared and _signature(fs_path.lstat()) != shared_files[rel]:
@@ -715,19 +927,130 @@ def _rollback_changed_files(
             if not core.is_safe_local_path(path):
                 return "unavailable"
             fs_path = core.win_fs_path(path)
-            if os.path.lexists(fs_path):
-                st = fs_path.lstat()
+            try:
+                st: os.stat_result | None = fs_path.lstat()
+            except FileNotFoundError:
+                st = None
+            if st is not None:
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     return "unavailable"
-                if shared:
-                    shared_files[rel] = _signature(st)
                 if rel in after and (not after[rel][3] or (st.st_size > _GIT_HASH_MAX_BYTES and rel not in backups)):
                     return "unavailable"
+                if shared:
+                    sig1 = _signature(st)
+                    try:
+                        if rel in after and after[rel][3]:
+                            cap_b = _GIT_HIDDEN_HASH_MAX_BYTES if rel in backups else _GIT_HASH_MAX_BYTES
+                            cur_sha = _file_sha256_bounded(path, cap_b)
+                            if cur_sha != after[rel][3] or _signature(fs_path.lstat()) != sig1:
+                                return "not_attempted_shared"
+                        elif rel not in after and rel not in before and rel not in backups:
+                            ig_rec = ig_cur_base.get(rel) if ig_cur_base is not None else None
+                            if ig_rec is None or ig_rec[0] < 0:
+                                return "not_attempted_shared"
+                            b_sz, b_mt, b_md, b_ino, b_sha = ig_rec
+                            if (int(st.st_size), int(st.st_mtime_ns), stat.S_IMODE(st.st_mode), int(st.st_ino)) != (
+                                b_sz, b_mt, b_md, b_ino
+                            ):
+                                return "not_attempted_shared"
+                            if b_sha:
+                                cur_sha = _file_sha256_bounded(path, _GIT_HASH_MAX_BYTES)
+                                if cur_sha != b_sha or _signature(fs_path.lstat()) != sig1:
+                                    return "not_attempted_shared"
+                            elif st.st_size <= _GIT_HASH_MAX_BYTES:
+                                return "not_attempted_shared"
+                    except FileNotFoundError:
+                        return "not_attempted_shared"
+                    shared_files[rel] = sig1
+            elif shared and (
+                (rel in after and after[rel][1] >= 0)
+                or (rel not in after and rel in before)
+                or (ig_cur_base is not None and rel in ig_cur_base)
+                or (ignored_current is not None and rel in ignored_current)
+            ):
+                return "not_attempted_shared"
 
-        # 阶段 1A：仅恢复 backups 与受跟踪文件，绝不对未跟踪或被忽略文件调 git restore
+        # 阶段 1A 前先扫描 ig_files 是否存在已消失或原路径已被新文件顶替的既有被忽略文件，阻断覆盖受跟踪唯一副本
+        missing_pre_igs: list[str] = []
+        displaced_pre_igs: list[str] = []
+        for p in sorted(ig_files):
+            p_obj = root / p
+            fs_p = core.win_fs_path(p_obj)
+            if not os.path.lexists(fs_p):
+                if not (os.name == "nt" and any(_same_nt_file(root, p, q) for q in ig_files if q != p)):
+                    missing_pre_igs.append(p)
+                continue
+            b_rec = ig_base.get(p) if ig_base is not None else None
+            if b_rec is None or b_rec[0] < 0:
+                return "not_attempted_shared" if shared else "unavailable"
+            b_sz, b_mt, b_md, b_ino, b_sha = b_rec
+            try:
+                st_ig = fs_p.lstat()
+            except OSError:
+                displaced_pre_igs.append(p)
+                continue
+            if (
+                not stat.S_ISREG(st_ig.st_mode)
+                or core.is_reparse_or_link(p_obj)
+                or (b_ino > 0 and int(st_ig.st_ino) != b_ino)
+                or int(st_ig.st_size) != b_sz
+            ):
+                displaced_pre_igs.append(p)
+            elif b_sha:
+                try:
+                    cur_ig_sha = _file_sha256_bounded(p_obj, _GIT_HASH_MAX_BYTES)
+                except OSError:
+                    cur_ig_sha = None
+                if cur_ig_sha != b_sha:
+                    displaced_pre_igs.append(p)
+            elif (int(st_ig.st_mtime_ns), stat.S_IMODE(st_ig.st_mode)) != (b_mt, b_md):
+                displaced_pre_igs.append(p)
+        suspect_pre_igs = sorted(set(missing_pre_igs) | set(displaced_pre_igs))
+        pre_ig_missing = bool(missing_pre_igs)
+        blocked_tracked_overwrite = False
+
+        def _suspected_renamed_from_missing_ignored(rel_target: str) -> bool:
+            if not suspect_pre_igs:
+                return False
+            t_path = root / rel_target
+            fs_t = core.win_fs_path(t_path)
+            if not os.path.lexists(fs_t):
+                return False
+            if ig_base is None:
+                return True
+            try:
+                st_t = fs_t.lstat()
+            except OSError:
+                return True
+            t_sha: str | None = None
+            for m_ig in suspect_pre_igs:
+                b_rec = ig_base.get(m_ig)
+                if b_rec is None or b_rec[0] < 0:
+                    return True
+                b_sz, _b_mt, _b_md, b_ino, b_sha = b_rec
+                if b_ino > 0 and int(st_t.st_ino) == b_ino:
+                    return True
+                if int(st_t.st_size) == b_sz:
+                    if not b_sha:
+                        return True
+                    if t_sha is None:
+                        if st_t.st_size > _GIT_HASH_MAX_BYTES:
+                            return True
+                        try:
+                            t_sha = _file_sha256_bounded(t_path, _GIT_HASH_MAX_BYTES)
+                        except OSError:
+                            t_sha = None
+                        if t_sha is None:
+                            return True
+                    if t_sha == b_sha:
+                        return True
+            return False
+
+        check_suspect_rename = _suspected_renamed_from_missing_ignored
+
+        # 阶段 1A：仅恢复 backups 与受跟踪文件，绝不对未跟踪或被忽略文件调用 `git restore`
         untracked_candidates: list[str] = []
         restored_gitignore = False
-        pre_ig_missing = False
         for rel in target_files:
             path = root / rel
             fs_path = core.win_fs_path(path)
@@ -735,7 +1058,19 @@ def _rollback_changed_files(
                 current = _signature(fs_path.lstat()) if os.path.lexists(fs_path) else None
                 if current != shared_files.get(rel):
                     return "partial_failed" if mutated else "not_attempted_shared"
+                if current is not None:
+                    exp_d = after[rel][3] if (rel in after and after[rel][3]) else (
+                        ig_cur_base[rel][4] if (ig_cur_base is not None and rel in ig_cur_base) else ""
+                    )
+                    if exp_d:
+                        cap_b = _GIT_HIDDEN_HASH_MAX_BYTES if rel in backups else _GIT_HASH_MAX_BYTES
+                        cur_sha = _file_sha256_bounded(path, cap_b)
+                        if cur_sha != exp_d or _signature(fs_path.lstat()) != current:
+                            return "partial_failed" if mutated else "not_attempted_shared"
             if rel in backups and backups[rel] is not None:
+                if _suspected_renamed_from_missing_ignored(rel):
+                    blocked_tracked_overwrite = True
+                    continue
                 raw, mode = backups[rel]
                 core.atomic_write_bytes(path, raw, reject_hardlink=True)
                 fs_path.chmod(mode)
@@ -743,6 +1078,9 @@ def _rollback_changed_files(
                 if _is_gitignore_relpath(rel):
                     restored_gitignore = True
             elif rel in backups:
+                if _suspected_renamed_from_missing_ignored(rel):
+                    blocked_tracked_overwrite = True
+                    continue
                 fs_path.unlink(missing_ok=True)
                 _cleanup_empty_ancestors(path, root, directories_before)
                 mutated = True
@@ -753,10 +1091,15 @@ def _rollback_changed_files(
                     pre_ig_missing = True
                 elif rel in after and after[rel][0] == "??":
                     untracked_candidates.append(rel)
+                elif ig_base is not None and (rel in ig_base or _was_pre_ignored(rel)):
+                    blocked_pre_ignored = True
             elif (rel in after and after[rel][0] == "??") or (rel not in before and rel not in after):
                 if os.path.lexists(fs_path):
                     untracked_candidates.append(rel)
             else:
+                if _suspected_renamed_from_missing_ignored(rel):
+                    blocked_tracked_overwrite = True
+                    continue
                 subprocess.run(
                     ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root),
                      "restore", "--worktree", "--", rel],
@@ -771,13 +1114,13 @@ def _rollback_changed_files(
         clean_failed = False
         has_lost_pre_ig = pre_ig_missing
         if untracked_candidates or restored_gitignore or ignored_before is not None:
-            cur_snap = _git_worktree_snapshot(cwd) if restored_gitignore else after
+            cur_snap = _git_worktree_snapshot(cwd, **snap_kw) if restored_gitignore else after
             if cur_snap is None:
                 return "partial_failed"
             cur_ig: frozenset[str] | None = None
             seen_igs: set[str] = set()
             while True:
-                cur_ig = _git_ignored_entries(root, work_rel) if ignored_before is not None else None
+                cur_ig = _git_ignored_entries(root, work_rel, capture_baseline=False, **snap_kw) if ignored_before is not None else None
                 if ignored_before is not None and cur_ig is None:
                     return "partial_failed"
                 if cur_ig is not None:
@@ -806,11 +1149,18 @@ def _rollback_changed_files(
                 progressed = False
                 for rel in cand_igs:
                     seen_igs.add(rel)
-                    if not _try_unlink_new_file(rel, cur_snap, check_digest=(rel in after or rel in cur_snap)):
+                    if _suspected_renamed_from_missing_ignored(rel):
+                        blocked_pre_ignored = True
+                        continue
+                    if not _try_unlink_new_file(
+                        rel,
+                        cur_snap,
+                        check_digest=(shared or bool(_violation_new_file_digest(rel, cur_snap)) or rel in after or rel in cur_snap),
+                    ):
                         clean_failed = True
                         continue
                     restored_gitignore = True
-                    cur_snap = _git_worktree_snapshot(cwd)
+                    cur_snap = _git_worktree_snapshot(cwd, **snap_kw)
                     if cur_snap is None:
                         return "partial_failed"
                     progressed = True
@@ -819,7 +1169,7 @@ def _rollback_changed_files(
                     break
 
             if ignored_before is not None:
-                cur_ig = _git_ignored_entries(root, work_rel)
+                cur_ig = _git_ignored_entries(root, work_rel, capture_baseline=False, **snap_kw)
                 if cur_ig is None:
                     return "partial_failed"
                 if any(not os.path.lexists(core.win_fs_path(root / m)) for m in _diff_git_ignored(root, ig_files, cur_ig)[1]):
@@ -849,15 +1199,25 @@ def _rollback_changed_files(
                     continue
                 if has_lost_pre_ig:
                     continue
-                if not _try_unlink_new_file(rel, cur_snap, check_digest=(rel in after or rel in cur_snap)):
+                if _suspected_renamed_from_missing_ignored(rel):
+                    blocked_pre_ignored = True
+                    continue
+                if not _try_unlink_new_file(
+                    rel,
+                    cur_snap,
+                    check_digest=(shared or bool(_violation_new_file_digest(rel, cur_snap)) or rel in after or rel in cur_snap),
+                ):
                     clean_failed = True
             if clean_failed:
-                return "partial_failed"
-            if blocked_pre_ignored or has_lost_pre_ig:
+                return "partial_failed" if (not shared or mutated) else "not_attempted_shared"
+            if blocked_pre_ignored or has_lost_pre_ig or blocked_tracked_overwrite:
                 return "partial_failed" if mutated else "unavailable"
 
+        if blocked_tracked_overwrite or blocked_pre_ignored:
+            return "partial_failed" if mutated else "unavailable"
+
         if ignored_before is not None:
-            ignored_after = _git_ignored_entries(root, work_rel)
+            ignored_after = _git_ignored_entries(root, work_rel, capture_baseline=False, **snap_kw)
             if ignored_after is None:
                 return "partial_failed"
             added_ig, missing_ig = _diff_git_ignored(root, ig_files, ignored_after)
@@ -867,10 +1227,19 @@ def _rollback_changed_files(
             if bad_new_ig:
                 for p in bad_new_ig:
                     if _is_restored_baseline_alias(p) or _was_pre_ignored(p) or has_lost_pre_ig:
-                        return "partial_failed"
-                    if not _try_unlink_new_file(p, None, check_digest=False):
-                        return "partial_failed"
-                ignored_after = _git_ignored_entries(root, work_rel)
+                        return "partial_failed" if (not shared or mutated) else "not_attempted_shared"
+                    if _suspected_renamed_from_missing_ignored(p):
+                        blocked_pre_ignored = True
+                        continue
+                    if not _try_unlink_new_file(
+                        p,
+                        None,
+                        check_digest=(shared or bool(_violation_new_file_digest(p))),
+                    ):
+                        return "partial_failed" if (not shared or mutated) else "not_attempted_shared"
+                if blocked_pre_ignored:
+                    return "partial_failed" if mutated else "unavailable"
+                ignored_after = _git_ignored_entries(root, work_rel, capture_baseline=False, **snap_kw)
                 if ignored_after is None:
                     return "partial_failed"
                 rem_ig, missing_ig = _diff_git_ignored(root, ig_files, ignored_after)
@@ -886,7 +1255,7 @@ def _rollback_changed_files(
     except (OSError, ValueError, subprocess.SubprocessError):
         return "partial_failed"
 
-    restored = _git_worktree_snapshot(cwd)
+    restored = _git_worktree_snapshot(cwd, **snap_kw)
     if restored is None or _index_identity(root) != index_identity:
         return "partial_failed"
 
@@ -929,7 +1298,9 @@ def _rollback_changed_files(
     return "rolled_back"
 
 
-def _git_worktree_snapshot(cwd: Path) -> _GitSnapshot | None:
+def _git_worktree_snapshot(
+    cwd: Path, *, excluded_untracked: frozenset[str] = frozenset(),
+) -> _GitSnapshot | None:
     """只读采集 Git 工作树变更指纹 (xy_status, size, mtime_ns, sha256_if_le_4mib, mode)，非 Git 目录返回 None。"""
     base_cwd = core.strip_win_extended_drive(cwd)
     cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
@@ -1070,7 +1441,7 @@ def _git_worktree_snapshot(cwd: Path) -> _GitSnapshot | None:
             return None
         if not raw_rel or Path(raw_rel).anchor or ".." in Path(raw_rel).parts:
             return None
-        if _is_excluded_receipt_relpath(raw_rel, work_rel):
+        if xy_status == "??" and _is_excluded_receipt_relpath(raw_rel, work_rel, excluded_untracked):
             continue
         is_hidden = raw_rel in hidden_tags
         meta = _stat_digest(raw_rel, ("D" in xy_status) or is_hidden, force_hash=is_hidden)
@@ -1078,7 +1449,10 @@ def _git_worktree_snapshot(cwd: Path) -> _GitSnapshot | None:
             return None
         snap[raw_rel] = (xy_status, *meta)
     for raw_rel, v_tag in hidden_tags.items():
-        if raw_rel in snap or _is_excluded_receipt_relpath(raw_rel, work_rel):
+        if raw_rel in snap or (
+            _is_excluded_receipt_relpath(raw_rel, work_rel, excluded_untracked)
+            and not os.path.lexists(core.win_fs_path(git_root / raw_rel))
+        ):
             continue
         meta = _stat_digest(raw_rel, True, force_hash=True)
         if meta is None:
@@ -1121,7 +1495,7 @@ def _prune_receipt_dir(rdir: Path, *, shared: bool = False) -> None:
     ):
         now = time.time()
         streams: list[tuple[float, str, int, Path]] = []
-        groups: dict[str, list[tuple[float, Path]]] = {}
+        groups: dict[str, list[tuple[float, str, Path]]] = {}
         for path in root.iterdir():
             name = path.name
             if name.endswith(".running.json") or name == ".prune.lock":
@@ -1141,7 +1515,7 @@ def _prune_receipt_dir(rdir: Path, *, shared: bool = False) -> None:
             if suffix == ".stream.jsonl":
                 streams.append((st.st_mtime, stem, st.st_size, path))
             elif not os.path.lexists(root / f"{stem}.running.json"):
-                groups.setdefault(stem, []).append((st.st_mtime, path))
+                groups.setdefault(stem, []).append((st.st_mtime, suffix, path))
 
         def discard(stem: str, path: Path) -> bool:
             try:
@@ -1158,8 +1532,108 @@ def _prune_receipt_dir(rdir: Path, *, shared: bool = False) -> None:
                 if discard(stem, path):
                     total -= size
 
-        ordered = sorted(groups, key=lambda stem: (max(t for t, _ in groups[stem]), stem))
-        for stem in ordered[:-128]:
-            if all(t < now - 3600 for t, _ in groups[stem]):
-                for _, path in groups[stem]:
+        complete_stems = [
+            stem for stem, items in groups.items() if any(sfx in (".json", ".final.json") for _, sfx, _ in items)
+        ]
+        orphan_md_stems = [stem for stem in groups if stem not in set(complete_stems)]
+        ordered_complete = sorted(complete_stems, key=lambda stem: (max(t for t, _, _ in groups[stem]), stem))
+        for stem in ordered_complete[:-128]:
+            if all(t < now - 3600 for t, _, _ in groups[stem]):
+                for _, _, path in groups[stem]:
                     discard(stem, path)
+        ordered_orphans = sorted(orphan_md_stems, key=lambda stem: (max(t for t, _, _ in groups[stem]), stem))
+        for stem in ordered_orphans[:-16]:
+            if all(t < now - 3600 for t, _, _ in groups[stem]):
+                for _, _, path in groups[stem]:
+                    discard(stem, path)
+
+
+_DETACHED_VERIFY_STREAMS: deque[Any] = deque(maxlen=32)
+
+
+def _exec_verify_subprocess(
+    verify_cmd: str,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+    out_buf: Any,
+    attach_job: Callable[[subprocess.Popen[Any]], None],
+    close_job: Callable[[subprocess.Popen[Any] | None], None],
+    kill_tree: Callable[[subprocess.Popen[Any]], None],
+) -> int:
+    """无缓冲二进制管道执行自检子进程，超时或遗留脱离孙进程持有写端时绝不阻塞主线程。"""
+    vproc: subprocess.Popen[Any] | None = None
+    reader: threading.Thread | None = None
+    raw_out: Any = None
+    try:
+        vproc = subprocess.Popen(
+            verify_cmd, shell=True, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=False, bufsize=0,
+            start_new_session=(os.name != "nt"),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        )
+        attach_job(vproc)
+        raw_out = vproc.stdout
+
+        def _drain() -> None:
+            if raw_out is None:
+                return
+            carry = b""
+            try:
+                while chunk := raw_out.read(4096):
+                    parts = ((carry + chunk) if carry else chunk).split(b"\n")
+                    carry = parts.pop()
+                    for part in parts:
+                        out_buf.append(part.decode("utf-8", errors="replace") + "\n")
+                    if len(carry) > 8192:
+                        out_buf.append(carry.decode("utf-8", errors="replace"))
+                        carry = b""
+            except (OSError, ValueError):
+                pass
+            if carry:
+                out_buf.append(carry.decode("utf-8", errors="replace"))
+
+        reader = threading.Thread(target=_drain, daemon=True)
+        reader.start()
+        return vproc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if vproc is not None:
+            kill_tree(vproc)
+        out_buf.append("verify_cmd timed out\n")
+        return 124
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if vproc is not None and vproc.poll() is None:
+            kill_tree(vproc)
+        out_buf.append(f"{type(exc).__name__}: {exc}\n")
+        return 1
+    finally:
+        if vproc is not None:
+            try:
+                if vproc.poll() is None:
+                    kill_tree(vproc)
+                elif os.name == "posix":
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(vproc.pid, signal.SIGKILL)
+            finally:
+                close_job(vproc)
+                if reader is not None and reader.ident is not None:
+                    reader.join(timeout=0.2)
+                    if reader.is_alive() and sys.platform == "win32":
+                        with contextlib.suppress(Exception):
+                            import ctypes
+                            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                            h_th = k32.OpenThread(0x0001, False, int(reader.ident))
+                            if h_th:
+                                try:
+                                    k32.CancelSynchronousIo(h_th)
+                                finally:
+                                    k32.CloseHandle(h_th)
+                        reader.join(timeout=0.1)
+                if raw_out is not None:
+                    if reader is not None and reader.is_alive():
+                        vproc.stdout = None
+                        _DETACHED_VERIFY_STREAMS.append(raw_out)
+                    else:
+                        with contextlib.suppress(OSError, ValueError, RuntimeError, BufferError):
+                            raw_out.close()

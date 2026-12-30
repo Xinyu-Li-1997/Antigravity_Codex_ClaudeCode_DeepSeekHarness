@@ -46,7 +46,8 @@ try:
     from runtime.l0_core import core
     from runtime.l2_interop import catalog, select_card, slice_budget
     from runtime.l2_interop.peer_overlays import (
-        _CMD_META_RE, _DSH_SKILL_PLUGINS, _FORBIDDEN_YAML_BREAK_CHARS, _NPM_SHIM_ALLOWED_SET_RE,
+        _CMD_META_RE, _DSH_CLEAN_ISOLATION_PLUGINS, _DSH_SKILL_PLUGINS, _DSH_SUBAGENT_PLUGINS,
+        _FORBIDDEN_YAML_BREAK_CHARS, _NPM_SHIM_ALLOWED_SET_RE,
         _NPM_SHIM_SCRIPT_RE, _NPM_SHIM_SET_LINE_RE, _OPENCODE_ALLOWED_READ_ALLOWS, _OPENCODE_CLEAN_ENV_FLAGS,
         _OPENCODE_PERMISSION_KEYS, _OPENCODE_PERMISSION_TOP_DENIES, _OPENCODE_READONLY_ENV_FLAGS,
         _OPENCODE_REQUIRED_READ_DENIES, _SAFE_CODEX_EFFORT_ARG_RE, _build_opencode_env_overlay,
@@ -76,12 +77,13 @@ try:
     )
     from runtime.l2_interop.peer_worktree import (
         _GIT_HASH_MAX_BYTES, _GIT_HIDDEN_HASH_MAX_BYTES, _GIT_IGNORED_EXACT_MAX_BYTES, _GitHeadState,
-        _GitIndexEntries, _GitSnapshot, _capture_dirty_file_backups, _cleanup_empty_ancestors, _directory_baseline,
-        _diff_git_ignored, _find_out_of_scope_files, _git_head_state, _git_ignored_entries, _git_index_entries,
-        _git_paths_changed_since_head, _git_refs_map, _git_worktree_snapshot, _index_identity,
-        _is_excluded_receipt_relpath, _is_gitignore_relpath, _local_state_receipt_dir,
-        _normalize_allow_write_globs, _normalize_git_relpath, _prune_receipt_dir, _receipt_dir,
-        _resolve_git_root, _rollback_changed_files, _same_nt_file,
+        _GitIndexEntries, _GitSnapshot, _IgnoredBaseline, _build_own_receipt_exclusions,
+        _capture_dirty_file_backups, _capture_ignored_baseline, _cleanup_empty_ancestors, _directory_baseline,
+        _diff_git_ignored, _exec_verify_subprocess, _find_modified_ignored_files, _find_out_of_scope_files,
+        _git_head_state, _git_ignored_entries, _git_index_entries, _git_paths_changed_since_head, _git_refs_map,
+        _git_worktree_snapshot, _index_identity, _is_excluded_receipt_relpath, _is_gitignore_relpath,
+        _local_state_receipt_dir, _normalize_allow_write_globs, _normalize_git_relpath, _prune_receipt_dir,
+        _receipt_dir, _resolve_git_root, _rollback_changed_files, _same_nt_file,
     )
 except ModuleNotFoundError as _exc:
     if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
@@ -95,7 +97,8 @@ except ModuleNotFoundError as _exc:
     import select_card
     import slice_budget
     from peer_overlays import (
-        _CMD_META_RE, _DSH_SKILL_PLUGINS, _FORBIDDEN_YAML_BREAK_CHARS, _NPM_SHIM_ALLOWED_SET_RE,
+        _CMD_META_RE, _DSH_CLEAN_ISOLATION_PLUGINS, _DSH_SKILL_PLUGINS, _DSH_SUBAGENT_PLUGINS,
+        _FORBIDDEN_YAML_BREAK_CHARS, _NPM_SHIM_ALLOWED_SET_RE,
         _NPM_SHIM_SCRIPT_RE, _NPM_SHIM_SET_LINE_RE, _OPENCODE_ALLOWED_READ_ALLOWS, _OPENCODE_CLEAN_ENV_FLAGS,
         _OPENCODE_PERMISSION_KEYS, _OPENCODE_PERMISSION_TOP_DENIES, _OPENCODE_READONLY_ENV_FLAGS,
         _OPENCODE_REQUIRED_READ_DENIES, _SAFE_CODEX_EFFORT_ARG_RE, _build_opencode_env_overlay,
@@ -125,12 +128,13 @@ except ModuleNotFoundError as _exc:
     )
     from peer_worktree import (
         _GIT_HASH_MAX_BYTES, _GIT_HIDDEN_HASH_MAX_BYTES, _GIT_IGNORED_EXACT_MAX_BYTES, _GitHeadState,
-        _GitIndexEntries, _GitSnapshot, _capture_dirty_file_backups, _cleanup_empty_ancestors, _directory_baseline,
-        _diff_git_ignored, _find_out_of_scope_files, _git_head_state, _git_ignored_entries, _git_index_entries,
-        _git_paths_changed_since_head, _git_refs_map, _git_worktree_snapshot, _index_identity,
-        _is_excluded_receipt_relpath, _is_gitignore_relpath, _local_state_receipt_dir,
-        _normalize_allow_write_globs, _normalize_git_relpath, _prune_receipt_dir, _receipt_dir,
-        _resolve_git_root, _rollback_changed_files, _same_nt_file,
+        _GitIndexEntries, _GitSnapshot, _IgnoredBaseline, _build_own_receipt_exclusions,
+        _capture_dirty_file_backups, _capture_ignored_baseline, _cleanup_empty_ancestors, _directory_baseline,
+        _diff_git_ignored, _exec_verify_subprocess, _find_modified_ignored_files, _find_out_of_scope_files,
+        _git_head_state, _git_ignored_entries, _git_index_entries, _git_paths_changed_since_head, _git_refs_map,
+        _git_worktree_snapshot, _index_identity, _is_excluded_receipt_relpath, _is_gitignore_relpath,
+        _local_state_receipt_dir, _normalize_allow_write_globs, _normalize_git_relpath, _prune_receipt_dir,
+        _receipt_dir, _resolve_git_root, _rollback_changed_files, _same_nt_file,
     )
 
 core.ensure_utf8_stdio()
@@ -445,56 +449,16 @@ def _sanitize_opencode_overlay_for_display(overlay: dict[str, Any] | None) -> di
 
 
 def _run_verify_command(
-    verify_cmd: str,
-    *,
-    cwd: Path,
-    env: dict[str, str],
-    timeout: float,
+    verify_cmd: str, *, cwd: Path, env: dict[str, str], timeout: float,
 ) -> tuple[int, str]:
-    """在工作目录执行完工确定性自检命令，有界采集输出并做隐私脱敏，超时或中断时级联回收进程树。"""
-    vproc: subprocess.Popen[str] | None = None
+    """在工作目录执行完工确定性自检命令，有界采集输出并脱敏，超时或中断时级联回收进程树且不阻塞于遗留孙进程。"""
     out_buf = _BoundedLineBuffer(_MAX_VERIFY_OUTPUT_BYTES)
-    reader: threading.Thread | None = None
-    try:
-        vproc = subprocess.Popen(
-            verify_cmd,
-            shell=True,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=(os.name != "nt"),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
-        )
-        _attach_win_job(vproc)
-
-        def _drain() -> None:
-            assert vproc is not None and vproc.stdout is not None
-            for ln in vproc.stdout:
-                out_buf.append(ln)
-
-        reader = threading.Thread(target=_drain, daemon=True)
-        reader.start()
-        rc = vproc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if vproc is not None:
-            _kill_and_reap(vproc)
-        rc = 124
-        out_buf.append("verify_cmd timed out\n")
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        if vproc is not None and vproc.poll() is None:
-            _kill_and_reap(vproc)
-        rc = 1
-        out_buf.append(f"{type(exc).__name__}: {exc}\n")
-    finally:
-        _close_process_io(vproc, reader)
+    rc = _exec_verify_subprocess(
+        verify_cmd, cwd=cwd, env=env, timeout=timeout, out_buf=out_buf,
+        attach_job=_attach_win_job, close_job=lambda p: _close_win_job(p, terminate=True), kill_tree=_kill_and_reap,
+    )
     non_empty = [ln.strip() for ln in out_buf.lines if ln.strip()]
-    joined = " | ".join(non_empty[-6:]) if non_empty else ""
-    return rc, _redact_diagnostic_text(joined, max_chars=240)
+    return rc, _redact_diagnostic_text(" | ".join(non_empty[-6:]) if non_empty else "", max_chars=240)
 
 
 def _write_exclusive_json(target: Path, payload: dict[str, Any]) -> None:
@@ -533,9 +497,13 @@ def _write_exclusive_json(target: Path, payload: dict[str, Any]) -> None:
                 os.link(fs_tmp, fs_target)
                 linked = True
             except OSError as exc:
-                if isinstance(exc, FileExistsError) or exc.errno == errno.EEXIST:
-                    raise
-                if os.path.lexists(fs_target):
+                if isinstance(exc, FileExistsError) or exc.errno == errno.EEXIST or os.path.lexists(fs_target):
+                    raise FileExistsError(errno.EEXIST, "目标文件已存在", str(clean_target)) from exc
+                try:
+                    os.lstat(fs_target)
+                except FileNotFoundError:
+                    pass
+                else:
                     raise FileExistsError(errno.EEXIST, "目标文件已存在", str(clean_target)) from exc
             if linked:
                 deferred_sig: BaseException | None = None
@@ -550,24 +518,7 @@ def _write_exclusive_json(target: Path, payload: dict[str, Any]) -> None:
                 if deferred_sig is not None:
                     raise deferred_sig
             else:
-                with contextlib.suppress(OSError):
-                    fs_tmp.unlink(missing_ok=True)
-                t_fd = os.open(fs_target, flags, mode)
-                t_fp = None
-                try:
-                    t_fp = os.fdopen(t_fd, "wb")
-                    try:
-                        t_fp.write(raw)
-                        t_fp.flush()
-                    finally:
-                        t_fp.close()
-                except BaseException:
-                    if t_fp is None:
-                        with contextlib.suppress(OSError):
-                            os.close(t_fd)
-                    with contextlib.suppress(OSError):
-                        fs_target.unlink(missing_ok=True)
-                    raise
+                os.replace(fs_tmp, fs_target)
     finally:
         fin_deferred: BaseException | None = None
         for _ in range(3):
@@ -745,6 +696,7 @@ def run_peer(
         cc_snapshot=cc_snap,
         agy_auth=auth_info if canon == "agy" else None,
         opencode_auth=auth_info if canon == "opencode" else None,
+        binary_path=exe if cli_installed else "",
     )
     opencode_provider = ""
     opencode_provider_ready = True
@@ -782,16 +734,24 @@ def run_peer(
         else []
     )
 
-    model_info = {
+    headed_no_model_inject = (not eff_headless) and canon in ("claude", "dsh")
+    effective_model_label = "" if headed_no_model_inject else resolved_model
+    model_info: dict[str, Any] = {
         "requested_model": model or None,
         "requested_effort": effort or None,
-        "actual_model": resolved_model,
-        "effort": resolved_effort or None,
-        "model_source": model_source,
+        "actual_model": effective_model_label,
+        "effort": None if headed_no_model_inject else (resolved_effort or None),
+        "model_source": "interactive_client_ui" if headed_no_model_inject else model_source,
         "confirmed_model": None,
         "confirmed_effort": None,
         "confirmation_status": "unconfirmed_by_stream",
     }
+    if not eff_headless:
+        model_info["model_args_injected"] = not headed_no_model_inject
+        if headed_no_model_inject:
+            model_info["interactive_model_note"] = (
+                f"{canon} 前台交互模式不注入无头 --model/--effort 参数，沿用客户端界面当前配置"
+            )
     cmd = build_command(
         canon,
         prompt if not eff_headless else "",
@@ -806,14 +766,6 @@ def run_peer(
         dsh_auth=effective_dsh_auth,
     )
 
-    eff_net_window = (
-        int(context_window_override)
-        if (type(context_window_override) is int and context_window_override > 0)
-        else catalog.resolve_effective_net_window(
-            canon, resolved_model, ignore_user_config=(canon == "codex" and eff_headless and not eff_skills),
-        )
-    )
-
     if _PROMPT_AT_WILDCARD_RE.search(prompt):
         return _reject_early(
             4,
@@ -821,6 +773,37 @@ def run_peer(
             "禁止在派单指令中使用目录或文件通配符注入，请显式列举目标文件白名单",
             model_info,
         )
+    exp_cwd = _expand_workdir(cwd)
+    ignore_uc = canon == "codex" and eff_headless and not eff_skills
+    has_win_ov = type(context_window_override) is int and context_window_override > 0
+    probe_codex_win = not has_win_ov and canon == "codex" and cli_installed
+    if probe_codex_win:
+        try:
+            probe_codex_win = _eval_slice_budget_check(
+                prompt,
+                effective_net_window_tokens=sys.maxsize,
+                audit_mode=bool(audit_mode),
+                fanout=int(fanout),
+                slice_files=slice_files,
+                cwd=exp_cwd,
+            )["within_budget"]
+        except (OSError, ValueError) as exc:
+            return _reject_early(2, "invalid_arguments", str(exc), model_info)
+
+    eff_net_window = (
+        int(context_window_override)
+        if has_win_ov
+        else catalog.resolve_effective_net_window(
+            canon,
+            resolved_model,
+            ignore_user_config=ignore_uc,
+            probe_live_cli=probe_codex_win,
+            binary_path=exe if probe_codex_win else "",
+            probe_timeout=(2.0 if float(timeout) <= 0 else min(2.0, max(0.2, float(timeout) * 0.5))),
+            opencode_auth=(auth_info if canon == "opencode" else None),
+            cc_snapshot=(cc_snap if canon == "claude" else None),
+        )
+    )
     try:
         budget_check = _eval_slice_budget_check(
             prompt,
@@ -828,7 +811,7 @@ def run_peer(
             audit_mode=bool(audit_mode),
             fanout=int(fanout),
             slice_files=slice_files,
-            cwd=_expand_workdir(cwd),
+            cwd=exp_cwd,
         )
     except (OSError, ValueError) as exc:
         return _reject_early(2, "invalid_arguments", str(exc), model_info)
@@ -843,13 +826,21 @@ def run_peer(
             {**model_info, "slice_budget": budget_check},
         )
 
+    if canon == "opencode" and eff_headless and eff_readonly and guard_issues:
+        return _reject_early(
+            2,
+            "readonly_config_unverified",
+            "无法确认只读代理权限或外部工具停用配置，任务未启动",
+            {"readonly_config_issues": guard_issues, **({"dry_run": True} if dry_run else {}), **model_info},
+        )
+
     if dry_run:
         dry_res: dict[str, Any] = {
             "ok": True,
             "dry_run": True,
             "client": canon,
             "target": canon,
-            "model": resolved_model,
+            "model": effective_model_label,
             "cli_installed": cli_installed,
             "cli_version": cli_ver,
             "preset": preset,
@@ -857,7 +848,7 @@ def run_peer(
             "readonly": eff_readonly,
             "skills": eff_skills,
             **model_info,
-            "effort": resolved_effort,
+            "effort": "" if headed_no_model_inject else resolved_effort,
             "effective_net_window_tokens": eff_net_window,
             "auth_ready": auth_info["ready"] if canon != "opencode" else opencode_provider_ready,
             "auth_hint": auth_info["hint"],
@@ -898,13 +889,6 @@ def run_peer(
             f"OpenCode 供应商 {prov_label} 凭据未就绪（{auth_info['hint']}）",
             {"provider": opencode_provider or None, **model_info},
         )
-    if canon == "opencode" and eff_headless and eff_readonly and guard_issues:
-        return _reject_early(
-            2,
-            "readonly_config_unverified",
-            "无法确认只读代理权限或外部工具停用配置，任务未启动",
-            {"readonly_config_issues": guard_issues, **model_info},
-        )
 
     if not eff_headless:
         _validate_batch_argv(cmd, allow_dry_placeholder=False)
@@ -915,7 +899,7 @@ def run_peer(
             "ok": True,
             "client": canon,
             "target": canon,
-            "model": resolved_model,
+            "model": effective_model_label,
             "preset": preset,
             "launched_interactive": True,
             "cmd": cmd,
@@ -943,17 +927,20 @@ def run_peer(
         if any(p is not None and p.resolve().is_relative_to(work_dir) for p in candidates):
             return _reject_early(2, "invalid_arguments", "只读任务的回执目录必须位于工作目录之外")
     rdir = _receipt_dir(work_dir, receipt_dir)
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(OSError):
         _prune_receipt_dir(rdir, shared=bool(receipt_dir))
-    stream_path = rdir / f"{ts}_{canon}_{rid}.stream.jsonl"
-    answer_path = rdir / f"{ts}_{canon}_{rid}.md"
-    running_json_path = rdir / f"{ts}_{canon}_{rid}.running.json"
-    json_path = rdir / f"{ts}_{canon}_{rid}.json"
+    own_stem = f"{ts}_{canon}_{rid}"
+    stream_path = rdir / f"{own_stem}.stream.jsonl"
+    answer_path = rdir / f"{own_stem}.md"
+    running_json_path = rdir / f"{own_stem}.running.json"
+    json_path = rdir / f"{own_stem}.json"
 
     env = dict(os.environ)
     env.update({"UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1", **oc_extra_env})
-    snap_before = _git_worktree_snapshot(work_dir)
     git_root = _resolve_git_root(work_dir)
+    own_rcpt_excl = _build_own_receipt_exclusions(git_root, rdir, own_stem)
+    snap_kw = {"excluded_untracked": own_rcpt_excl} if own_rcpt_excl else {}
+    snap_before = _git_worktree_snapshot(work_dir, **snap_kw)
     if ((allow_write_globs or isolated_candidate) and (snap_before is None or git_root is None)) or (
         eff_readonly and ((snap_before is None) != (git_root is None))
     ):
@@ -966,14 +953,18 @@ def run_peer(
     index_identity: bytes | None = None
     idx_entries_before: _GitIndexEntries | None = None
     ignored_before: frozenset[str] | None = None
+    ignored_baseline: _IgnoredBaseline | None = None
     directories_before = None
     pre_dirty_backups: dict[str, tuple[bytes, int] | None] | None = {}
     if git_root is not None and snap_before is not None and (eff_readonly or allow_write_globs or isolated_candidate):
         if isolated_candidate or allow_write_globs:
             directories_before = _directory_baseline(git_root)
-        ignored_before = _git_ignored_entries(git_root, git_work_rel)
+        ignored_before = _git_ignored_entries(git_root, git_work_rel, **snap_kw)
         if ignored_before is None:
             return _reject_early(2, "snapshot_unavailable", "无法核对初始 Git 忽略条目状态，任务未启动", model_info)
+        ignored_baseline = _capture_ignored_baseline(git_root, ignored_before)
+        if ignored_baseline is None:
+            return _reject_early(2, "snapshot_unavailable", "无法核对初始 Git 忽略条目签名，任务未启动", model_info)
         head_before = _git_head_state(git_root)
         index_identity = _index_identity(git_root)
         idx_entries_before = _git_index_entries(git_root, git_work_rel)
@@ -1010,13 +1001,18 @@ def run_peer(
             return "preserved_shared_dirty"
         assert git_root is not None and snap_before is not None and pre_dirty_backups is not None
         assert index_identity is not None and head_before is not None
+        rb_extra: dict[str, Any] = {}
+        if ignored_baseline:
+            rb_extra["ignored_baseline"] = ignored_baseline
+        if own_rcpt_excl:
+            rb_extra["excluded_untracked"] = own_rcpt_excl
         return _rollback_changed_files(
             work_dir, git_root, all_changes if isolated_candidate else oos_changes,
             snap_before, current, pre_dirty_backups, index_identity,
             directories_before=directories_before,
             expect_full_restore=isolated_candidate, all_changed_files=all_changes, work_rel=git_work_rel,
             ignored_before=ignored_before, ignored_current=ignored_current, head_before=head_before,
-            allow_write_globs=allow_write_globs, index_before=idx_entries_before,
+            allow_write_globs=allow_write_globs, index_before=idx_entries_before, **rb_extra,
         )
 
     start_t = time.monotonic()
@@ -1066,6 +1062,7 @@ def run_peer(
         if not (
             isinstance(obj, dict)
             and obj.get("status") == "completed"
+            and obj.get("receipt_id") == rid
             and type(obj.get("exit_code")) is int
             and obj["exit_code"] in core.PEER_EXIT_CODES
             and _receipt_contract_keys.issubset(obj.keys())
@@ -1097,7 +1094,7 @@ def run_peer(
             try:
                 if not os.path.lexists(core.win_fs_path(cand)):
                     continue
-                obj = json.loads(core.read_bounded_bytes(cand, 262_144).decode("utf-8"))
+                obj = json.loads(core.read_bounded_bytes(cand, 2 * 1024 * 1024).decode("utf-8"))
             except (OSError, ValueError, RecursionError):
                 continue
             if _is_valid_terminal_receipt_obj(obj):
@@ -1131,6 +1128,7 @@ def run_peer(
         fallback_body: dict[str, Any] = {
             **running_receipt,
             **model_info,
+            "receipt_file": None,
             "ok": False,
             "review_decision_explicit": token is not None,
             "changed_files": changed_files,
@@ -1215,7 +1213,7 @@ def run_peer(
                 "verify_cmd": display_verify_cmd,
                 "verify_exit_code": None,
                 "summary": f"[running | target={canon} | preset={preset}]",
-                "answer_file": str(answer_path),
+                "answer_file": None,
                 "stream_log": str(stream_path),
                 "receipt_file": str(json_path),
             }
@@ -1301,8 +1299,14 @@ def run_peer(
 
             def _feed_stdin() -> None:
                 assert proc is not None and proc.stdin is not None
+                payload = _prepare_stdin_payload(canon, prompt)
                 with contextlib.suppress(BrokenPipeError, OSError, ValueError):
-                    proc.stdin.write(_prepare_stdin_payload(canon, prompt))
+                    raw_in = getattr(proc.stdin, "buffer", None)
+                    if raw_in is not None:
+                        raw_in.write(core.sanitize_surrogates(payload).encode("utf-8"))
+                        raw_in.flush()
+                    else:
+                        proc.stdin.write(payload)
                     proc.stdin.close()
 
             err_thread = threading.Thread(target=_drain_stderr, daemon=True)
@@ -1495,7 +1499,7 @@ def run_peer(
                 error_detail = _redact_diagnostic_text(stderr_tail)
         stream_error_detail = error_detail
 
-        snap_mid = _git_worktree_snapshot(work_dir) if snap_before is not None else None
+        snap_mid = _git_worktree_snapshot(work_dir, **snap_kw) if snap_before is not None else None
         head_after = _git_head_state(git_root) if (git_root is not None and head_before is not None) else None
         idx_after = _index_identity(git_root) if (git_root is not None and head_before is not None) else None
         idx_entries_after = (
@@ -1504,10 +1508,13 @@ def run_peer(
             else None
         )
         ignored_mid = (
-            _git_ignored_entries(git_root, git_work_rel)
+            _git_ignored_entries(git_root, git_work_rel, **snap_kw)
             if (git_root is not None and ignored_before is not None)
             else None
         )
+        ig_modified_mid: list[str] | None = []
+        if eff_readonly and git_root is not None and ignored_baseline and ignored_mid is not None:
+            ig_modified_mid = _find_modified_ignored_files(git_root, ignored_baseline, ignored_mid)
         snap_check_failed = bool(
             (snap_before is not None and snap_mid is None)
             or (
@@ -1515,6 +1522,7 @@ def run_peer(
                 and (head_after is None or idx_after is None or idx_entries_after is None)
             )
             or (ignored_before is not None and ignored_mid is None)
+            or ig_modified_mid is None
         )
         idx_changed_paths = (
             {
@@ -1550,6 +1558,8 @@ def run_peer(
             ig_added_mid, ig_missing_mid = _diff_git_ignored(git_root, ignored_before, ignored_mid)
             _worktree_diff.update(ig_added_mid)
             _worktree_diff.update(ig_missing_mid)
+            if ig_modified_mid:
+                _worktree_diff.update(ig_modified_mid)
         if snap_before is not None and snap_mid is not None and not snap_check_failed:
             if head_before is not None and head_after is not None and (head_moved or index_moved):
                 _cand_changed, head_diff_failed = _merge_head_changed_paths(
@@ -1671,7 +1681,7 @@ def run_peer(
             finally:
                 # 自检中断也可能留下修改。异常继续向上传播，由终态回执保留原中断码。
                 if snap_before is not None:
-                    snap_post_verify = _git_worktree_snapshot(work_dir)
+                    snap_post_verify = _git_worktree_snapshot(work_dir, **snap_kw)
                     head_post = _git_head_state(git_root) if (git_root is not None and head_before is not None) else None
                     idx_post = _index_identity(git_root) if (git_root is not None and head_before is not None) else None
                     idx_entries_post = (
@@ -1680,7 +1690,7 @@ def run_peer(
                         else None
                     )
                     ignored_post = (
-                        _git_ignored_entries(git_root, git_work_rel)
+                        _git_ignored_entries(git_root, git_work_rel, **snap_kw)
                         if (git_root is not None and ignored_before is not None)
                         else None
                     )
@@ -1900,7 +1910,7 @@ def run_peer(
             core.atomic_write_text(answer_path, (final_text or "（目标端未返回可见正文）") + "\n", reject_hardlink=True)
             running_receipt["answer_file"] = str(answer_path)
         except (OSError, ValueError) as exc:
-            if exit_code == 0:
+            if exit_code in (0, 5):
                 exit_code = 1
                 error_code = "answer_write_failed"
             error_detail = f"{error_detail} 答复写入失败 ({type(exc).__name__})".strip()
@@ -1908,7 +1918,7 @@ def run_peer(
             redacted_head = _redact_diagnostic_text(final_text[:1024], max_chars=1024)
             body_summary = redacted_head[:300] + ("..." if (len(redacted_head) > 300 or len(final_text) > 1024) else "")
             if verify_fail_note:
-                summary_text = f"[{error_code} | cleanup={cleanup_status}] {verify_fail_note[:220]} | {body_summary[:160]}"
+                summary_text = f"[{error_code} | cleanup={cleanup_status}] {verify_fail_note[:220]} | {redacted_head[:160]}"
             elif error_code and error_code not in ("compaction_detected", "compaction_degraded"):
                 summary_text = f"[{error_code} | cleanup={cleanup_status}] {body_summary}"
             else:
@@ -2173,6 +2183,14 @@ def _read_peer_prompt(args: argparse.Namespace, headless: bool) -> str:
                 raw.extend(chunk)
                 if len(raw) > limit:
                     raise _PromptTooLarge
+            st_after = os.fstat(fd)
+            if (
+                not os.path.samestat(st_after, st)
+                or st_after.st_nlink != 1
+                or len(raw) != st.st_size
+                or st_after.st_size != len(raw)
+            ):
+                raise ValueError(f"输入文件读取期间被截短或发生变化: {path}")
         finally:
             os.close(fd)
         return raw.decode("utf-8")
@@ -2243,11 +2261,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"- {c}: {ver} | 认证:{auth} | 模型:{mnames}")
         return 0
     if not args.target:
-        print("请指定 --target <agy|codex|claude|dsh|opencode>，或使用 --card / --discover", file=sys.stderr)
+        print("请指定 --target <agy|codex|claude|dsh|opencode>，或使用 --card 或 --discover", file=sys.stderr)
         return 2
     eff_headless, _, _ = apply_preset(args.preset, headless=args.headless, readonly=args.readonly, skills=args.skills)
     try:
         prompt = _read_peer_prompt(args, eff_headless)
+    except (KeyboardInterrupt, _SignalInterrupt):
+        return 130
     except (OSError, ValueError) as exc:
         if isinstance(exc, _PromptTooLarge):
             rc, error, reason = 4, "slice_budget_exceeded", f"提示词超过 {_slice_byte_limit(args.audit)} 字节"
@@ -2261,7 +2281,21 @@ def main(argv: list[str] | None = None) -> int:
                         error, reason = "directory_wildcard_forbidden", "分片文件白名单不得含目录或通配符"
         else:
             rc, error, reason = 2, "invalid_arguments", str(exc)
-        failure = {"ok": False, "error": error, "error_code": error, "reason": reason, "exit_code": rc}
+        try:
+            canon_t = catalog.canonical_target(args.target)
+        except ValueError:
+            canon_t = str(args.target or "")
+        failure = _ensure_receipt_contract(
+            {"ok": False, "error": error, "reason": reason},
+            client=canon_t,
+            model=str(args.model or ""),
+            preset=str(args.preset or "review"),
+            status="rejected",
+            verdict="rejected_budget_exceeded" if rc == 4 else "rejected_preflight",
+            exit_code=rc,
+            process_exit_code=None,
+            error_code=error,
+        )
         print(json.dumps(failure, ensure_ascii=False))
         return rc
     code: int | None = None
@@ -2346,7 +2380,8 @@ def main(argv: list[str] | None = None) -> int:
                 tail += f" error={result['error_code']}"
             if result.get("verify_exit_code") is not None:
                 tail += f" verify_rc={result['verify_exit_code']}"
-            tail += f" receipt={result.get('receipt_file')}"
+            if result.get("receipt_file"):
+                tail += f" receipt={result['receipt_file']}"
             print(tail)
         return code
     except (KeyboardInterrupt, _SignalInterrupt) as exc:

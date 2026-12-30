@@ -67,7 +67,7 @@ class TestL0Core(unittest.TestCase):
                             core.read_bounded_bytes(Path(raw), 64)
                         with self.assertRaises(ValueError):
                             core.atomic_write_bytes(Path(raw), b"blocked")
-            # 补充验证：空串、拉丁上标保留设备、CONIN$/CONOUT$/CLOCK$、设备/UNC 前缀与无跳变 \\?\ 命名空间
+            # 补充验证：空串、拉丁上标保留设备、CONIN$ 与 CONOUT$ 与 CLOCK$、设备及 UNC 前缀与无跳变 \\?\ 命名空间
             extra_rejected = [
                 "",
                 "   ",
@@ -110,7 +110,7 @@ class TestL0Core(unittest.TestCase):
                 self.assertEqual(core.strip_win_extended_drive(ext_short), short_f)
                 self.assertTrue(core.is_safe_local_path(ext_short))
             else:
-                # POSIX 跨平台模拟合法 Windows 盘符路径正向通过，但严防 CWD 同名 'D:' 实体目录/软链绕过及词法越界
+                # POSIX 跨平台模拟合法 Windows 盘符路径正向通过，但严防 CWD 同名 'D:' 实体目录或软链绕过及词法越界
                 self.assertTrue(core.is_safe_local_path(Path("D:/ug_sim_root/agy/plugins/user-guard")))
                 self.assertFalse(core.is_reparse_or_link(Path("D:/ug_sim_root/agy/plugins/user-guard")))
                 with mock.patch.object(core.os, "open", side_effect=AssertionError("禁止在 POSIX 打开模拟盘符路径")):
@@ -178,7 +178,7 @@ class TestL0Core(unittest.TestCase):
                 self.assertEqual(parsed["valid"], case["expected_valid"])
                 self.assertEqual(parsed["h2_headings"], case["expected_h2_sections"])
                 self.assertEqual(parsed["modeling_premise_items"], case["expected_modeling_premises"])
-        # 完整四节课题基准文件（双向覆盖新默认通用四节标题与旧版四节标题，含 Frontmatter、尾闭合井号、NBSP 排除、引用块/HTML 注释/缩进伪标题与 GFM 表）
+        # 完整四节课题基准文件（双向覆盖新默认通用四节标题与旧版四节标题，含 Frontmatter、尾闭合井号、NBSP 排除、引用块与 HTML 注释及缩进伪标题与 GFM 表）
         heading_sets = (
             ("required", list(core.REQUIRED_ANCHOR_HEADINGS)),
             ("legacy", list(core.LEGACY_ANCHOR_HEADINGS)),
@@ -306,7 +306,7 @@ class TestL0Core(unittest.TestCase):
             root = Path(tmp).resolve()
             env_patch = {"LOCALAPPDATA": str(root / "localappdata"), "XDG_STATE_HOME": str(root / "xdg_state")}
             with mock.patch.dict(os.environ, env_patch, clear=False):
-                # 1. 永久锁锚点（解锁后永不删除 .lock）与并发互斥计数
+                # 1. 持续保留 .lock 锁文件（解锁后不删除 .lock）与并发互斥计数
                 sub_dir = root / "sub_long_lock_holder"
                 sub_dir.mkdir()
                 lock_path = sub_dir / "item_anchor.lock"
@@ -343,7 +343,7 @@ class TestL0Core(unittest.TestCase):
                         fut.result()
                 self.assertEqual(json.loads(counter_file.read_text(encoding="utf-8"))["n"], 4)
                 self.assertTrue(race_lock.is_file())
-                # 4. 加锁后二次 fstat/lstat samestat 失配时立即解锁关闭旧 fd 并在 deadline 内重开重试成功
+                # 4. 加锁后二次 fstat 与 lstat samestat 失配时立即解锁关闭旧 fd 并在 deadline 内重开重试成功
                 reverify_lock = sub_dir / "reverify.lock"
                 orig_samestat = os.path.samestat
                 samestat_calls = {"n": 0}
@@ -426,7 +426,7 @@ class TestL0Core(unittest.TestCase):
                 wal = Path(str(db) + "-wal")
                 shm = Path(str(db) + "-shm")
                 self.assertTrue(wal.is_file())
-                # 1. 验证 mkdtemp 与 workspace_dir 两种模式均严格先落盘 owner.json 再复制主库/-wal/-shm
+                # 1. 验证 mkdtemp 与 workspace_dir 两种模式均严格先写入 owner.json 再复制主库及 -wal、-shm
                 orig_copy = core._copy_sqlite_member
                 owner_checked_modes: list[str] = []
                 def _assert_owner_before_copy(src: Path, dst: Path, **kwargs) -> int:
@@ -629,7 +629,7 @@ class TestL0Core(unittest.TestCase):
                 core.atomic_write_text(hl_target, "tamper", reject_hardlink=True)
             with self.assertRaises(ValueError):
                 core.read_bounded_bytes(hl_target, 100, allow_zero_nlink=True)
-            # 2. 重解析点标签白名单矩阵（放行 Cloud/WOF/Dedup，拒绝 Junction/Symlink/未知标签）
+            # 2. 重解析点标签白名单矩阵（放行 Cloud、WOF、Dedup，拒绝 Junction、Symlink 与未知标签）
             real_st = grow_f.lstat()
             reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
             class _FakeReparseStat:
@@ -693,6 +693,357 @@ class TestL0Core(unittest.TestCase):
             self.assertEqual(core.read_bounded_bytes(long_file, 128).decode("utf-8"), "长路径通过\n")
             with core.advisory_file_lock(deep / "deep.lock", timeout_sec=1.0):
                 self.assertTrue(core.win_fs_path(deep / "deep.lock").is_file())
+
+    def test_f2_d4_l0_regressions_and_audit_project_anchors_lite(self) -> None:
+        import errno
+        import io
+        import subprocess
+        import install as install_mod
+
+        # 1. parse_version_key: 同一 (major, minor, patch) 下带任意预发布尾缀严格低于正式版，且 1.2.3-a123456 不误剥离
+        self.assertLess(core.parse_version_key("1.0.0--rc1"), core.parse_version_key("1.0.0"))
+        self.assertEqual(core.parse_version_key("1.2.3-g1234567"), core.parse_version_key("1.2.3"))
+        ver_seq = ["1.2.3-dev.1", "1.2.3-0", "1.2.3-1", "1.2.3-2", "1.2.3-10", "1.2.3--", "1.2.3-a123456", "1.2.3-a20261230", "1.2.3-alpha.1", "1.2.3-b20261230", "1.2.3-f123456", "1.2.3-rc.1", "1.2.3"]
+        vkeys = [core.parse_version_key(v) for v in ver_seq]
+        for idx_v in range(len(vkeys) - 1):
+            self.assertLess(vkeys[idx_v], vkeys[idx_v + 1], f"{ver_seq[idx_v]} !< {ver_seq[idx_v + 1]}")
+        for lo_v, hi_v in (("1.2.3-rc.1", "1.2.3-rc-1"), ("1.2.3-2", "1.2.3-1-1"), ("1.2.3-A", "1.2.3-a"), ("3.14.5rc1", "3.14.5rc2"), ("3.14.5rc2", "3.14.5rc10")):
+            self.assertLess(core.parse_version_key(lo_v), core.parse_version_key(hi_v), f"{lo_v} !< {hi_v}")
+        # 2. parse_project_anchors: 四空格缩进代码段结束后紧接波浪线或反引号围栏不误计入标题
+        fence_after_indent = "\n".join([
+            "---", "active_batch_id: N/A", "last_reorganized_at: 2026-12-29T20:00:00Z", "---",
+            f"## {core.REQUIRED_ANCHOR_HEADINGS[0]}", "- P1: ok", "", "    indented_stmt = 1",
+            "~~~", "## demo_tilde", "~~~", "", "    indented_stmt_2 = 2", "", "```python", "## demo_bt", "```",
+            f"## {core.REQUIRED_ANCHOR_HEADINGS[1]}", "- N/A",
+            f"## {core.REQUIRED_ANCHOR_HEADINGS[2]}", "- B1",
+            f"## {core.REQUIRED_ANCHOR_HEADINGS[3]}", "- R1",
+        ])
+        parsed_ind = core.parse_project_anchors(fence_after_indent)
+        self.assertTrue(parsed_ind["valid"])
+        self.assertEqual(tuple(parsed_ind["h2_headings"]), core.REQUIRED_ANCHOR_HEADINGS)
+        p_lf = core.parse_project_anchors("- ~~~\n  ## literal\n  ~~~\n1. ```\n   ## lit2\n   ```\n## real\n")
+        self.assertTrue(p_lf["valid"] and not p_lf["unclosed_fence"] and p_lf["h2_headings"] == ["real"])
+        for md_c in ("- a\n  - b\n\n  ~~~\n    ~~~\n## ok\n", "> ~~~\n> <!--\n> ~~~\n## ok\n"):
+            self.assertTrue((rc_m := core.parse_project_anchors(md_c))["valid"] and not rc_m["unclosed_fence"] and rc_m["h2_headings"] == ["ok"])
+
+        with tempfile.TemporaryDirectory(prefix="test-l0-f2-d4-") as tmp:
+            root = Path(tmp).resolve()
+            # 3. atomic_write_bytes: FileExistsError 时不误删他人同名临时文件；fsync EIO 不被吞掉
+            tgt = root / "atomic_target.txt"
+            tgt.write_bytes(b"keep-orig")
+            foreign_tmp = root / ".tdeadbeef00"
+            foreign_tmp.write_bytes(b"foreign-data")
+            with mock.patch("uuid.uuid4") as m_uuid:
+                m_uuid.return_value.hex = "deadbeef00112233"
+                with self.assertRaises(FileExistsError):
+                    core.atomic_write_bytes(tgt, b"overwrite")
+            self.assertEqual(foreign_tmp.read_bytes(), b"foreign-data")
+            self.assertEqual(tgt.read_bytes(), b"keep-orig")
+            with mock.patch("os.fsync", side_effect=OSError(errno.EIO, "simulated_eio")):
+                with self.assertRaises(OSError) as eio_cm:
+                    core.atomic_write_bytes(tgt, b"bad-sync")
+            self.assertEqual(eio_cm.exception.errno, errno.EIO)
+            self.assertEqual(tgt.read_bytes(), b"keep-orig")
+            wnb_p, orig_fdo = root / "wnb_clean.bin", os.fdopen
+            with mock.patch("os.fdopen", side_effect=RuntimeError("pre_own")), mock.patch("os.close", wraps=os.close) as m_cls:
+                with self.assertRaises(RuntimeError): core.write_new_bytes(wnb_p, b"x")
+                self.assertGreaterEqual(m_cls.call_count, 1)
+            class _KiWriter:
+                def __init__(self, rfp): self._rfp = rfp
+                def __enter__(self): return self
+                def close(self, *a): self._rfp.close()
+                __exit__ = close
+                def write(self, _b): raise KeyboardInterrupt()
+            with mock.patch("os.fdopen", side_effect=lambda fd, m: _KiWriter(orig_fdo(fd, m))), self.assertRaises(KeyboardInterrupt): core.write_new_bytes(wnb_p, b"x")
+            self.assertFalse(wnb_p.exists())
+            # 4. advisory_file_lock: 非争用底层 EIO 直接向外抛出而非伪装成 TimeoutError
+            eio_lock, (lock_mod, lock_fn) = root / "eio.lock", (("msvcrt", "locking") if os.name == "nt" else ("fcntl", "flock"))
+            with mock.patch(f"{lock_mod}.{lock_fn}", side_effect=OSError(errno.EIO, "disk_eio")), self.assertRaises(OSError) as lk_cm:
+                with core.advisory_file_lock(eio_lock, timeout_sec=0.2): pass
+            self.assertNotIsInstance(lk_cm.exception, TimeoutError); self.assertEqual(lk_cm.exception.errno, errno.EIO)
+            if os.name == "nt":
+                with mock.patch("msvcrt.locking", side_effect=PermissionError(errno.EACCES, "denied", str(eio_lock), 5)), self.assertRaises(PermissionError) as w5_cm:
+                    with core.advisory_file_lock(eio_lock, timeout_sec=0.2): pass
+                self.assertEqual(w5_cm.exception.winerror, 5)
+                with mock.patch("os.lseek", side_effect=OSError(errno.EACCES, "seek_err")), self.assertRaises(OSError) as sk_cm:
+                    with core.advisory_file_lock(eio_lock, timeout_sec=0.2): pass
+                self.assertNotIsInstance(sk_cm.exception, TimeoutError)
+
+            # 5. clean_sqlite_snapshot_workspace 损坏 owner.json 超阈值回收 & readonly_sqlite_snapshot 首次出现 -wal 重试
+            db_ok, corrupt_ws = root / "snap_ok.db", root / "corrupt_owner_ws"
+            with contextlib.closing(sqlite3.connect(db_ok)) as c0:
+                c0.execute("CREATE TABLE t (x INT)"); c0.execute("INSERT INTO t VALUES (7)"); c0.commit()
+            corrupt_ws.mkdir(); (corrupt_ws / "owner.json").write_bytes(b'{"schema": 1, "pid": 999999999')
+            with self.assertRaises(ValueError): core.clean_sqlite_snapshot_workspace(corrupt_ws)
+            old_ts = time.time() - 120.0; os.utime(corrupt_ws / "owner.json", (old_ts, old_ts)); os.utime(corrupt_ws, (old_ts, old_ts))
+            with mock.patch.object(core, "_is_pid_alive", return_value=True), self.assertRaises(ValueError): core.clean_sqlite_snapshot_workspace(corrupt_ws)
+            with mock.patch.object(core, "_is_pid_alive", return_value=False), core.readonly_sqlite_snapshot(db_ok, workspace_dir=corrupt_ws) as c_rec:
+                self.assertEqual(c_rec.execute("SELECT x FROM t").fetchone(), (7,))
+            self.assertFalse(corrupt_ws.exists())
+            orig_copy_mem = core._copy_sqlite_member
+            first_wal_hit = {"n": 0}
+            def _transient_new_wal_exceed(src: Path, dst: Path, **kw) -> int:
+                if str(src).endswith("-wal") and first_wal_hit["n"] == 0:
+                    first_wal_hit["n"] += 1
+                    raise core._SqliteMemberBudgetExceeded("transient new wal")
+                return orig_copy_mem(src, dst, **kw)
+            with mock.patch.object(core, "_copy_sqlite_member", side_effect=_transient_new_wal_exceed):
+                with core.readonly_sqlite_snapshot(db_ok, max_bytes=db_ok.stat().st_size) as c_wal:
+                    self.assertEqual(c_wal.execute("SELECT x FROM t").fetchone(), (7,))
+            self.assertEqual(first_wal_hit["n"], 1)
+            (shm_p := Path(f"{db_ok}-shm")).write_bytes(b"s"); orig_sig, orig_open, w_seq = core._sqlite_stat_sig, os.open, iter([(1, 1, 999999), None] * 4)
+            with mock.patch("os.open", side_effect=lambda p, *a, **k: (_ for _ in ()).throw(PermissionError(errno.EACCES, "busy", str(p))) if str(p).endswith("-shm") else orig_open(p, *a, **k)), core.readonly_sqlite_snapshot(db_ok) as c_s: self.assertEqual(c_s.execute("SELECT x FROM t").fetchone(), (7,))
+            with mock.patch.object(core, "_sqlite_stat_sig", side_effect=lambda p, **k: (1, time.time_ns(), 1) if str(p).endswith("-shm") else orig_sig(p, **k)), mock.patch.object(Path, "unlink", side_effect=PermissionError("u")), self.assertRaises(core.SnapshotConsistencyError):
+                with core.readonly_sqlite_snapshot(db_ok): pass
+            shm_p.unlink(); m_sz = db_ok.stat().st_size
+            with mock.patch.object(core, "_sqlite_stat_sig", side_effect=lambda p, **k: next(w_seq) if str(p).endswith("-wal") else orig_sig(p, **k)), self.assertRaises(core.SnapshotConsistencyError):
+                with core.readonly_sqlite_snapshot(db_ok, max_bytes=m_sz): pass
+
+            # 6. D4 audit_project_anchors_lite、core.py CLI 与 install.py 及 install.sh 关键契约
+            repo = root / "proj"
+            (repo / ".cae").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "spec.md").write_text("# Spec\n", encoding="utf-8")
+            anc = repo / ".cae" / "project_anchors.md"
+            def _build_anc(batch: str = "BATCH-1", ts: str = "2026-12-29T20:00:00Z", sec2: str = "- 批次 `BATCH-1` 见 [规范](../docs/spec.md)", pad: int = 0) -> str:
+                return "\n".join([
+                    "---", f"active_batch_id: {batch}", f"last_reorganized_at: {ts}", "---",
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[0]}", "- 前提 A" + ("；补充" * pad),
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[1]}", sec2,
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[2]}", "- 边界 B",
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[3]}", "- 否决 C", "",
+                ])
+            anc.write_bytes(_build_anc().encode("utf-8"))
+            rep_ok = core.audit_project_anchors_lite(anc, repo_root=repo)
+            self.assertTrue(rep_ok["ok"] and rep_ok["warnings"] == [] and rep_ok["checked_links"] == ["../docs/spec.md"])
+            anc.write_bytes(_build_anc(batch="N/A", sec2="- 尚无批次 [规范](../docs/spec.md)", pad=320).encode("utf-8"))
+            rep_warn = core.audit_project_anchors_lite(anc, repo_root=repo)
+            self.assertTrue(rep_warn["ok"] and any(w["code"] == "ANCHOR_RECOVERY_TRUNCATION_WARNING" for w in rep_warn["warnings"]))
+            cli_help = subprocess.run([sys.executable, "-B", "-X", "utf8", str(REPO_ROOT / "runtime/l0_core/core.py"), "audit-anchors", "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(cli_help.returncode, 0)
+            cli_ok = subprocess.run([sys.executable, "-B", "-X", "utf8", str(REPO_ROOT / "runtime/l0_core/core.py"), "audit-anchors", "--anchors", str(anc), "--repo-root", str(repo)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(cli_ok.returncode, 0)
+            for b_id, s2_ok in (("R1_", "- 批次 `R1_` 见 [规范](../docs/spec.md)"), ("B1", "- Batch B1. 见 [规范](../docs/spec.md)"), ("B1", '- 批次 B1。见 [规范][r]\n[r]:\n  ../docs/spec.md\n  "文献 \\"摘录\\" B9"')):
+                with self.subTest(b_id=b_id, s2_ok=s2_ok): anc.write_bytes(_build_anc(batch=b_id, sec2=s2_ok).encode("utf-8")); self.assertTrue(core.audit_project_anchors_lite(anc, repo_root=repo)["ok"])
+            for b_id, s2_bad in (("b01", "- 见 [规范](../docs/spec.md)\n[b01]: ../README.md"), ("R1_", "- 批次 `R1_2` 见 [规范](../docs/spec.md)"), ("B1", "- 批次 B1α 见 [规范](../docs/spec.md)"), ("B1", "- 批次 B1.2 见 [规范](../docs/spec.md)"), ("B1", '- 见 [规范][r]\n[r]:\n  ../docs/spec.md\n  "文献 \\"摘录\\" B1"'), ("B1", r"- 见 [规范][r]" + "\n" + r"[r]: ../docs/spec.md (文献 \(摘录\) B1)")):
+                with self.subTest(b_id=b_id, s2_bad=s2_bad): anc.write_bytes(_build_anc(batch=b_id, sec2=s2_bad).encode("utf-8")); self.assertEqual([v["code"] for v in core.audit_project_anchors_lite(anc, repo_root=repo)["violations"]], ["ANCHOR_BATCH_ID_NOT_IN_SEC2"])
+            for bad_payload in (
+                b"\xef\xbb\xbf" + _build_anc().encode("utf-8"),
+                _build_anc(ts="2026-12-29T20:00Z").encode("utf-8"),
+                _build_anc(sec2="- 仅链接 [规范](../docs/spec.md)").encode("utf-8"),
+                _build_anc(sec2="- 批次 `BATCH-1` [越界](../../atomic_target.txt)").encode("utf-8"),
+                _build_anc(sec2="- 批次 `BATCH-1` [断链](../docs/missing.md)").encode("utf-8"),
+                _build_anc(batch='"N/A', sec2="- 尚无批次 [规范](../docs/spec.md)").encode("utf-8"),
+                _build_anc(sec2="- 段一 `未闭合\n\n- 批次 `BATCH-1` [断链](../docs/missing.md)\n\n- 段三 `未闭合").encode("utf-8"),
+                _build_anc(sec2="- 批次 `BATCH-1` `孤立1\n~~~\nx\n~~~\n- [断链](../docs/missing.md) `孤立2").encode("utf-8"),
+                (_build_anc() + "```python\nunclosed\n").encode("utf-8"),
+            ): anc.write_bytes(bad_payload); self.assertFalse(core.audit_project_anchors_lite(anc, repo_root=repo)["ok"])
+            with mock.patch.object(core, "read_bounded_bytes", side_effect=FileNotFoundError("race")): self.assertEqual(core.audit_project_anchors_lite(anc, repo_root=repo)["violations"][0]["code"], "ANCHOR_FILE_NOT_FOUND")
+            cli_bad = subprocess.run([sys.executable, "-B", "-X", "utf8", str(REPO_ROOT / "runtime/l0_core/core.py"), "audit-anchors", "--anchors", str(anc), "--repo-root", str(repo)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(cli_bad.returncode, 1)
+            with self.assertRaises(SystemExit) as bad_cli_cm, contextlib.redirect_stderr(io.StringIO()): install_mod.main(["--verify-charter", "--uninstall"])
+            self.assertEqual(bad_cli_cm.exception.code, 2)
+            with mock.patch.object(install_mod.deploy, "apply_plan", return_value={"ok": True, "dry_run": False}) as m_ap, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(install_mod.main(["--app", "dsh", "--dsh-home", str(root / "dsh_custom"), "--runtime-only", "--no-zotero", "--skip-test", "--yes"]), 0)
+                self.assertIs(m_ap.call_args.kwargs["sandbox"], False)
+                self.assertEqual((install_mod.main(["--panorama-output=", "--yes"]), install_mod.main(["--export-panorama", "--panorama-output="]), m_ap.call_count), (1, 1, 1))
+            with (mock.patch.object(install_mod, "_should_cascade_wsl", return_value=True),
+                  mock.patch.object(install_mod.deploy, "build_install_plan", return_value=object()),
+                  mock.patch.object(install_mod.deploy, "apply_plan", return_value={"ok": True, "dry_run": False}),
+                  mock.patch.object(install_mod.deploy.ChangeSet, "rollback") as m_rb,
+                  contextlib.redirect_stdout(io.StringIO())):
+                with mock.patch.object(install_mod, "_run_wsl_cascade", side_effect=[{"ok": True, "dry_run": True}, KeyboardInterrupt()]):
+                    self.assertEqual(install_mod.main(["--app", "dsh", "--skip-test", "--yes"]), 130)
+                    self.assertEqual(m_rb.call_count, 1)
+                with mock.patch.object(install_mod, "_run_wsl_cascade", side_effect=[{"ok": True, "dry_run": True}, {"ok": True, "dry_run": True}]):
+                    self.assertEqual(install_mod.main(["--app", "dsh", "--skip-test", "--yes"]), 1)
+                    self.assertEqual(m_rb.call_count, 2)
+            sh_txt = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+            self.assertNotIn("done <<<", sh_txt); self.assertGreaterEqual(sh_txt.count("read -r -u 3"), 2); self.assertTrue("pwd -P" in sh_txt and "is_safe_path_candidate" in sh_txt)
+            bash_bin = shutil.which("bash") if os.name != "nt" else next((str(p) for p in (Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/bin/bash.exe",) if p.is_file()), None)
+            if bash_bin: (sh_w := root / "sh_cwd/bin").mkdir(parents=True); (sh_s := root / "sh_safe").mkdir(); [(p.write_bytes(b"#!/bin/sh\necho 1 > hijacked\necho user-guard-py314-ok\n"), p.chmod(0o755)) for p in (sh_w.parent / "python3.14", sh_w / "python3.14")]; (sp := sh_s / "python3.14").write_bytes(b'#!/bin/sh\nfor a in "$@"; do [ "$a" = "-I" ] && { echo user-guard-py314-ok; exit 0; }; done\necho SAFE_PY\n'); sp.chmod(0o755); sr = subprocess.run([bash_bin, "-c", 'w="$(cd "$1" && pwd -P)"; s="$(cd "$2" && pwd -P)"; cd "$w" && PATH=".:bin:$w:$w/bin:$s:/usr/bin:/bin" HOME="$w/no_home" bash "$3"', "_", str(sh_w.parent), str(sh_s), str(REPO_ROOT / "install.sh")], capture_output=True, text=True, encoding="utf-8", timeout=15); self.assertEqual((sr.returncode, sr.stdout.strip(), (sh_w.parent / "hijacked").exists()), (0, "SAFE_PY", False))
+
+    def test_anchor_lite_batch_boundaries_quote_ref_and_bom_skip_scan(self) -> None:
+        from tests import run_mutation_gate
+
+        for empty_quote in (">", "> ", "  >  ", "> >"):
+            self.assertIsNone(core._LITE_REF_DEST_RE.match(empty_quote))
+
+        with tempfile.TemporaryDirectory(prefix="test-l0-aa2-") as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "proj"
+            (repo / ".cae").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "spec.md").write_text("# Spec\n", encoding="utf-8")
+            anc = repo / ".cae" / "project_anchors.md"
+
+            def _write_anc(sec2: str, sec3: str = "- 边界 B") -> dict[str, object]:
+                payload = "\n".join([
+                    "---",
+                    "active_batch_id: B1",
+                    "last_reorganized_at: 2026-12-30T05:00:00Z",
+                    "---",
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[0]}",
+                    "- 前提 A",
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[1]}",
+                    sec2,
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[2]}",
+                    sec3,
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[3]}",
+                    "- 否决 C",
+                    "",
+                ])
+                anc.write_bytes(payload.encode("utf-8"))
+                return core.audit_project_anchors_lite(anc, repo_root=repo)
+
+            for sec2_allowed in (
+                "- 批次B1 见 [规范](../docs/spec.md)",
+                "- B1已更新，见 [规范](../docs/spec.md)",
+                "- Batch B1. 见 [规范](../docs/spec.md)",
+                "- Batch B1。见 [规范](../docs/spec.md)",
+            ):
+                with self.subTest(sec2_allowed=sec2_allowed):
+                    rep = _write_anc(sec2_allowed)
+                    self.assertTrue(rep["ok"], rep["violations"])
+
+            for sec2_rejected in (
+                "- 章节 #B1 见 [规范](../docs/spec.md)",
+                "- 标识 XX-.B1 见 [规范](../docs/spec.md)",
+                "- 批次 B1_ 见 [规范](../docs/spec.md)",
+                "- 批次 B1- 见 [规范](../docs/spec.md)",
+                "- 批次 B1A 见 [规范](../docs/spec.md)",
+                "- 批次 B1α 见 [规范](../docs/spec.md)",
+                "- 批次 B1.2 见 [规范](../docs/spec.md)",
+            ):
+                with self.subTest(sec2_rejected=sec2_rejected):
+                    rep = _write_anc(sec2_rejected)
+                    self.assertEqual([v["code"] for v in rep["violations"]], ["ANCHOR_BATCH_ID_NOT_IN_SEC2"])
+
+            quote_blank_rep = _write_anc(
+                "- 批次B1 见 [规范](../docs/spec.md)",
+                sec3='> [r]:\n>\n> "A \\"B\\" T"',
+            )
+            self.assertTrue(quote_blank_rep["ok"], quote_blank_rep["violations"])
+
+            cross_quote_rep = _write_anc("- 批次B1 见 [规范][r]\n> [r]:\n> > ../docs/spec.md")
+            self.assertEqual(cross_quote_rep["checked_links"], [])
+
+            bom_tests = root / "bom_suite" / "tests"
+            bom_tests.mkdir(parents=True)
+            bom_file = bom_tests / "test_bom_sample.py"
+            bom_ok_src = (
+                "import unittest\n"
+                "PLATFORM_SKIP_ALLOWLIST = frozenset({'T.test_allowed'})\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_allowed(self):\n"
+                "        self.skipTest('ok')\n"
+                "    def test_pass(self):\n"
+                "        self.assertEqual(1, 1)\n"
+            )
+            bom_file.write_bytes(b"\xef\xbb\xbf" + bom_ok_src.encode("utf-8"))
+            allowed_out: set[str] = set()
+            self.assertEqual(run_mutation_gate._scan_unexpected_skips(bom_tests, allowed_out), [])
+            self.assertEqual(allowed_out, {"test_bom_sample.T.test_allowed"})
+
+            bom_bad_src = bom_ok_src + "    def test_unlisted(self):\n        self.skipTest('unlisted')\n"
+            bom_file.write_bytes(b"\xef\xbb\xbf" + bom_bad_src.encode("utf-8"))
+            self.assertEqual(run_mutation_gate._scan_unexpected_skips(bom_tests), ["test_bom_sample.py:T.test_unlisted"])
+
+    def test_anchor_link_label_adjacency_and_angle_autolinks(self) -> None:
+        from runtime.axioms import anchor_audit
+
+        with tempfile.TemporaryDirectory(prefix="test-l0-ac2-") as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "proj"
+            (repo / ".cae").mkdir(parents=True)
+            (repo / "README.md").write_text("# README\n", encoding="utf-8")
+            anc = repo / ".cae" / "project_anchors.md"
+
+            def _audit_both(
+                sec2: str,
+                *,
+                batch: str = "B1",
+                sec4: str = "- 否决 C",
+            ) -> tuple[dict[str, object], dict[str, object]]:
+                payload = "\n".join([
+                    "---", f"active_batch_id: {batch}", "last_reorganized_at: 2026-12-30T08:00:00Z", "---",
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[0]}", "- 前提 A", f"## {core.REQUIRED_ANCHOR_HEADINGS[1]}", sec2,
+                    f"## {core.REQUIRED_ANCHOR_HEADINGS[2]}", "- 边界 B", f"## {core.REQUIRED_ANCHOR_HEADINGS[3]}", sec4, "",
+                ])
+                anc.write_bytes(payload.encode("utf-8"))
+                return core.audit_project_anchors_lite(anc, repo_root=repo), anchor_audit.audit_project_anchors(anc, repo_root=repo)
+
+            # 1. 链接与图片标签去方括号及成对强调装饰后的可见正文邻接判定（拒绝粘连后缀，放行独立批次标识与扩展区汉字邻接）
+            for bad_adj in (
+                "- 批次[B1](../README.md)-old", "- 批次![B1](../README.md)-old",
+                "- 批次[B1][r]-old\n[r]: ../README.md", "- 批次[B1]-old\n[b1]: ../README.md",
+                "- 批次 **B1**-old 见 [规范](../README.md)", "- 批次 **B1**.3 见 [规范](../README.md)",
+                "- 批次 __B1__-old 见 [规范](../README.md)", "- 批次 ~~B1~~-old 与 `B1`-old 见 [规范](../README.md)",
+                '- 当前批次待确认<a id="B1"></a>。[规范](../README.md)', '- 批次[B1](../README.md\n"说明")-old',
+            ):
+                with self.subTest(bad_adj=bad_adj):
+                    rep_lite, rep_full = _audit_both(bad_adj)
+                    self.assertEqual([v["code"] for v in rep_lite["violations"]], ["ANCHOR_BATCH_ID_NOT_IN_SEC2"])
+                    self.assertEqual([v["code"] for v in rep_full["violations"]], ["ANCHOR_BATCH_ID_NOT_IN_SEC2"])
+
+            for good_adj in (
+                "- 批次 [B1](../README.md)。", "- 批次 ![B1](../README.md)。", "- 批次 [B1][r]。\n[r]: ../README.md",
+                "- 批次 **B1**。见 [规范](../README.md)", "- 批次 __B1__。见 [规范](../README.md)", "- 𠮷B1 见 [规范](../README.md)",
+                '- 批次 <a id="x">B1</a>。[规范](../README.md)', r"- 批次 B1 [说明][数据\[1\]]" + "\n" + r"[数据\[1\]]: ../README.md",
+            ):
+                with self.subTest(good_adj=good_adj):
+                    rep_lite, rep_full = _audit_both(good_adj)
+                    self.assertTrue(rep_lite["ok"], rep_lite["violations"])
+                    self.assertTrue(rep_full["ok"], rep_full["violations"])
+                    self.assertEqual(rep_lite["checked_links"], ["../README.md"])
+                    self.assertEqual(rep_full["checked_links"], ["../README.md"])
+
+            # 第四节归档批次链接标签与强调装饰邻接一致性及列表围栏后跨行引用定义保持
+            for s2_mix, s4_mix in (
+                ("- 当前批次 RUN-01，残留 [RUN-01](../README.md)-old。", "- 归档批次[RUN-01](../README.md)-old 已否决。"),
+                ("- 当前批次 RUN-01，残留 **RUN-01**-old [说明](../README.md)。", "- 归档批次**RUN-01**-old 已否决。"),
+            ):
+                _, rep_sec4_mix = _audit_both(s2_mix, batch="RUN-01", sec4=s4_mix)
+                self.assertEqual([v["code"] for v in rep_sec4_mix["violations"]], ["ANCHOR_SEC2_MIXES_RETIRED_BATCH"])
+                self.assertEqual(rep_sec4_mix["violations"][0]["retired_batch_id"], "RUN-01-old")
+
+            _, rep_sec4_ok = _audit_both(
+                "- 当前批次 RUN-02，演进标识 [RUN-01](../README.md)-next。",
+                batch="RUN-02",
+                sec4="- 归档批次 [RUN-01](../README.md) 已否决。",
+            )
+            self.assertTrue(rep_sec4_ok["ok"], rep_sec4_ok["violations"])
+            _, rep_list_fence = _audit_both("100. 批次 B1 [说明][ref]\n\n     ~~~\n     示例\n     ~~~\n\n     [ref]:\n     <../README.md>")
+            self.assertTrue(rep_list_fence["ok"] and rep_list_fence["checked_links"] == ["../README.md"], rep_list_fence)
+
+            # 2. 引用标签反引号统一、转义反引号与尖括号自动链接提取：非豁免协议拦截对比 https 与邮箱豁免放行
+            for bad_auto, exp_tgt in (
+                ("- 批次 B1 见 [规范](../README.md) 与 <doi:10.1000/1>", "doi:10.1000/1"),
+                ("- 批次 B1 见 [规范](../README.md) 与 [书目](doi:10.1000/1)", "doi:10.1000/1"),
+                ("- 批次 B1 见 [规范](../README.md) 与 <file:///note.md>", "file:///note.md"),
+                ("- 批次 B1 [手册][`r`]\n\n[`r`]: doi:test", "doi:test"),
+                ("- 批次 B1 [`r`]\n\n[`r`]: doi:test", "doi:test"),
+                (r"- 批次 B1 [规范](../README.md) \` <ftp://example.org/data> \`", "ftp://example.org/data"),
+                ("- 批次 B1 见 [规范](../README.md) 与 <a:b>", "a:b"),
+                (r"- 批次 B1 [说明][数据\[1\]]" + "\n\n" + r"[数据\[1\]]: file:note.md", "file:note.md"),
+            ):
+                with self.subTest(bad_auto=bad_auto):
+                    rep_lite, rep_full = _audit_both(bad_auto)
+                    self.assertEqual([(v["code"], v.get("target")) for v in rep_lite["violations"]], [("ANCHOR_SEC2_NON_RELATIVE_LINK", exp_tgt)])
+                    self.assertIn(("ANCHOR_SEC2_NON_RELATIVE_LINK", exp_tgt), {(v["code"], v.get("target")) for v in rep_full["violations"]})
+
+            for ok_auto in (
+                "- 批次 B1 见 [规范](../README.md) 与 <https://example.org>",
+                "- 批次 B1 见 [规范](../README.md) 与 <user@example.org>",
+                "- 批次 B1 见 [规范](../README.md) 与 <a/b@example.org>",
+                "- 批次 B1 见 [规范](../README.md) 与 <mailto:user@example.org>",
+                "- 批次 B1 见 [规范](../README.md) 与 `<doi:10.1000/1>` 及 <a id=\"sec2\"></a>",
+            ):
+                with self.subTest(ok_auto=ok_auto):
+                    rep_lite, rep_full = _audit_both(ok_auto)
+                    self.assertTrue(rep_lite["ok"], rep_lite["violations"])
+                    self.assertTrue(rep_full["ok"], rep_full["violations"])
+            r_es_l, r_es_f = _audit_both(r"- 批次 B1 [说明][数据\[1\]]" + "\n" + r"[数据\[1\]]: ../../note.md"); r_mf_l, r_mf_f = _audit_both("- 批次 B1 [x][missing]\n\n[x]: ../README.md"); _, r_ml_f = _audit_both('- 批次 B1 [通过](../README.md\n"说明")率为90%'); self.assertEqual(([v["code"] for v in r_es_l["violations"]], "ANCHOR_SEC2_LINK_ESCAPES_ROOT" in {v["code"] for v in r_es_f["violations"]}, r_mf_l["checked_links"], [v["code"] for v in r_mf_f["violations"]], [v["code"] for v in r_ml_f["violations"]], anchor_audit._unwrap_md_links_to_text('<a id="x">[通过\n测试](a.md\n"说明")</a>率为90%', {})), (["ANCHOR_SEC2_LINK_ESCAPES_ROOT"], True, [], ["ANCHOR_SEC2_NO_FILE_POINTER"], ["ANCHOR_SEC2_VOLATILE_COUNT"], "通过\n测试率为90%"))
 
 if __name__ == "__main__":
     unittest.main()

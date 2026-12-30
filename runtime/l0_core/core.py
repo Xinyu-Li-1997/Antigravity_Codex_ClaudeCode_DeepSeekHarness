@@ -1,33 +1,13 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""L0 底层安全原语与跨模块单源冻结契约模块（Python 3.14 标准库）。
-
-职责仅限：
-1. 路径字符串与重解析点安全判定（统一 NT 扩展路径命名空间，拦截保留设备名、备用数据流、控制字符及尾点尾空格）；
-2. 同目录唯一临时文件原子读写、有界读取与新建独占写；
-3. 跨平台劝告文件锁（永久锁锚点、最长已存在祖先 8.3 归一、加锁后 fstat/lstat 二次核验与云盘本机重定向）；
-4. 严格 LF 分帧有界 JSONL 读取；
-5. `fleet_profile.json` 与 `fleet_profile.local.json` 非破坏性深度合并；
-6. 语义版本解析、`VERSION` 单源读取、带前置日志的顶层完整尾部 JSON 字典提取与 `VERDICT` 终行解析；
-7. CommonMark 围栏状态机课题活档案解析（`parse_project_anchors`）与跨层 CLI/回执常量契约；
-8. SQLite 标识符安全转义与防撕裂只读快照（`owner.json` 先行写入、`PRAGMA quick_check(1)` 有界重试与孤儿空目录回收）。
-"""
+"""L0 底层安全原语与跨模块单源常量模块（Python 3.14 标准库）。"""
 
 from __future__ import annotations
 
-import contextlib
-import copy
-import errno
-import hashlib
-import json
-import os
-import re
-import stat
-import sys
-import time
-import uuid
+import argparse, contextlib, copy, datetime, errno, hashlib, json, os, re, stat, sys, time, unicodedata, uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
+from urllib.parse import unquote
 
 if TYPE_CHECKING:
     import sqlite3
@@ -37,27 +17,12 @@ sys.dont_write_bytecode = True
 CODEX_META_HEAD_BYTES = 65536
 CODEX_META_MAX_LINE_BYTES = 8 * 1024 * 1024
 
-ON_STOP_CLI_ARGS: tuple[str, ...] = (
-    "on-stop",
-    "--client",
-    "--session-id",
-    "--cwd",
-    "--transcript-path",
-)
+ON_STOP_CLI_ARGS: tuple[str, ...] = ("on-stop", "--client", "--session-id", "--cwd", "--transcript-path")
 PEER_EXIT_CODES: frozenset[int] = frozenset({0, 1, 2, 3, 4, 5, 124, 130})
 SUBAGENT_RECEIPT_KEYS: tuple[str, ...] = (
-    "schema_version",
-    "client",
-    "model",
-    "preset",
-    "status",
-    "verdict",
-    "review_decision_token",
-    "compaction_detected",
-    "peak_input_tokens",
-    "exit_code",
-    "process_exit_code",
-    "error_code",
+    "schema_version", "client", "model", "preset", "status", "verdict",
+    "review_decision_token", "compaction_detected", "peak_input_tokens",
+    "exit_code", "process_exit_code", "error_code",
 )
 
 
@@ -66,27 +31,12 @@ class SnapshotConsistencyError(ValueError):
 
 
 _WIN_SAFE_NONLINK_REPARSE_TAGS = frozenset({
-    0x80000013,  # IO_REPARSE_TAG_DEDUP
-    0x80000017,  # IO_REPARSE_TAG_WOF
-    *(0x9000001A | (i << 12) for i in range(16)),  # IO_REPARSE_TAG_CLOUD*
+    0x80000013, 0x80000017, *(0x9000001A | (i << 12) for i in range(16)),
 })
-
 _WIN_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset({
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    "CONIN$",
-    "CONOUT$",
-    "CLOCK$",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-    "COM\xb9",
-    "COM\xb2",
-    "COM\xb3",
-    "LPT\xb9",
-    "LPT\xb2",
-    "LPT\xb3",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+    *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10)),
+    "COM\xb9", "COM\xb2", "COM\xb3", "LPT\xb9", "LPT\xb2", "LPT\xb3",
 })
 
 _CLOUD_SYNC_MARKERS = (".tmp.driveupload", ".tmp.drivedownload")
@@ -94,12 +44,12 @@ _WIN_EXT_DRIVE_RE = re.compile(r"^\\\\\?\\([A-Za-z]:\\[^/]*)$")
 _WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WIN_NORMAL_DRIVE_RE = re.compile(r"^[A-Za-z]:\\")
 _STRICT_SEMVER_RE = re.compile(
-    r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$"
+    r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 
 
 def is_safe_path_string(raw_path: str | Path) -> bool:
-    """纯词法前置校验路径字符串：拦截空串、控制字符、'..'、非盘符冒号/ADS、设备/UNC 前缀、尾点尾空格及保留设备名。"""
+    """词法校验路径字符串：拦截空串、控制字符、上级跳转、非盘符冒号、设备与 UNC 前缀、尾点尾空格及保留设备名。"""
     if isinstance(raw_path, str):
         s = raw_path
     elif isinstance(raw_path, os.PathLike):
@@ -112,14 +62,8 @@ def is_safe_path_string(raw_path: str | Path) -> bool:
         s = fsp
     else:
         return False
-
-    if not s:
+    if not s or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
         return False
-    for ch in s:
-        code = ord(ch)
-        if code < 32 or code == 127:
-            return False
-
     body = s
     if s.startswith("\\\\?\\"):
         m_ext = _WIN_EXT_DRIVE_RE.match(s)
@@ -128,19 +72,11 @@ def is_safe_path_string(raw_path: str | Path) -> bool:
         body = m_ext.group(1)
     elif s.startswith("\\??\\"):
         return False
-
     if len(body) >= 2 and body[0] in ("\\", "/") and body[1] in ("\\", "/"):
         return False
-
     if ":" in body:
-        if not (
-            len(body) >= 3
-            and body[0].isascii()
-            and body[0].isalpha()
-            and body[1] == ":"
-            and body[2] in ("\\", "/")
-            and ":" not in body[2:]
-        ):
+        if not (len(body) >= 3 and body[0].isascii() and body[0].isalpha()
+                and body[1] == ":" and body[2] in ("\\", "/") and ":" not in body[2:]):
             return False
         rest = body[3:]
     else:
@@ -162,21 +98,19 @@ def is_safe_path_string(raw_path: str | Path) -> bool:
 
 
 def strip_win_extended_drive(path: Path) -> Path:
-    """仅剥离合法的 Windows 本地盘符扩展前缀 \\\\?\\X:\\...（严格拒绝驱动器相对路径 \\\\?\\X:、UNC 与 '..'）。"""
+    """剥离合法的 Windows 本地盘符扩展前缀，拒绝驱动器相对路径、UNC 与上级跳转。"""
     if os.name != "nt":
         return path
     raw = str(path)
-    if raw.startswith("\\\\?\\"):
-        m = _WIN_EXT_DRIVE_RE.match(raw)
-        if m and is_safe_path_string(raw):
-            stripped = Path(m.group(1))
-            if ".." not in stripped.parts:
-                return stripped
+    if raw.startswith("\\\\?\\") and (m := _WIN_EXT_DRIVE_RE.match(raw)) and is_safe_path_string(raw):
+        stripped = Path(m.group(1))
+        if ".." not in stripped.parts:
+            return stripped
     return path
 
 
 def win_fs_path(path: Path) -> Path:
-    """在 Windows 下对已校验安全的本地盘符绝对路径统一附加 \\\\?\\ 前缀，消除 240 字符阈值命名空间跳变。"""
+    """在 Windows 下对已校验安全的本地盘符绝对路径统一附加扩展前缀。"""
     p = strip_win_extended_drive(Path(path))
     if os.name != "nt":
         return p
@@ -191,18 +125,16 @@ def win_fs_path(path: Path) -> Path:
 
 
 def ensure_utf8_stdio() -> None:
-    """将可重配置的标准流设为 UTF-8，避免 Windows 控制台代码页乱码。"""
+    """将可重配置的标准流设为 UTF-8。"""
     for name in ("stdin", "stdout", "stderr"):
         stream = getattr(sys, name, None)
         if stream is not None and hasattr(stream, "reconfigure"):
-            try:
+            with contextlib.suppress(OSError, ValueError):
                 stream.reconfigure(encoding="utf-8", errors="replace")
-            except (OSError, ValueError):
-                pass
 
 
 def sanitize_surrogates(text: str) -> str:
-    """替换孤立 UTF-16 代理项，保证 JSON 与 UTF-8 编码不会崩溃。"""
+    """替换孤立 UTF-16 代理项。"""
     if not isinstance(text, str):
         return str(text)
     try:
@@ -214,14 +146,11 @@ def sanitize_surrogates(text: str) -> str:
 
 def _posix_sim_win_drive_candidates(clean: Path) -> tuple[Path, ...]:
     raw_s = str(clean)
-    norm_s = raw_s.replace("\\", "/")
-    p1 = Path(os.path.abspath(raw_s))
-    p2 = Path(os.path.abspath(norm_s))
+    p1, p2 = Path(os.path.abspath(raw_s)), Path(os.path.abspath(raw_s.replace("\\", "/")))
     return (p1,) if p1 == p2 else (p1, p2)
 
 
 def _is_safe_posix_sim_win_drive(exp: Path, *, check_cwd_ancestors: bool) -> bool:
-    """在 POSIX 下校验跨平台模拟 Windows 盘符路径：要求 CWD 祖先无软链，且 CWD 下不存在任何 './X:' 实体或软链。"""
     cwd_p = Path(os.path.abspath(os.getcwd()))
     if not is_safe_path_string(cwd_p) or str(cwd_p).startswith(("//", "\\\\")) or ".." in cwd_p.parts:
         return False
@@ -252,7 +181,7 @@ def _is_safe_posix_sim_win_drive(exp: Path, *, check_cwd_ancestors: bool) -> boo
 
 
 def is_reparse_or_link(path: Path) -> bool:
-    """判定路径是否为符号链接、目录联接或未知重解析点（fail-closed，Windows 统一走 \\\\?\\ 扩展路径）。"""
+    """判定路径是否为符号链接、目录联接或未知重解析点。"""
     if not is_safe_path_string(path):
         return True
     try:
@@ -271,9 +200,7 @@ def is_reparse_or_link(path: Path) -> bool:
         return True
     if stat.S_ISLNK(st.st_mode):
         return True
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    attrs = getattr(st, "st_file_attributes", 0)
-    if attrs & reparse_flag:
+    if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
         tag = getattr(st, "st_reparse_tag", None)
         if not isinstance(tag, int) or isinstance(tag, bool) or tag not in _WIN_SAFE_NONLINK_REPARSE_TAGS:
             return True
@@ -281,7 +208,7 @@ def is_reparse_or_link(path: Path) -> bool:
 
 
 def is_safe_local_path(path: Path) -> bool:
-    """确认路径词法安全、非远程 UNC、无 '..' 且整条祖先链与自身均无符号链接或非白名单重解析点。"""
+    """确认路径词法安全、非远程 UNC、无上级跳转且祖先链与自身无链接或未知重解析点。"""
     if not is_safe_path_string(path):
         return False
     try:
@@ -302,15 +229,8 @@ def is_safe_local_path(path: Path) -> bool:
 
 def _is_posix_drvfs_path(path: Path) -> bool:
     parts = path.parts
-    return (
-        os.name != "nt"
-        and len(parts) >= 3
-        and parts[0] == "/"
-        and parts[1] == "mnt"
-        and len(parts[2]) == 1
-        and parts[2].isascii()
-        and parts[2].isalpha()
-    )
+    return (os.name != "nt" and len(parts) >= 3 and parts[0] == "/" and parts[1] == "mnt"
+            and len(parts[2]) == 1 and parts[2].isascii() and parts[2].isalpha())
 
 
 def _ensure_safe_parent(path: Path, dir_mode: int | None = None) -> Path:
@@ -318,13 +238,8 @@ def _ensure_safe_parent(path: Path, dir_mode: int | None = None) -> Path:
         raise ValueError(f"拒绝不安全的路径: {path}")
     clean = strip_win_extended_drive(Path(path))
     target = clean.expanduser().absolute()
-    if (
-        not is_safe_path_string(clean)
-        or not is_safe_path_string(target)
-        or ".." in clean.parts
-        or str(target).startswith(("//", "\\\\"))
-        or ".." in target.parts
-    ):
+    if (not is_safe_path_string(clean) or not is_safe_path_string(target) or ".." in clean.parts
+            or str(target).startswith(("//", "\\\\")) or ".." in target.parts):
         raise ValueError(f"拒绝不安全的路径: {path}")
     for ancestor in reversed(target.parents):
         if is_reparse_or_link(ancestor):
@@ -342,10 +257,8 @@ def _ensure_safe_parent(path: Path, dir_mode: int | None = None) -> Path:
                 cur_uid = os.getuid() if hasattr(os, "getuid") else None
                 for created in reversed(missing):
                     fs_created = win_fs_path(created)
-                    try:
+                    with contextlib.suppress(FileExistsError):
                         os.mkdir(fs_created, dir_mode)
-                    except FileExistsError:
-                        pass
                     st_c = fs_created.lstat()
                     if stat.S_ISLNK(st_c.st_mode) or is_reparse_or_link(created):
                         raise ValueError(f"父目录为链接或重解析点: {created}")
@@ -383,18 +296,11 @@ def _ensure_safe_parent(path: Path, dir_mode: int | None = None) -> Path:
 
 
 def _valid_regular_nlink(st: os.stat_result, *, allow_zero_nlink: bool) -> bool:
-    return stat.S_ISREG(st.st_mode) and (
-        st.st_nlink == 1 or (allow_zero_nlink and st.st_nlink == 0 and bool(st.st_ino))
-    )
+    return stat.S_ISREG(st.st_mode) and (st.st_nlink == 1 or (allow_zero_nlink and st.st_nlink == 0 and bool(st.st_ino)))
 
 
-def read_bounded_bytes(
-    path: Path,
-    limit: int = CODEX_META_MAX_LINE_BYTES,
-    *,
-    allow_zero_nlink: bool = False,
-) -> bytes:
-    """安全有界读取独立普通文件（按 limit + 1 判定超限），校验读取前后身份不变。"""
+def read_bounded_bytes(path: Path, limit: int = CODEX_META_MAX_LINE_BYTES, *, allow_zero_nlink: bool = False) -> bytes:
+    """有界读取独立普通文件并核验读取前后文件身份不变。"""
     if type(limit) is not int or limit < 0:
         raise ValueError(f"读取上限非法: {limit}")
     if not is_safe_path_string(path):
@@ -419,34 +325,22 @@ def read_bounded_bytes(
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(fs_target, flags), "rb") as fp:
         opened = os.fstat(fp.fileno())
-        if (
-            not os.path.samestat(opened, anchor)
-            or opened.st_nlink != anchor.st_nlink
-            or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)
-        ):
+        if (not os.path.samestat(opened, anchor) or opened.st_nlink != anchor.st_nlink
+                or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)):
             raise ValueError(f"读取前文件身份变化: {path}")
         raw = fp.read(limit + 1)
     if len(raw) > limit:
         raise ValueError(f"文件超出读取上限 ({limit} 字节): {path}")
     final = fs_target.lstat()
-    if (
-        not os.path.samestat(final, anchor)
-        or final.st_nlink != anchor.st_nlink
-        or not _valid_regular_nlink(final, allow_zero_nlink=allow_zero_nlink)
-        or final.st_size != len(raw)
-        or final.st_mtime_ns != anchor.st_mtime_ns
-    ):
+    if (not os.path.samestat(final, anchor) or final.st_nlink != anchor.st_nlink
+            or not _valid_regular_nlink(final, allow_zero_nlink=allow_zero_nlink)
+            or final.st_size != len(raw) or final.st_mtime_ns != anchor.st_mtime_ns):
         raise ValueError(f"文件超限或读取期间发生变化: {path}")
     return raw
 
 
 def atomic_write_bytes(
-    path: Path,
-    data: bytes,
-    *,
-    reject_hardlink: bool = False,
-    allow_zero_nlink: bool = False,
-    dir_mode: int | None = None,
+    path: Path, data: bytes, *, reject_hardlink: bool = False, allow_zero_nlink: bool = False, dir_mode: int | None = None,
 ) -> None:
     """写入同目录唯一临时文件并原子替换目标路径。"""
     target = _ensure_safe_parent(path, dir_mode=dir_mode)
@@ -455,64 +349,60 @@ def atomic_write_bytes(
     fs_target = win_fs_path(target)
     if reject_hardlink and fs_target.exists():
         st = fs_target.lstat()
-        if not stat.S_ISREG(st.st_mode) or (
-            st.st_nlink != 1 and not (allow_zero_nlink and st.st_nlink == 0 and st.st_ino)
-        ):
+        if not stat.S_ISREG(st.st_mode) or (st.st_nlink != 1 and not (allow_zero_nlink and st.st_nlink == 0 and st.st_ino)):
             raise ValueError(f"拒绝覆盖非普通文件或硬链接: {target}")
-
-    tmp_name = f".t{uuid.uuid4().hex[:10]}"
-    tmp_path = target.with_name(tmp_name)
-    fs_tmp = win_fs_path(tmp_path)
+    fs_tmp = win_fs_path(target.with_name(f".t{uuid.uuid4().hex[:10]}"))
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    created_tmp, fd = False, None
     try:
         fd = os.open(fs_tmp, flags, 0o600 if os.name != "nt" else 0o666)
-        with os.fdopen(fd, "wb") as fp:
+        created_tmp = True
+        fp, fd = os.fdopen(fd, "wb"), None
+        with fp:
             fp.write(data)
             fp.flush()
-            with contextlib.suppress(OSError):
-                os.fsync(fp.fileno())
+            os.fsync(fp.fileno())
         os.replace(fs_tmp, fs_target)
-    except Exception:
-        with contextlib.suppress(OSError):
-            fs_tmp.unlink()
+        created_tmp = False
+    except BaseException:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if created_tmp:
+            with contextlib.suppress(OSError):
+                fs_tmp.unlink()
         raise
 
 
-def atomic_write_text(
-    path: Path,
-    text: str,
-    *,
-    reject_hardlink: bool = False,
-    dir_mode: int | None = None,
-) -> None:
-    clean = sanitize_surrogates(text)
-    atomic_write_bytes(path, clean.encode("utf-8"), reject_hardlink=reject_hardlink, dir_mode=dir_mode)
+def atomic_write_text(path: Path, text: str, *, reject_hardlink: bool = False, dir_mode: int | None = None) -> None:
+    atomic_write_bytes(path, sanitize_surrogates(text).encode("utf-8"), reject_hardlink=reject_hardlink, dir_mode=dir_mode)
 
 
-def atomic_write_json(
-    path: Path,
-    data: Any,
-    *,
-    reject_hardlink: bool = False,
-    dir_mode: int | None = None,
-) -> None:
-    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    atomic_write_text(path, rendered, reject_hardlink=reject_hardlink, dir_mode=dir_mode)
+def atomic_write_json(path: Path, data: Any, *, reject_hardlink: bool = False, dir_mode: int | None = None) -> None:
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", reject_hardlink=reject_hardlink, dir_mode=dir_mode)
 
 
 def write_new_bytes(path: Path, data: bytes, *, dir_mode: int | None = None) -> None:
-    """严格独占创建新文件，禁止覆盖既有目标或穿过链接。"""
+    """独占创建新文件，禁止覆盖既有目标或穿过链接。"""
     target = _ensure_safe_parent(path, dir_mode=dir_mode)
     fs_target = win_fs_path(target)
     if os.path.lexists(fs_target):
         raise FileExistsError(f"目标文件已存在: {target}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(fs_target, flags, 0o600 if os.name != "nt" else 0o666)
+    fd_owned, fp = False, None
     try:
-        with os.fdopen(fd, "wb") as fp:
+        fp, fd_owned = os.fdopen(fd, "wb"), True
+        with fp:
             fp.write(data)
             fp.flush()
-    except Exception:
+    except BaseException:
+        if not fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        elif fp is not None:
+            with contextlib.suppress(OSError):
+                fp.close()
         with contextlib.suppress(OSError):
             fs_target.unlink()
         raise
@@ -530,29 +420,17 @@ def _is_cloud_sync_path(path: Path) -> bool:
     if not is_safe_path_string(path):
         return False
     clean = strip_win_extended_drive(Path(path))
+    cloud_tokens = ("google drive", "my drive", "shared drives", "我的云端硬盘", "共享云端硬盘", "onedrive", "dropbox", "icloud")
     for part in (clean.parent, *clean.parent.parents):
         if any(win_fs_path(part / marker).exists() for marker in _CLOUD_SYNC_MARKERS):
             return True
         name = part.name.casefold()
-        if any(
-            tok in name
-            for tok in (
-                "google drive",
-                "my drive",
-                "shared drives",
-                "我的云端硬盘",
-                "共享云端硬盘",
-                "onedrive",
-                "dropbox",
-                "icloud",
-            )
-        ):
+        if any(tok in name for tok in cloud_tokens):
             return True
     return False
 
 
 def _resolve_longest_existing_ancestor(target: Path) -> Path:
-    """在确认整条祖先链无符号链接或危险重解析点后，解析最长已存在祖先目录并拼接剩余子路径，消除 8.3 短路径分裂。"""
     for anc in (*reversed(target.parents), target):
         if is_reparse_or_link(anc):
             raise ValueError(f"锁路径包含链接或重解析点: {anc}")
@@ -591,7 +469,7 @@ def _effective_lock_path(lock_path: Path) -> Path:
 
 
 def _unlock_fd(fd: int) -> None:
-    if os.name == "nt":
+    if os.name == "nt" and sys.platform == "win32":
         import msvcrt
 
         with contextlib.suppress(OSError):
@@ -606,40 +484,27 @@ def _unlock_fd(fd: int) -> None:
 
 @contextlib.contextmanager
 def advisory_file_lock(
-    lock_path: Path,
-    *,
-    timeout_sec: float = 2.0,
-    dir_mode: int | None = None,
-    error_message: str = "未取得文件锁",
+    lock_path: Path, *, timeout_sec: float = 2.0, dir_mode: int | None = None, error_message: str = "未取得文件锁",
 ) -> Iterator[None]:
-    """跨平台非阻塞轮询劝告锁（保留永久 .lock 锚点，加锁后执行 fstat/lstat 二次身份校验）。"""
+    """跨平台非阻塞轮询劝告锁（持续保留 `.lock` 锁文件，加锁后执行二次身份核对）。"""
     deadline = time.monotonic() + max(0.0, timeout_sec)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     mode = 0o600 if os.name != "nt" else 0o666
-    fd: int | None = None
-    locked = False
-
+    fd, locked = None, False
     while True:
         effective = _ensure_safe_parent(_effective_lock_path(lock_path), dir_mode=dir_mode)
         if is_reparse_or_link(effective):
             raise ValueError(f"锁文件路径为链接: {effective}")
         fs_eff = win_fs_path(effective)
-        fd = os.open(fs_eff, flags, mode)
-        locked = False
+        fd, locked = os.open(fs_eff, flags, mode), False
         try:
             opened_st = os.fstat(fd)
             try:
                 path_st: os.stat_result | None = os.lstat(fs_eff)
             except FileNotFoundError:
                 path_st = None
-            if (
-                not stat.S_ISREG(opened_st.st_mode)
-                or opened_st.st_nlink > 1
-                or (
-                    path_st is not None
-                    and (stat.S_ISLNK(path_st.st_mode) or path_st.st_nlink > 1 or is_reparse_or_link(effective))
-                )
-            ):
+            if (not stat.S_ISREG(opened_st.st_mode) or opened_st.st_nlink > 1
+                    or (path_st is not None and (stat.S_ISLNK(path_st.st_mode) or path_st.st_nlink > 1 or is_reparse_or_link(effective)))):
                 raise ValueError(f"锁文件身份校验未通过: {effective}")
             nlink_pre_ok = (opened_st.st_nlink == 1) if os.name != "nt" else (opened_st.st_nlink <= 1)
             if path_st is None or not nlink_pre_ok or not os.path.samestat(opened_st, path_st):
@@ -649,47 +514,46 @@ def advisory_file_lock(
                     raise TimeoutError(error_message)
                 time.sleep(0.01)
                 continue
-
-            if os.name == "nt":
+            if os.name == "nt" and sys.platform == "win32":
                 import msvcrt
 
                 while True:
+                    os.lseek(fd, 0, os.SEEK_SET)
                     try:
-                        os.lseek(fd, 0, os.SEEK_SET)
                         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                         locked = True
                         break
                     except OSError as exc:
-                        if exc.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN) or time.monotonic() >= deadline:
+                        winerr = getattr(exc, "winerror", None)
+                        is_contention = ((winerr in (33, 36)) if isinstance(winerr, int) and not isinstance(winerr, bool)
+                                         else (winerr is None and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)))
+                        if not is_contention:
+                            raise
+                        if time.monotonic() >= deadline:
                             raise TimeoutError(error_message) from exc
                         time.sleep(0.02)
             else:
                 import fcntl
 
+                posix_contention = (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN))
                 while True:
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         locked = True
                         break
                     except OSError as exc:
-                        if exc.errno not in (errno.EACCES, errno.EAGAIN) or time.monotonic() >= deadline:
+                        if exc.errno not in posix_contention:
+                            raise
+                        if time.monotonic() >= deadline:
                             raise TimeoutError(error_message) from exc
                         time.sleep(0.02)
-
-            # 加锁成功后二次核对 fstat 与路径 lstat，拦截等待锁期间发生的 unlink 或原子替换竞态
             opened_after = os.fstat(fd)
             try:
                 path_after: os.stat_result | None = os.lstat(fs_eff)
             except FileNotFoundError:
                 path_after = None
-            if (
-                not stat.S_ISREG(opened_after.st_mode)
-                or opened_after.st_nlink > 1
-                or (
-                    path_after is not None
-                    and (stat.S_ISLNK(path_after.st_mode) or path_after.st_nlink > 1 or is_reparse_or_link(effective))
-                )
-            ):
+            if (not stat.S_ISREG(opened_after.st_mode) or opened_after.st_nlink > 1
+                    or (path_after is not None and (stat.S_ISLNK(path_after.st_mode) or path_after.st_nlink > 1 or is_reparse_or_link(effective)))):
                 raise ValueError(f"加锁后锁文件身份异常: {effective}")
             nlink_after_ok = (opened_after.st_nlink == 1) if os.name != "nt" else (opened_after.st_nlink <= 1)
             if path_after is None or not nlink_after_ok or not os.path.samestat(opened_after, path_after):
@@ -711,7 +575,6 @@ def advisory_file_lock(
                     os.close(fd)
                 fd = None
             raise
-
     try:
         yield
     finally:
@@ -723,12 +586,9 @@ def advisory_file_lock(
 
 
 def iter_jsonl_lf_lines(
-    fp,
-    *,
-    start_offset: int = 0,
-    max_line_bytes: int = CODEX_META_MAX_LINE_BYTES,
+    fp, *, start_offset: int = 0, max_line_bytes: int = CODEX_META_MAX_LINE_BYTES,
 ) -> Iterator[tuple[int, int, bytes, bool]]:
-    """严格按 LF (0x0A) 切分 JSONL 字节流，返回 (start, end, line_bytes, complete)。"""
+    """按 LF (0x0A) 切分 JSONL 字节流，返回 (start, end, line_bytes, complete)。"""
     if start_offset > 0 or getattr(fp, "seekable", lambda: False)():
         fp.seek(start_offset)
     offset = start_offset
@@ -746,29 +606,21 @@ def iter_jsonl_lf_lines(
             yield (line_start, offset, b"", bool(chunk.endswith(b"\n")))
             continue
         end = offset + len(chunk)
-        complete = chunk.endswith(b"\n")
-        yield (offset, end, chunk, complete)
+        yield (offset, end, chunk, chunk.endswith(b"\n"))
         offset = end
 
 
 def read_bounded_first_line(
-    path: Path,
-    max_bytes: int = CODEX_META_HEAD_BYTES,
-    *,
-    allow_zero_nlink: bool = False,
+    path: Path, max_bytes: int = CODEX_META_HEAD_BYTES, *, allow_zero_nlink: bool = False,
 ) -> bytes | None:
-    """读取普通文件首行（不超过 max_bytes），用于快速探测会话头并拒绝目录、硬链接或管道节点。"""
-    if type(max_bytes) is not int or max_bytes < 0:
-        return None
-    if not is_safe_path_string(path):
+    """读取独立普通文件首行（不超过 max_bytes）。"""
+    if type(max_bytes) is not int or max_bytes < 0 or not is_safe_path_string(path):
         return None
     clean = strip_win_extended_drive(Path(path))
     if ".." in clean.parts:
         return None
     exp = clean.expanduser()
     if os.name != "nt" and _WIN_DRIVE_ABS_RE.match(str(exp)):
-        if not is_safe_local_path(exp):
-            return None
         return None
     target = exp.absolute()
     if not is_safe_local_path(target):
@@ -781,18 +633,13 @@ def read_bounded_first_line(
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         with os.fdopen(os.open(fs_target, flags), "rb") as fp:
             opened = os.fstat(fp.fileno())
-            if (
-                not os.path.samestat(opened, st)
-                or opened.st_nlink != st.st_nlink
-                or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)
-            ):
+            if (not os.path.samestat(opened, st) or opened.st_nlink != st.st_nlink
+                    or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)):
                 return None
             line = fp.readline(max_bytes + 1)
     except OSError:
         return None
-    if not line or len(line) > max_bytes:
-        return None
-    return line
+    return None if (not line or len(line) > max_bytes) else line
 
 
 def deep_merge_dict(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
@@ -806,24 +653,15 @@ def deep_merge_dict(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, 
     return merged
 
 
-def load_profile_with_local(
-    profile_path: Path,
-    local_override_path: Path | None = None,
-) -> dict[str, Any]:
+def load_profile_with_local(profile_path: Path, local_override_path: Path | None = None) -> dict[str, Any]:
     """加载公共配置并叠加本机私有覆盖（fleet_profile.local.json）。"""
     base = json.loads(read_bounded_bytes(profile_path, 4 * 1024 * 1024).decode("utf-8-sig"))
     if not isinstance(base, dict):
         raise ValueError(f"配置文件必须为 JSON 对象: {profile_path}")
     env_override = os.environ.get("CAE_FLEET_PROFILE_LOCAL", "").strip()
-    local_path = (
-        Path(env_override).expanduser()
-        if env_override
-        else (
-            local_override_path.expanduser()
-            if local_override_path is not None
-            else profile_path.with_name("fleet_profile.local.json").expanduser()
-        )
-    )
+    local_path = (Path(env_override).expanduser() if env_override
+                  else (local_override_path.expanduser() if local_override_path is not None
+                        else profile_path.with_name("fleet_profile.local.json").expanduser()))
     if is_safe_path_string(local_path):
         local_abs = strip_win_extended_drive(local_path).expanduser().absolute()
         if is_safe_local_path(local_abs) and win_fs_path(local_abs).is_file():
@@ -833,16 +671,21 @@ def load_profile_with_local(
     return base
 
 
-_TRAILING_GIT_SHA_RE = re.compile(r"-[0-9a-fA-F]{7,64}(?=$|[\s)+])")
+_TRAILING_GIT_SHA_RE = re.compile(
+    r"(?<=[0-9A-Za-z])-(?:g[0-9a-fA-F]{7,64}|(?=[0-9a-fA-F]{8,64}(?:$|[\s)+]))(?![aAbB]\d+(?:$|[\s)+]))[0-9a-fA-F]*[a-fA-F][0-9a-fA-F]*)(?=$|[\s)+])"
+)
 _SEMVER_KEY_RE = re.compile(
-    r"(?<![0-9A-Za-z._])v?(\d+(?:\.\d+){1,3})(?:-(?![0-9a-f]{7,64}\b)([A-Za-z]+)[.-]?(\d+(?:\.\d+)*)?)?",
+    r"(?<![0-9A-Za-z._])v?(\d+(?:\.\d+){1,3})"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)|((?:alpha|beta|rc|dev|nightly|canary|a|b)\d*(?:\.\d+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
     re.I,
 )
-_EARLY_PRERELEASE_TAGS = frozenset({"dev", "nightly", "canary"})
+_EARLY_PRE_PREFIX_RE = re.compile(r"^(?:dev|nightly|canary)(?:$|\d+$|-)", re.I)
+_COMPACT_PRE_TOKEN_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 
 
-def parse_version_key(raw: str | None) -> tuple[tuple[int, ...], int, str, tuple[int, ...]] | None:
-    """解析语义版本比较键，剥离末尾十六进制提交哈希并保持 dev/nightly < alpha < beta < rc < 正式版序。"""
+def parse_version_key(raw: str | None) -> tuple[tuple[int, ...], int, Any, tuple[int, ...]] | None:
+    """解析语义版本比较键（预发布低于正式版，兼容紧凑尾缀并剥离末尾 Git 提交摘要）。"""
     if not raw or not isinstance(raw, str):
         return None
     cleaned = _TRAILING_GIT_SHA_RE.sub("", raw.strip())
@@ -852,19 +695,26 @@ def parse_version_key(raw: str | None) -> tuple[tuple[int, ...], int, str, tuple
     nums = tuple(int(x) for x in m.group(1).split("."))
     if len(nums) < 4:
         nums = nums + (0,) * (4 - len(nums))
-    pre_tag = (m.group(2) or "").lower()
-    if not pre_tag:
-        stage_rank = 1
-    elif pre_tag in _EARLY_PRERELEASE_TAGS:
-        stage_rank = -1
-    else:
-        stage_rank = 0
-    pre_nums = tuple(int(x) for x in m.group(3).split(".")) if m.group(3) else ()
-    return nums, stage_rank, pre_tag, pre_nums
+    pre_sem, pre_compact = m.group(2), m.group(3)
+    pre_raw = (pre_sem or pre_compact or "").strip()
+    if not pre_raw:
+        return nums, 1, (), ()
+    dot_segs = [seg for seg in pre_raw.split(".") if seg]
+    pre_tokens: list[tuple[int, int, str]] = []
+    for idx, seg in enumerate(dot_segs):
+        if seg.isdigit():
+            pre_tokens.append((0, int(seg), ""))
+        elif pre_sem is None and idx == 0 and (m_cp := _COMPACT_PRE_TOKEN_RE.match(seg)):
+            pre_tokens.append((1, 0, m_cp.group(1)))
+            pre_tokens.append((0, int(m_cp.group(2)), ""))
+        else:
+            pre_tokens.append((1, 0, seg))
+    stage_rank = -1 if (dot_segs and _EARLY_PRE_PREFIX_RE.match(dot_segs[0])) else 0
+    return nums, stage_rank, tuple(pre_tokens), ()
 
 
 def read_repo_version(repo_root: Path | None = None) -> str:
-    """单源读取仓库顶层 VERSION 文件，校验 UTF-8 无 BOM 单行语义版本号并返回 strip() 字符串。"""
+    """读取仓库顶层 VERSION 文件并校验 UTF-8 无 BOM 单行语义版本号。"""
     base_root = Path(__file__).resolve().parent.parent.parent if repo_root is None else Path(repo_root)
     ver_file = base_root / "VERSION"
     raw_bytes = read_bounded_bytes(ver_file, 1024)
@@ -884,38 +734,19 @@ def read_repo_version(repo_root: Path | None = None) -> str:
 
 
 def build_on_stop_argv(
-    python_exe: str,
-    history_script: Path,
-    *,
-    client: str,
-    session_id: str,
-    cwd: str,
-    transcript_path: str = "",
+    python_exe: str, history_script: Path, *, client: str, session_id: str, cwd: str, transcript_path: str = "",
 ) -> list[str]:
-    """单源构造触发 cae_history.py on-stop 的命令行向量（统一 --key=val 语法消除前导连字符参数注入）。"""
-    py_s = str(python_exe).strip()
-    cli_s = str(strip_win_extended_drive(Path(history_script)))
-    client_s = str(client).strip()
-    sid_s = str(session_id)
-    cwd_s = str(cwd)
-    tp_s = str(transcript_path)
+    """构造触发 cae_history.py on-stop 的命令行参数向量。"""
+    py_s, cli_s, client_s = str(python_exe).strip(), str(strip_win_extended_drive(Path(history_script))), str(client).strip()
+    sid_s, cwd_s, tp_s = str(session_id), str(cwd), str(transcript_path)
     if not py_s or not cli_s or not client_s:
         raise ValueError("on-stop 参数缺少 python_exe、history_script 或 client")
-    for val in (py_s, cli_s, client_s, sid_s, cwd_s, tp_s):
-        if "\x00" in val:
-            raise ValueError("on-stop 参数禁止包含 NUL 字节")
+    if any("\x00" in val for val in (py_s, cli_s, client_s, sid_s, cwd_s, tp_s)):
+        raise ValueError("on-stop 参数禁止包含 NUL 字节")
     return [
-        py_s,
-        "-I",
-        "-B",
-        "-X",
-        "utf8",
-        cli_s,
-        ON_STOP_CLI_ARGS[0],
-        f"{ON_STOP_CLI_ARGS[1]}={client_s}",
-        f"{ON_STOP_CLI_ARGS[2]}={sid_s}",
-        f"{ON_STOP_CLI_ARGS[3]}={cwd_s}",
-        f"{ON_STOP_CLI_ARGS[4]}={tp_s}",
+        py_s, "-I", "-B", "-X", "utf8", cli_s, ON_STOP_CLI_ARGS[0],
+        f"{ON_STOP_CLI_ARGS[1]}={client_s}", f"{ON_STOP_CLI_ARGS[2]}={sid_s}",
+        f"{ON_STOP_CLI_ARGS[3]}={cwd_s}", f"{ON_STOP_CLI_ARGS[4]}={tp_s}",
     ]
 
 
@@ -925,7 +756,6 @@ _JSON_LITERALS: tuple[str, ...] = ("true", "false", "null", "Infinity", "-Infini
 
 
 def _scan_json_string_end(text: str, quote_pos: int, limit: int) -> int:
-    """按 RFC 8259 扫描从 quote_pos 起始的 JSON 字符串，返回闭合引号后的下标；非法或未闭合返回 -1。"""
     i = quote_pos + 1
     while i < limit:
         ch = text[i]
@@ -938,11 +768,9 @@ def _scan_json_string_end(text: str, quote_pos: int, limit: int) -> int:
             if esc in '"\\/bfnrt':
                 i += 2
                 continue
-            if esc == "u":
-                if i + 6 <= limit and _JSON_HEX4_RE.fullmatch(text, i + 2, i + 6):
-                    i += 6
-                    continue
-                return -1
+            if esc == "u" and i + 6 <= limit and _JSON_HEX4_RE.fullmatch(text, i + 2, i + 6):
+                i += 6
+                continue
             return -1
         if ord(ch) < 0x20:
             return -1
@@ -950,30 +778,15 @@ def _scan_json_string_end(text: str, quote_pos: int, limit: int) -> int:
     return -1
 
 
-def _check_unclosed_json_prefix(
-    text: str,
-    start: int,
-    candidate_idx: int,
-    end: int,
-) -> tuple[bool, int, bool]:
-    """判定 text[start:end] 是否构成合法未闭合外层 JSON 容器且将 candidate_idx 作为内部子值起始。
-
-    返回 (is_wrapping_unclosed, lex_error_pos, saw_quote)。当 lex_error_pos >= 0 且 not saw_quote 时，
-    区间 [start, lex_error_pos] 内不存在引号，任何 start < p' <= lex_error_pos 均必在同一词法错误处失败，可线性跳过。
-    """
+def _check_unclosed_json_prefix(text: str, start: int, candidate_idx: int, end: int) -> tuple[bool, int, bool]:
     opener = text[start]
     if opener == "{":
-        stack = ["{"]
-        state = "OBJ_START"
+        stack, state = ["{"], "OBJ_START"
     elif opener == "[":
-        stack = ["["]
-        state = "ARR_START"
+        stack, state = ["["], "ARR_START"
     else:
         return False, start, False
-
-    i = start + 1
-    hit_candidate = False
-    saw_quote = False
+    i, hit_candidate, saw_quote = start + 1, False, False
 
     while i < end:
         while i < end and text[i] in " \t\r\n":
@@ -1123,17 +936,14 @@ def extract_trailing_json_object(stdout_text: str) -> dict[str, Any] | None:
 
 
 _TERMINAL_VERDICT_RE = re.compile(
-    r"\A(?:"
-    r"VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)"
-    r"|\*\*VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)\*\*"
-    r"|`VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)`"
-    r")\Z",
+    r"\A(?:VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)|\*\*VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)\*\*"
+    r"|`VERDICT:[ \t]*(APPROVE|REJECT|NEEDS_EVIDENCE)`)\Z",
     re.I,
 )
 
 
 def parse_terminal_verdict(text: str) -> str | None:
-    """仅解析逆序首个非空行的确定性 VERDICT 标记（仅允许无修饰或成对首尾对称的 **...** / `...`）。"""
+    """解析逆序首个非空行的确定性 VERDICT 标记。"""
     if not isinstance(text, str):
         return None
     for raw in reversed(text.splitlines()):
@@ -1298,119 +1108,195 @@ LEGACY_ANCHOR_HEADINGS: tuple[str, str, str, str] = (
 
 _BACKTICK_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,})([^`]*)$")
 _TILDE_FENCE_OPEN_RE = re.compile(r"^ {0,3}(~{3,})(.*)$")
+_FENCE_STRIPPED_BACKTICK_RE = re.compile(r"(`{3,})([^`]*)$")
+_FENCE_STRIPPED_TILDE_RE = re.compile(r"(~{3,})(.*)$")
 _LIST_MARKER_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d{1,9}[.)])([ \t]+)")
+_LIST_MARKER_TOKEN_RE = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?=[ \t]+)")
 _LIST_ITEM_EXTRACT_RE = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(.+?)[ \t]*$")
 _ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 _ITEM_KV_RE = re.compile(r"^(?!https?://|file://)`?([^`:：\n]+?)`?[ \t]*[:：][ \t]*(.+)$", re.I)
 
 
+def _advance_ws_cols(line: str, pos: int, col: int) -> tuple[int, int]:
+    n = len(line)
+    while pos < n:
+        ch = line[pos]
+        if ch == " ":
+            col += 1
+            pos += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+            pos += 1
+        else:
+            break
+    return pos, col
+
+
+def _strip_quote_prefix(raw_line: str, *, base_col: int = 0, max_depth: int | None = None) -> tuple[str, int]:
+    n = len(raw_line)
+    p_ws, c_ws = _advance_ws_cols(raw_line, 0, 0)
+    if c_ws < base_col:
+        return raw_line, 0
+    rem_cols, depth = c_ws - base_col, 0
+    while (max_depth is None or depth < max_depth) and rem_cols <= 3 and p_ws < n and raw_line[p_ws] == ">":
+        depth += 1
+        next_p, next_c = _advance_ws_cols(raw_line, p_ws + 1, c_ws + 1)
+        ws_after = next_c - (c_ws + 1)
+        rem_cols = ws_after - 1 if ws_after > 0 else 0
+        p_ws, c_ws = next_p, next_c
+    return (raw_line, 0) if depth == 0 else ((" " * rem_cols) + raw_line[p_ws:], depth)
+
+
+def _scan_list_prefix(line: str, base_col: int) -> tuple[int, int, int, list[int]]:
+    cur_pos, cur_col = _advance_ws_cols(line, 0, 0)
+    cur_base = base_col
+    pushed: list[int] = []
+    while cur_col <= cur_base + 3 and (m_lm := _LIST_MARKER_TOKEN_RE.match(line, cur_pos)):
+        m_end_col = cur_col + (m_lm.end() - cur_pos)
+        next_pos, next_col = _advance_ws_cols(line, m_lm.end(), m_end_col)
+        if next_pos >= len(line) or (next_col - m_end_col) > 4:
+            pushed.append(m_end_col + 1)
+            break
+        cur_base = next_col
+        pushed.append(cur_base)
+        cur_pos, cur_col = next_pos, next_col
+    return cur_pos, cur_col, cur_base, pushed
+
+
+def _match_fence_open_line(raw_line: str, list_content_col: int | None) -> tuple[str, int, int, list[int]] | None:
+    pos0, indent_cols = _advance_ws_cols(raw_line, 0, 0)
+    eff_col = None if (list_content_col is not None and indent_cols < list_content_col) else list_content_col
+    base_col = eff_col if eff_col is not None else 0
+    cur_pos, cur_col, cur_base = pos0, indent_cols, base_col
+    pushed: list[int] = []
+    while cur_col <= cur_base + 3 and (m_lm := _LIST_MARKER_TOKEN_RE.match(raw_line, cur_pos)):
+        m_end_col = cur_col + (m_lm.end() - cur_pos)
+        next_pos, next_col = _advance_ws_cols(raw_line, m_lm.end(), m_end_col)
+        if next_pos >= len(raw_line) or (next_col - m_end_col) > 4:
+            break
+        cur_base = next_col
+        pushed.append(cur_base)
+        cur_pos, cur_col = next_pos, next_col
+    if cur_col > cur_base + 3:
+        return None
+    m_open = _FENCE_STRIPPED_BACKTICK_RE.match(raw_line, cur_pos) or _FENCE_STRIPPED_TILDE_RE.match(raw_line, cur_pos)
+    return (m_open.group(1)[0], len(m_open.group(1)), cur_base, pushed) if m_open else None
+
+
+def _push_list_item_cols(line: str, cols_stack: list[int]) -> None:
+    _, cur_col = _advance_ws_cols(line, 0, 0)
+    while cols_stack and cur_col < cols_stack[-1]:
+        cols_stack.pop()
+    for nc in _scan_list_prefix(line, cols_stack[-1] if cols_stack else 0)[3]:
+        if not cols_stack or nc > cols_stack[-1]:
+            cols_stack.append(nc)
+
+
 def extract_atx_heading(line: str) -> tuple[int, str] | None:
-    """按 CommonMark 0.31 第 4.2 节解析 ATX 标题（支持空标题 `##` 与 `## ###`），返回 `(level, heading_text)`。"""
+    """按 CommonMark 0.31 第 4.2 节解析 ATX 标题，返回 (level, heading_text)。"""
     m = _ATX_HEADING_RE.match(line)
     if not m:
         return None
-    lvl = len(m.group(1))
-    rest = (m.group(2) or "").strip(" \t")
+    lvl, rest = len(m.group(1)), (m.group(2) or "").strip(" \t")
     if not rest or re.fullmatch(r"#+", rest):
         return lvl, ""
-    htext = re.sub(r"[ \t]+#+$", "", rest).strip(" \t")
-    return lvl, htext
+    return lvl, re.sub(r"[ \t]+#+$", "", rest).strip(" \t")
 
 
 def _scan_commonmark_body_lines(lines: list[str], start_lineno: int) -> tuple[list[dict[str, Any]], bool]:
-    """按 CommonMark 0.31 规则单趟扫描围栏（>=3 反引号无反引号 info 串 / >=3 波浪线）、4 空格或 Tab 缩进代码块、HTML 注释与引用块。"""
     records: list[dict[str, Any]] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    in_comment = False
-    in_inline_code = 0
-    in_indented_code = False
-    prev_block_break = True
-    list_content_col: int | None = None
+    in_fence, fence_char, fence_len, fence_base_col, fence_qdepth, fence_lcol = False, "", 0, 0, 0, 0
+    in_comment, in_inline_code, in_indented_code, prev_block_break = False, 0, False, True
+    list_cols: list[int] = []
+    quote_list_cols: list[int] = []
+    prev_qdepth, q_prev_break, q_in_indented = 0, True, False
     total_lines = len(lines)
+
+    def _emit(ln: int, raw: str, vis: str = "", *, fence: bool = False, delim: bool = False, ind: bool = False, quote: bool = False) -> None:
+        records.append({"lineno": ln, "raw": raw, "visible": vis, "in_fence": fence, "is_fence_delim": delim, "in_indented_code": ind, "in_quote": quote})
 
     for idx, raw_line in enumerate(lines):
         lineno = start_lineno + idx
-        if not in_fence:
-            if not in_comment and in_inline_code == 0 and not in_indented_code:
-                m_open = _BACKTICK_FENCE_OPEN_RE.match(raw_line) or _TILDE_FENCE_OPEN_RE.match(raw_line)
-                if m_open:
-                    in_fence = True
-                    fence_char = m_open.group(1)[0]
-                    fence_len = len(m_open.group(1))
-                    list_content_col = None
-                    prev_block_break = False
-                    records.append({
-                        "lineno": lineno,
-                        "raw": raw_line,
-                        "visible": "",
-                        "in_fence": True,
-                        "is_fence_delim": True,
-                        "in_indented_code": False,
-                        "in_quote": False,
-                    })
-                    continue
-        else:
-            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", raw_line):
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-                prev_block_break = True
-                records.append({
-                    "lineno": lineno,
-                    "raw": raw_line,
-                    "visible": "",
-                    "in_fence": True,
-                    "is_fence_delim": True,
-                    "in_indented_code": False,
-                    "in_quote": False,
-                })
+        if in_fence:
+            f_line = raw_line
+            if fence_qdepth > 0:
+                q_rf, q_df = _strip_quote_prefix(raw_line, base_col=fence_lcol, max_depth=fence_qdepth)
+                if q_df < fence_qdepth:
+                    in_fence, fence_char, fence_len, fence_base_col, fence_qdepth, fence_lcol = False, "", 0, 0, 0, 0
+                    prev_block_break = q_prev_break = True
+                else:
+                    f_line = q_rf
+            if in_fence:
+                close_pos, close_col = _advance_ws_cols(f_line, 0, 0)
+                in_qf = fence_qdepth > 0
+                if fence_base_col <= close_col <= fence_base_col + 3 and re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", f_line[close_pos:]):
+                    in_fence, fence_char, fence_len, fence_base_col, fence_qdepth, fence_lcol = False, "", 0, 0, 0, 0
+                    prev_block_break = q_prev_break = True
+                    _emit(lineno, raw_line, fence=True, delim=True, quote=in_qf)
+                else:
+                    _emit(lineno, raw_line, fence=True, quote=in_qf)
                 continue
-            records.append({
-                "lineno": lineno,
-                "raw": raw_line,
-                "visible": "",
-                "in_fence": True,
-                "is_fence_delim": False,
-                "in_indented_code": False,
-                "in_quote": False,
-            })
-            continue
 
+        q_depth = 0
+        q_cur_list: int | None = None
+        cur_list_col: int | None = list_cols[-1] if list_cols else None
         if not in_comment and in_inline_code == 0:
             if not raw_line.strip():
-                prev_block_break = True
-                records.append({
-                    "lineno": lineno,
-                    "raw": raw_line,
-                    "visible": "",
-                    "in_fence": False,
-                    "is_fence_delim": False,
-                    "in_indented_code": False,
-                    "in_quote": False,
-                })
+                prev_block_break, prev_qdepth, q_prev_break, q_in_indented = True, 0, True, False
+                quote_list_cols.clear()
+                _emit(lineno, raw_line)
                 continue
-            indent_cols = _leading_indent_cols(raw_line)
-            code_threshold = (list_content_col + 4) if list_content_col is not None else 4
-            if indent_cols >= code_threshold and (prev_block_break or in_indented_code):
-                in_indented_code = True
-                prev_block_break = False
-                records.append({
-                    "lineno": lineno,
-                    "raw": raw_line,
-                    "visible": raw_line,
-                    "in_fence": False,
-                    "is_fence_delim": False,
-                    "in_indented_code": True,
-                    "in_quote": False,
-                })
-                continue
-            in_indented_code = False
+            _, indent_cols = _advance_ws_cols(raw_line, 0, 0)
+            while list_cols and indent_cols < list_cols[-1]:
+                list_cols.pop()
+            cur_list_col = list_cols[-1] if list_cols else None
+            q_rest, q_depth = _strip_quote_prefix(raw_line, base_col=cur_list_col or 0)
+            if q_depth > 0:
+                in_indented_code = False
+                if q_depth != prev_qdepth:
+                    quote_list_cols.clear()
+                    q_prev_break, q_in_indented, prev_qdepth = True, False, q_depth
+                if q_rest.strip():
+                    _, q_indent = _advance_ws_cols(q_rest, 0, 0)
+                    while quote_list_cols and q_indent < quote_list_cols[-1]:
+                        quote_list_cols.pop()
+                    q_cur_list = quote_list_cols[-1] if quote_list_cols else None
+                    if q_indent >= ((q_cur_list + 4) if q_cur_list is not None else 4) and (q_prev_break or q_in_indented):
+                        q_in_indented, q_prev_break, prev_block_break = True, False, False
+                        _emit(lineno, raw_line, raw_line, ind=True, quote=True)
+                        continue
+                    q_in_indented = False
+                    if (qf_open := _match_fence_open_line(q_rest, q_cur_list)) is not None:
+                        in_fence, fence_qdepth, fence_lcol = True, q_depth, cur_list_col or 0
+                        fence_char, fence_len, fence_base_col, q_pushed = qf_open
+                        for pc in q_pushed:
+                            if not quote_list_cols or pc > quote_list_cols[-1]:
+                                quote_list_cols.append(pc)
+                        q_prev_break = prev_block_break = False
+                        _emit(lineno, raw_line, fence=True, delim=True, quote=True)
+                        continue
+                else:
+                    q_in_indented = False
+            else:
+                quote_list_cols.clear()
+                prev_qdepth, q_prev_break, q_in_indented = 0, True, False
+                if indent_cols >= ((cur_list_col + 4) if cur_list_col is not None else 4) and (prev_block_break or in_indented_code):
+                    in_indented_code, prev_block_break = True, False
+                    _emit(lineno, raw_line, raw_line, ind=True)
+                    continue
+                in_indented_code = False
+                if (f_open := _match_fence_open_line(raw_line, cur_list_col)) is not None:
+                    in_fence, fence_qdepth, fence_lcol = True, 0, 0
+                    fence_char, fence_len, fence_base_col, f_pushed = f_open
+                    for pc in f_pushed:
+                        if not list_cols or pc > list_cols[-1]:
+                            list_cols.append(pc)
+                    prev_block_break = False
+                    _emit(lineno, raw_line, fence=True, delim=True)
+                    continue
 
         visible_chars: list[str] = []
-        pos = 0
-        n = len(raw_line)
+        pos, n = 0, len(raw_line)
         while pos < n:
             if in_inline_code > 0:
                 close_bt = _find_matching_backticks(raw_line, pos, in_inline_code)
@@ -1419,18 +1305,14 @@ def _scan_commonmark_body_lines(lines: list[str], start_lineno: int) -> tuple[li
                     pos = n
                 else:
                     visible_chars.append(raw_line[pos:close_bt])
-                    pos = close_bt
-                    in_inline_code = 0
+                    pos, in_inline_code = close_bt, 0
             elif in_comment:
                 end_c = raw_line.find("-->", pos)
-                if end_c < 0:
-                    pos = n
-                else:
-                    in_comment = False
-                    pos = end_c + 3
+                pos, in_comment = (n, True) if end_c < 0 else (end_c + 3, False)
             else:
-                start_c = raw_line.find("<!--", pos)
-                bt_pos = raw_line.find("`", pos)
+                start_c, bt_pos = raw_line.find("<!--", pos), raw_line.find("`", pos)
+                while bt_pos >= 0 and _has_odd_backslashes(raw_line, bt_pos):
+                    bt_pos = raw_line.find("`", bt_pos + 1)
                 if bt_pos >= 0 and (start_c < 0 or bt_pos < start_c):
                     visible_chars.append(raw_line[pos:bt_pos])
                     bt_end = bt_pos
@@ -1442,18 +1324,18 @@ def _scan_commonmark_body_lines(lines: list[str], start_lineno: int) -> tuple[li
                         visible_chars.append(raw_line[bt_pos:close_same])
                         pos = close_same
                     else:
-                        found_later = False
+                        found_later, la_base = False, ((cur_list_col or 0) if q_depth > 0 else 0)
                         for la_idx in range(idx + 1, total_lines):
-                            la_line = lines[la_idx]
-                            if not la_line.strip() or _BACKTICK_FENCE_OPEN_RE.match(la_line) or _TILDE_FENCE_OPEN_RE.match(la_line):
+                            la_rest, la_qd = _strip_quote_prefix(lines[la_idx], base_col=la_base)
+                            la_lcol = q_cur_list if la_qd > 0 else cur_list_col
+                            if la_qd != q_depth or not la_rest.strip() or _match_fence_open_line(la_rest, la_lcol) is not None or _ATX_HEADING_RE.match(la_rest) or _LIST_MARKER_RE.match(la_rest):
                                 break
-                            if _find_matching_backticks(la_line, 0, k) >= 0:
+                            if _find_matching_backticks(la_rest, 0, k) >= 0:
                                 found_later = True
                                 break
                         if found_later:
-                            in_inline_code = k
+                            in_inline_code, pos = k, n
                             visible_chars.append(raw_line[bt_pos:])
-                            pos = n
                         else:
                             visible_chars.append(raw_line[bt_pos:bt_end])
                             pos = bt_end
@@ -1462,79 +1344,50 @@ def _scan_commonmark_body_lines(lines: list[str], start_lineno: int) -> tuple[li
                     pos = n
                 else:
                     visible_chars.append(raw_line[pos:start_c])
-                    in_comment = True
-                    pos = start_c + 4
+                    in_comment, pos = True, start_c + 4
 
         visible = "".join(visible_chars)
-        in_quote = bool(re.match(r"^ {0,3}>", visible))
-        if not visible.strip():
-            prev_block_break = True
-        elif _ATX_HEADING_RE.match(visible):
-            list_content_col = None
-            prev_block_break = True
+        in_quote = q_depth > 0 or bool(re.match(r"^ {0,3}>", visible))
+        tgt_vis = _strip_quote_prefix(visible, base_col=cur_list_col or 0, max_depth=q_depth)[0] if q_depth > 0 else visible
+        tgt_cols = quote_list_cols if q_depth > 0 else list_cols
+        if not tgt_vis.strip():
+            is_brk = True
+        elif _ATX_HEADING_RE.match(tgt_vis):
+            while tgt_cols and _leading_indent_cols(tgt_vis) < tgt_cols[-1]:
+                tgt_cols.pop()
+            is_brk = True
         else:
-            m_li = _LIST_MARKER_RE.match(visible)
-            if m_li:
-                marker_col = _leading_indent_cols(m_li.group(1))
-                list_content_col = marker_col + len(m_li.group(0)) - len(m_li.group(1))
-                prev_block_break = False
-            else:
-                cur_indent = _leading_indent_cols(visible)
-                if list_content_col is not None and cur_indent < list_content_col:
-                    list_content_col = None
-                prev_block_break = False
-        records.append({
-            "lineno": lineno,
-            "raw": raw_line,
-            "visible": visible,
-            "in_fence": False,
-            "is_fence_delim": False,
-            "in_indented_code": False,
-            "in_quote": in_quote,
-        })
+            _push_list_item_cols(tgt_vis, tgt_cols)
+            is_brk = False
+        if q_depth > 0:
+            q_prev_break, prev_block_break = is_brk, False
+        else:
+            prev_block_break = is_brk
+        _emit(lineno, raw_line, visible, quote=in_quote)
     return records, in_fence
 
 
 def parse_project_anchors(text: str) -> dict[str, Any]:
-    """基于严格 CommonMark 围栏状态机单源解析课题活档案（YAML Frontmatter、ATX 标题、四节/前提列表与键值表）。"""
+    """基于 CommonMark 围栏状态机单源解析课题基准文件（元数据、标题、四节结构与前提列表及键值表）。"""
     if not isinstance(text, str):
         return {
-            "valid": False,
-            "unclosed_fence": False,
-            "has_frontmatter": False,
-            "frontmatter": {},
-            "active_batch_id": "",
-            "last_reorganized_at": "",
-            "frontmatter_end_line": 0,
-            "frontmatter_errors": [{"code": "ANCHOR_INVALID_INPUT_TYPE"}],
-            "scanned_lines": [],
-            "h1_lines": [],
-            "h2_headings": [],
-            "heading_set_kind": None,
-            "h2_sections": [],
-            "sections_by_name": {},
-            "modeling_premise_items": [],
-            "modeling_premises": {},
-            "pending_parameters": [],
-            "rejected_branches": [],
+            "valid": False, "unclosed_fence": False, "has_frontmatter": False, "frontmatter": {},
+            "active_batch_id": "", "last_reorganized_at": "", "frontmatter_end_line": 0,
+            "frontmatter_errors": [{"code": "ANCHOR_INVALID_INPUT_TYPE"}], "scanned_lines": [],
+            "h1_lines": [], "h2_headings": [], "heading_set_kind": None, "h2_sections": [],
+            "sections_by_name": {}, "modeling_premise_items": [], "modeling_premises": {},
+            "pending_parameters": [], "rejected_branches": [],
         }
 
     norm_text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     all_lines = norm_text.split("\n") if norm_text else []
-
-    has_frontmatter = False
-    frontmatter: dict[str, str] = {}
-    frontmatter_end_line = 0
+    has_frontmatter, frontmatter, frontmatter_end_line = False, {}, 0
     frontmatter_errors: list[dict[str, Any]] = []
     body_start_idx = 0
 
     if all_lines and all_lines[0].strip() == "---":
         has_frontmatter = True
-        close_idx = -1
-        for i in range(1, len(all_lines)):
-            if all_lines[i].strip() == "---":
-                close_idx = i
-                break
+        close_idx = next((i for i in range(1, len(all_lines)) if all_lines[i].strip() == "---"), -1)
         if close_idx < 0:
             frontmatter_errors.append({"code": "ANCHOR_UNCLOSED_FRONTMATTER", "line": 1})
             body_start_idx = len(all_lines)
@@ -1555,28 +1408,19 @@ def parse_project_anchors(text: str) -> dict[str, Any]:
                 seen_fm_keys.add(k)
                 ok_sc, sc_val = _parse_frontmatter_scalar(raw_v)
                 if not ok_sc:
-                    frontmatter_errors.append({
-                        "code": "ANCHOR_INVALID_METADATA_VALUE",
-                        "key": k,
-                        "line": i + 1,
-                        "value": raw_v.strip(),
-                    })
+                    frontmatter_errors.append({"code": "ANCHOR_INVALID_METADATA_VALUE", "key": k, "line": i + 1, "value": raw_v.strip()})
                 else:
                     frontmatter[k] = sc_val
             body_start_idx = close_idx + 1
 
     scanned, unclosed_fence = _scan_commonmark_body_lines(all_lines[body_start_idx:], body_start_idx + 1)
-
     h1_lines: list[int] = []
-    top_headings: list[tuple[int, int, int, str]] = []  # (scanned_idx, lineno, level<=2, heading)
+    top_headings: list[tuple[int, int, int, str]] = []
     for s_idx, rec in enumerate(scanned):
         if rec["in_fence"] or rec["in_indented_code"] or rec["in_quote"]:
             continue
         vis = rec["visible"]
-        if not vis.strip():
-            continue
-        parsed_h = extract_atx_heading(vis)
-        if parsed_h is not None:
+        if vis.strip() and (parsed_h := extract_atx_heading(vis)) is not None:
             lvl, htext = parsed_h
             if lvl == 1:
                 h1_lines.append(int(rec["lineno"]))
@@ -1587,20 +1431,13 @@ def parse_project_anchors(text: str) -> dict[str, Any]:
     h2_headings: list[str] = []
     h2_sections: list[dict[str, Any]] = []
     sections_by_name: dict[str, dict[str, Any]] = {}
-
     for th_i, (s_idx, h_lineno, lvl, htext) in enumerate(top_headings):
         if lvl != 2:
             continue
         end_s_idx = top_headings[th_i + 1][0] if (th_i + 1 < len(top_headings)) else len(scanned)
         body_recs = scanned[s_idx + 1 : end_s_idx]
-        start_line = h_lineno + 1
-        end_line = int(body_recs[-1]["lineno"]) if body_recs else h_lineno
-
-        visible_lines: list[str] = []
-        prose_recs: list[str] = []
-        items: list[str] = []
-        kv_pairs: dict[str, str] = {}
-
+        start_line, end_line = h_lineno + 1, (int(body_recs[-1]["lineno"]) if body_recs else h_lineno)
+        visible_lines, prose_recs, items, kv_pairs = [], [], [], {}
         for r in body_recs:
             if r["in_fence"] or r["in_indented_code"]:
                 continue
@@ -1609,24 +1446,19 @@ def parse_project_anchors(text: str) -> dict[str, Any]:
             if r["in_quote"]:
                 continue
             prose_recs.append(vis_ln)
-            m_it = _LIST_ITEM_EXTRACT_RE.match(vis_ln)
-            if m_it:
+            if m_it := _LIST_ITEM_EXTRACT_RE.match(vis_ln):
                 item_txt = m_it.group(1).strip()
                 items.append(item_txt)
-                m_ikv = _ITEM_KV_RE.match(item_txt)
-                if m_ikv:
-                    k_clean = _strip_inline_md_decorations(m_ikv.group(1))
-                    v_clean = m_ikv.group(2).strip()
+                if m_ikv := _ITEM_KV_RE.match(item_txt):
+                    k_clean, v_clean = _strip_inline_md_decorations(m_ikv.group(1)), m_ikv.group(2).strip()
                     if k_clean and v_clean:
                         kv_pairs[k_clean] = v_clean
 
         p_i = 0
         while p_i + 1 < len(prose_recs):
-            ln_a = prose_recs[p_i]
-            ln_b = prose_recs[p_i + 1]
+            ln_a, ln_b = prose_recs[p_i], prose_recs[p_i + 1]
             if "|" in ln_a and "|" in ln_b:
-                hdr_cells = _split_gfm_cells(ln_a)
-                sep_cells = _split_gfm_cells(ln_b)
+                hdr_cells, sep_cells = _split_gfm_cells(ln_a), _split_gfm_cells(ln_b)
                 if len(hdr_cells) >= 2 and len(hdr_cells) == len(sep_cells) and _is_gfm_delimiter_row(sep_cells):
                     p_i += 2
                     while p_i < len(prose_recs):
@@ -1636,11 +1468,7 @@ def parse_project_anchors(text: str) -> dict[str, Any]:
                         row_cells = _split_gfm_cells(row_ln)
                         if len(row_cells) >= 2:
                             rk = _strip_inline_md_decorations(row_cells[0])
-                            rv = (
-                                row_cells[1].strip()
-                                if len(row_cells) == 2
-                                else " | ".join(c.strip() for c in row_cells[1:] if c.strip())
-                            )
+                            rv = row_cells[1].strip() if len(row_cells) == 2 else " | ".join(c.strip() for c in row_cells[1:] if c.strip())
                             if rk and rv:
                                 kv_pairs[rk] = rv
                         p_i += 1
@@ -1648,82 +1476,591 @@ def parse_project_anchors(text: str) -> dict[str, Any]:
             p_i += 1
 
         sec_obj: dict[str, Any] = {
-            "heading": htext,
-            "level": 2,
-            "heading_line": h_lineno,
-            "start_line": start_line,
-            "end_line": end_line,
-            "raw_body": "\n".join(str(r["raw"]) for r in body_recs),
-            "visible_lines": visible_lines,
-            "items": items,
-            "kv_pairs": kv_pairs,
+            "heading": htext, "level": 2, "heading_line": h_lineno, "start_line": start_line, "end_line": end_line,
+            "raw_body": "\n".join(str(r["raw"]) for r in body_recs), "visible_lines": visible_lines,
+            "items": items, "kv_pairs": kv_pairs,
         }
         h2_headings.append(htext)
         h2_sections.append(sec_obj)
-        if htext not in sections_by_name:
-            sections_by_name[htext] = sec_obj
+        sections_by_name.setdefault(htext, sec_obj)
 
     found_h2_tuple = tuple(h2_headings)
-    if found_h2_tuple == REQUIRED_ANCHOR_HEADINGS:
-        heading_set_kind: str | None = "required"
-    elif found_h2_tuple == LEGACY_ANCHOR_HEADINGS:
-        heading_set_kind = "legacy"
-    else:
-        heading_set_kind = None
+    heading_set_kind = "required" if found_h2_tuple == REQUIRED_ANCHOR_HEADINGS else ("legacy" if found_h2_tuple == LEGACY_ANCHOR_HEADINGS else None)
 
-    seen_prem_secs: set[int] = set()
-    modeling_premise_items: list[str] = []
-    modeling_premises: dict[str, str] = {}
+    seen_prem_secs, modeling_premise_items, modeling_premises = set(), [], {}
     for prem_name in ("modeling_premises", REQUIRED_ANCHOR_HEADINGS[0], LEGACY_ANCHOR_HEADINGS[0]):
-        sec = sections_by_name.get(prem_name)
-        if sec is not None and id(sec) not in seen_prem_secs:
+        if (sec := sections_by_name.get(prem_name)) is not None and id(sec) not in seen_prem_secs:
             seen_prem_secs.add(id(sec))
             modeling_premise_items.extend(sec["items"])
             modeling_premises.update(sec["kv_pairs"])
 
-    seen_pend_secs: set[int] = set()
-    pending_parameters: list[str] = []
+    seen_pend_secs, pending_parameters = set(), []
     for pend_name in ("pending_parameters", REQUIRED_ANCHOR_HEADINGS[2], LEGACY_ANCHOR_HEADINGS[2]):
-        sec = sections_by_name.get(pend_name)
-        if sec is not None and id(sec) not in seen_pend_secs:
+        if (sec := sections_by_name.get(pend_name)) is not None and id(sec) not in seen_pend_secs:
             seen_pend_secs.add(id(sec))
             pending_parameters.extend(sec["items"])
 
-    seen_rej_secs: set[int] = set()
-    rejected_branches: list[str] = []
+    seen_rej_secs, rejected_branches = set(), []
     for rej_name in ("rejected_branches", REQUIRED_ANCHOR_HEADINGS[3], LEGACY_ANCHOR_HEADINGS[3]):
-        sec = sections_by_name.get(rej_name)
-        if sec is not None and id(sec) not in seen_rej_secs:
+        if (sec := sections_by_name.get(rej_name)) is not None and id(sec) not in seen_rej_secs:
             seen_rej_secs.add(id(sec))
             rejected_branches.extend(sec["items"])
 
     has_unclosed_fm = any(e.get("code") == "ANCHOR_UNCLOSED_FRONTMATTER" for e in frontmatter_errors)
-    has_empty_premises_sec = (
-        "modeling_premises" in sections_by_name
-        and not modeling_premise_items
-        and not modeling_premises
-    )
-    valid = (not unclosed_fence) and (not has_unclosed_fm) and (not has_empty_premises_sec)
+    has_empty_premises_sec = "modeling_premises" in sections_by_name and not modeling_premise_items and not modeling_premises
+    return {
+        "valid": (not unclosed_fence) and (not has_unclosed_fm) and (not has_empty_premises_sec),
+        "unclosed_fence": unclosed_fence, "has_frontmatter": has_frontmatter, "frontmatter": frontmatter,
+        "active_batch_id": frontmatter.get("active_batch_id", ""), "last_reorganized_at": frontmatter.get("last_reorganized_at", ""),
+        "frontmatter_end_line": frontmatter_end_line, "frontmatter_errors": frontmatter_errors,
+        "scanned_lines": scanned, "h1_lines": h1_lines, "h2_headings": h2_headings,
+        "heading_set_kind": heading_set_kind, "h2_sections": h2_sections, "sections_by_name": sections_by_name,
+        "modeling_premise_items": modeling_premise_items, "modeling_premises": modeling_premises,
+        "pending_parameters": pending_parameters, "rejected_branches": rejected_branches,
+    }
+
+
+ANCHOR_RECOVERY_WARN_BYTES = 2020
+_LITE_ISO8601_WITH_SEC_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|z|([+-])(\d{2}):(\d{2}))$"
+)
+_LITE_REF_LABEL_PAT = r"((?:\\.|[^\[\]\\])+)"
+_LITE_REF_TITLE_PAT = r"(?:\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\))"
+_LITE_REF_DEF_RE = re.compile(
+    rf"^ {{0,3}}(?:>\s*)*\[{_LITE_REF_LABEL_PAT}\]:\s*(?:<([^>\n]+)>|(?![>])(\S+))(?:\s+({_LITE_REF_TITLE_PAT}))?\s*$"
+)
+_LITE_REF_HEAD_RE = re.compile(rf"^ {{0,3}}(?:>\s*)*\[{_LITE_REF_LABEL_PAT}\]:\s*$")
+_LITE_REF_DEST_RE = re.compile(rf"^\s*(?:>\s*)*(?:<([^>\n]+)>|(?![>])(\S+))(?:\s+({_LITE_REF_TITLE_PAT}))?\s*$")
+_LITE_REF_TITLE_LINE_RE = re.compile(rf"^\s*(?:>\s*)*{_LITE_REF_TITLE_PAT}\s*$")
+_LITE_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_LITE_HTML_ANCHOR_RE = re.compile(r"<(?:a(?:\s[^<>]*)?|/a)>", re.I)
+_LITE_AUTOLINK_URI_RE = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{0,31}:[^<>\s]+)>")
+_LITE_AUTOLINK_EMAIL_RE = re.compile(
+    r"<([A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)>"
+)
+_ID_CHAR = r"(?:(?![\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af])[^\W]|-)"
+
+
+def _is_md_punct(ch: str) -> bool:
+    return unicodedata.category(ch)[0] in ("P", "S")
+
+
+def _has_odd_backslashes(text: str, idx: int) -> bool:
+    p = idx - 1
+    while p >= 0 and text[p] == "\\":
+        p -= 1
+    return ((idx - 1 - p) & 1) == 1
+
+
+def _is_valid_iso8601_with_seconds(raw: str) -> bool:
+    if not (m := _LITE_ISO8601_WITH_SEC_RE.fullmatch(raw.strip())):
+        return False
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hour, minute, sec = int(m.group(4)), int(m.group(5)), int(m.group(6))
+    if not (2000 <= year <= 2099):
+        return False
+    if m.group(8) not in ("Z", "z"):
+        tz_h, tz_m = int(m.group(10)), int(m.group(11))
+        if tz_h > 14 or tz_m > 59 or (tz_h == 14 and tz_m != 0):
+            return False
+    try:
+        datetime.datetime(year, month, day, hour, minute, sec)
+    except ValueError:
+        return False
+    return True
+
+
+def _mask_inline_code_span_block(block: str) -> str:
+    out, i, n = [], 0, len(block)
+    while i < n:
+        if block[i] == "\\" and i + 1 < n:
+            out.append(block[i : i + 2]); i += 2
+        elif block[i] == "`":
+            j = i
+            while j < n and block[j] == "`": j += 1
+            cp = _find_matching_backticks(block, j, j - i)
+            if cp >= 0:
+                out.extend(ch if ch == "\n" else " " for ch in block[i:cp]); i = cp
+            else:
+                out.append(block[i:j]); i = j
+        else:
+            out.append(block[i]); i += 1
+    return "".join(out)
+
+
+def _strip_paired_inline_md_block(block: str) -> str:
+    chars, plain, i, n = [], [], 0, len(block)
+    while i < n:
+        if block[i] == "\\" and i + 1 < n and block[i + 1].isascii() and _is_md_punct(block[i + 1]):
+            chars.append(block[i + 1]); plain.append(False); i += 2
+        elif block[i] == "`":
+            j = i
+            while j < n and block[j] == "`": j += 1
+            cp = _find_matching_backticks(block, j, j - i)
+            seg = block[j : cp - (j - i)] if cp >= 0 else block[i:j]
+            chars.extend(seg); plain.extend([False] * len(seg)); i = cp if cp >= 0 else j
+        else:
+            chars.append(block[i]); plain.append(True); i += 1
+    m, p, delims = len(chars), 0, []
+    while p < m:
+        if plain[p] and chars[p] in "*_~":
+            ch, q = chars[p], p + 1
+            while q < m and plain[q] and chars[q] == ch: q += 1
+            if ch != "~" or q - p >= 2:
+                bc, ac = (chars[p - 1] if p else " "), (chars[q] if q < m else " ")
+                bw, aw = bc.isspace(), ac.isspace()
+                bp, ap = (not bw and _is_md_punct(bc)), (not aw and _is_md_punct(ac))
+                lf, rf = (not aw and (not ap or bw or bp)), (not bw and (not bp or aw or ap))
+                delims.append([p, q, ch, q - p, q - p, (lf and (not rf or bp)) if ch == "_" else lf, (rf and (not lf or ap)) if ch == "_" else rf])
+            p = q
+        else:
+            p += 1
+    drop, ci = [False] * m, 0
+    while ci < len(delims):
+        cd = delims[ci]
+        if not cd[6] or not cd[3]:
+            ci += 1; continue
+        oi = ci - 1
+        while oi >= 0:
+            od = delims[oi]
+            if od[2] == cd[2] and od[5] and od[3] and (od[2] != "~" or (od[3] >= 2 and cd[3] >= 2)):
+                if od[2] == "~" or not (((od[5] and od[6]) or (cd[5] and cd[6])) and (od[4] + cd[4]) % 3 == 0 and (od[4] % 3 or cd[4] % 3)):
+                    u = min(od[3], cd[3]) if od[2] == "~" else (2 if od[3] >= 2 and cd[3] >= 2 else 1)
+                    drop[od[1] - u : od[1]] = [True] * u; drop[cd[0] : cd[0] + u] = [True] * u
+                    od[1] -= u; od[3] -= u; cd[0] += u; cd[3] -= u
+                    for mid in range(oi + 1, ci): delims[mid][3] = 0
+                    break
+            oi -= 1
+        else:
+            ci += 1
+    return "".join(c for c, rm in zip(chars, drop, strict=True) if not rm)
+
+
+def _apply_per_md_para(text: str, fn: Any) -> str:
+    parts, buf = [], []
+    for ln in text.split("\n"):
+        if not ln.strip() or re.match(r"^ {0,3}>[ \t]*$", ln):
+            if buf: parts.append(fn("\n".join(buf))); buf.clear()
+            parts.append(ln)
+        elif _ATX_HEADING_RE.match(ln):
+            if buf: parts.append(fn("\n".join(buf))); buf.clear()
+            parts.append(fn(ln))
+        elif _LIST_MARKER_RE.match(ln) or (buf and re.match(r"^ {0,3}>", ln) and not re.match(r"^ {0,3}>", buf[0])):
+            if buf: parts.append(fn("\n".join(buf))); buf.clear()
+            buf.append(ln)
+        else:
+            buf.append(ln)
+    if buf: parts.append(fn("\n".join(buf)))
+    return "\n".join(parts)
+
+
+def _mask_inline_code_for_links(text: str) -> str:
+    return text if "`" not in text else _apply_per_md_para(text, _mask_inline_code_span_block)
+
+
+def _strip_paired_inline_md(text: str) -> str:
+    return text if not any(c in text for c in "*_~`\\") else _apply_per_md_para(text, _strip_paired_inline_md_block)
+
+
+def _is_exact_na_frontmatter_scalar(raw_val: Any) -> bool:
+    if not isinstance(raw_val, str):
+        return False
+    s = raw_val.strip()
+    if s.upper() == "N/A":
+        return True
+    if len(s) >= 2 and s[0] in ('"', "'") and s[-1] == s[0] and s[0] not in s[1:-1]:
+        return s[1:-1].strip().upper() == "N/A"
+    return False
+
+
+def _parse_lite_inline_dest(text: str, paren_idx: int, limit: int) -> tuple[str, int] | None:
+    def _skip_ws(idx: int) -> int:
+        while idx < limit and text[idx] in " \t\r\n":
+            if text[idx] == "\n" and idx + 1 < limit and text[idx + 1] == "\n": return -1
+            idx += 1
+        return idx
+
+    if paren_idx >= limit or text[paren_idx] != "(" or (p := _skip_ws(paren_idx + 1)) < 0: return None
+    if p < limit and text[p] == ")": return "", p + 1
+    if p >= limit: return None
+    if text[p] == "<":
+        q, buf = p + 1, []
+        while q < limit and text[q] not in ("\n", "<"):
+            if text[q] == "\\" and q + 1 < limit and text[q + 1] in "<>\\":
+                buf.append(text[q + 1]); q += 2
+            elif text[q] == ">":
+                dest, p = "".join(buf).strip(), q + 1; break
+            else:
+                buf.append(text[q]); q += 1
+        else: return None
+    else:
+        q, pdepth, buf = p, 0, []
+        while q < limit and text[q] not in " \t\r\n":
+            if text[q] == "\\" and q + 1 < limit and text[q + 1] in "()\\":
+                buf.append(text[q + 1]); q += 2; continue
+            if text[q] == "(": pdepth += 1
+            elif text[q] == ")":
+                if pdepth == 0: break
+                pdepth -= 1
+            buf.append(text[q]); q += 1
+        if pdepth != 0 or not buf: return None
+        dest, p = "".join(buf).strip(), q
+    ws0 = p
+    if (p := _skip_ws(p)) < 0: return None
+    if p < limit and text[p] == ")": return dest, p + 1
+    if p == ws0 or p >= limit or text[p] not in ('"', "'", "("): return None
+    opener, p, tdepth = text[p], p + 1, 1
+    while p < limit and tdepth > 0:
+        if text[p] == "\\" and p + 1 < limit: p += 2
+        elif text[p] == "\n" and p + 1 < limit and text[p + 1] == "\n": return None
+        elif opener == "(" and text[p] in "()":
+            tdepth += 1 if text[p] == "(" else -1; p += 1
+        elif opener != "(" and text[p] == opener:
+            tdepth, p = 0, p + 1
+        else: p += 1
+    if tdepth != 0 or (p := _skip_ws(p)) < 0:
+        return None
+    return (dest, p + 1) if (p < limit and text[p] == ")") else None
+
+
+def _extract_lite_md_links(
+    recs: list[dict[str, Any]], ref_defs: dict[str, str], ref_def_linenos: set[int]
+) -> tuple[list[tuple[int, str]], str]:
+    if not recs:
+        return [], ""
+    linenos, quote_mask, raw_vis, prev_ln = [], [], [], None
+    for r in recs:
+        ln_no = int(r["lineno"])
+        if prev_ln is not None and ln_no > prev_ln + 1:
+            linenos.append(prev_ln + 1); quote_mask.append(False); raw_vis.append("")
+        linenos.append(ln_no); quote_mask.append(bool(r.get("in_quote")))
+        if r.get("in_fence") or r.get("in_indented_code"):
+            raw_vis.append("")
+        elif ln_no in ref_def_linenos:
+            raw_vis.append(" " * len(str(r["visible"])))
+        else:
+            raw_vis.append(str(r["visible"]))
+        prev_ln = ln_no
+    joined = "\n".join(raw_vis)
+    masked = _mask_inline_code_for_links(joined)
+    links, remove_spans = [], []
+
+    def _scan_range(seg_start: int, seg_end: int) -> None:
+        i = seg_start
+        while i < seg_end:
+            ch = masked[i]
+            if ch == "\\" and i + 1 < seg_end: i += 2; continue
+            if ch == "<":
+                if m_tag := _LITE_HTML_ANCHOR_RE.match(masked, i, seg_end):
+                    remove_spans.append((i, m_tag.end()))
+                    i = m_tag.end(); continue
+                m_a = _LITE_AUTOLINK_URI_RE.match(masked, i, seg_end)
+                m_m = None if m_a else _LITE_AUTOLINK_EMAIL_RE.match(masked, i, seg_end)
+                if m_hit := (m_a or m_m):
+                    links.append((linenos[joined.count("\n", 0, i)], m_a.group(1) if m_a else f"mailto:{m_m.group(1)}"))
+                    remove_spans.extend(((i, i + 1), (m_hit.end() - 1, m_hit.end())))
+                    i = m_hit.end(); continue
+                i += 1; continue
+            b_open = (i + 1) if (ch == "!" and i + 1 < seg_end and masked[i + 1] == "[") else i
+            if masked[b_open] != "[": i += 1; continue
+            j, depth, ok_lbl = b_open + 1, 1, True
+            while j < seg_end and depth > 0:
+                if masked[j] == "\\" and j + 1 < seg_end: j += 2; continue
+                if masked[j] == "\n" and j + 1 < seg_end and masked[j + 1] == "\n": ok_lbl = False; break
+                if masked[j] == "[": depth += 1
+                elif masked[j] == "]":
+                    depth -= 1
+                    if depth == 0: break
+                    if j + 1 < seg_end and masked[j + 1] == "(" and (in_d := _parse_lite_inline_dest(masked, j + 1, seg_end)) is not None:
+                        j = in_d[1]; continue
+                j += 1
+            if not ok_lbl or depth != 0 or j >= seg_end: i += 1; continue
+            lineno, lbl_slice = linenos[joined.count("\n", 0, i)], masked[b_open + 1 : j]
+            label_norm = re.sub(r"\s+", " ", joined[b_open + 1 : j].strip()).lower()
+            matched_lk: tuple[int, str] | None = None
+            has_second_label = False
+            if j + 1 < seg_end and masked[j + 1] == "(" and (parsed_in := _parse_lite_inline_dest(masked, j + 1, seg_end)) is not None:
+                matched_lk = (parsed_in[1], parsed_in[0])
+            elif j + 1 < seg_end and masked[j + 1] == "[":
+                k, ref_ok = j + 2, True
+                while k < seg_end:
+                    if masked[k] == "\\" and k + 1 < seg_end: k += 2; continue
+                    if masked[k] == "[" or (masked[k] == "\n" and k + 1 < seg_end and masked[k + 1] == "\n"): ref_ok = False; break
+                    if masked[k] == "]": break
+                    k += 1
+                if ref_ok and k < seg_end and masked[k] == "]":
+                    has_second_label = True
+                    rk = re.sub(r"\s+", " ", joined[j + 2 : k].strip()).lower() or label_norm
+                    if rk in ref_defs: matched_lk = (k + 1, ref_defs[rk])
+            if matched_lk is None and not has_second_label and label_norm and label_norm in ref_defs:
+                matched_lk = (j + 1, ref_defs[label_norm])
+            if matched_lk is not None:
+                remove_spans.extend(((i, b_open + 1), (j, matched_lk[0])))
+                if "[" in lbl_slice or "<" in lbl_slice: _scan_range(b_open + 1, j)
+                if matched_lk[1]: links.append((lineno, matched_lk[1]))
+                i = matched_lk[0]; continue
+            i += 1
+
+    _scan_range(0, len(masked))
+    prose_chars: list[str] = []
+    for idx_r, (ln_s, is_q) in enumerate(zip(raw_vis, quote_mask, strict=True)):
+        if idx_r: prose_chars.append("\n")
+        prose_chars.extend([""] * len(ln_s) if is_q else list(ln_s))
+    for rs, re_idx in remove_spans:
+        for pos in range(rs, re_idx):
+            prose_chars[pos] = ""
+    return links, _strip_paired_inline_md("".join(prose_chars))
+
+
+def audit_project_anchors_lite(anchors_path: Path | str, repo_root: Path | str | None = None) -> dict[str, Any]:
+    """轻量静态核验课题 `.cae/project_anchors.md`（供 `--runtime-only` 环境直接使用）。"""
+    def _early_fail(code: str, *, root_str: str = "", **extra: Any) -> dict[str, Any]:
+        return {
+            "ok": False, "mode": "lite", "file": str(anchors_path), "repo_root": root_str, "utf8_bytes": 0,
+            "metadata": {}, "heading_set_kind": None, "sections": [], "checked_links": [],
+            "violation_count": 1, "violations": [{"code": code, "path": str(anchors_path), **extra}], "warnings": [],
+        }
+
+    if not isinstance(anchors_path, (str, os.PathLike)) or not is_safe_path_string(anchors_path):
+        return _early_fail("ANCHOR_UNSAFE_PATH")
+    raw_anc = strip_win_extended_drive(Path(anchors_path))
+    if ".." in raw_anc.parts:
+        return _early_fail("ANCHOR_UNSAFE_PATH")
+    exp_anc = raw_anc.expanduser()
+    try:
+        if is_reparse_or_link(exp_anc) or not is_safe_local_path(exp_anc):
+            return _early_fail("ANCHOR_UNSAFE_PATH")
+        abs_anc = exp_anc.absolute()
+        fs_anc = win_fs_path(abs_anc)
+        st_anc = fs_anc.lstat()
+    except FileNotFoundError:
+        return _early_fail("ANCHOR_FILE_NOT_FOUND")
+    except OSError as exc:
+        return _early_fail("ANCHOR_FILE_READ_FAILED", detail=str(exc))
+    if not stat.S_ISREG(st_anc.st_mode):
+        return _early_fail("ANCHOR_NOT_REGULAR_FILE")
+
+    if repo_root is not None:
+        if not isinstance(repo_root, (str, os.PathLike)) or not is_safe_path_string(repo_root):
+            return _early_fail("ANCHOR_INVALID_REPO_ROOT", repo_root_input=str(repo_root))
+        raw_root = strip_win_extended_drive(Path(repo_root))
+        if ".." in raw_root.parts:
+            return _early_fail("ANCHOR_INVALID_REPO_ROOT", repo_root_input=str(repo_root))
+        exp_root = raw_root.expanduser()
+        try:
+            abs_root_fs = win_fs_path(exp_root.absolute())
+            if is_reparse_or_link(exp_root) or not is_safe_local_path(exp_root) or not abs_root_fs.is_dir():
+                return _early_fail("ANCHOR_INVALID_REPO_ROOT", repo_root_input=str(repo_root))
+            root_bound = strip_win_extended_drive(abs_root_fs.resolve(strict=True))
+        except OSError:
+            return _early_fail("ANCHOR_INVALID_REPO_ROOT", repo_root_input=str(repo_root))
+    else:
+        default_root = (abs_anc.parent.parent
+                        if (abs_anc.parent.name == ".cae" and abs_anc.parent.parent != abs_anc.parent)
+                        else abs_anc.parent)
+        try:
+            root_bound = strip_win_extended_drive(win_fs_path(default_root).resolve(strict=True))
+        except FileNotFoundError:
+            return _early_fail("ANCHOR_FILE_NOT_FOUND")
+        except OSError as exc:
+            return _early_fail("ANCHOR_FILE_READ_FAILED", detail=str(exc))
+
+    try:
+        resolved_anc = strip_win_extended_drive(fs_anc.resolve(strict=True))
+    except FileNotFoundError:
+        return _early_fail("ANCHOR_FILE_NOT_FOUND", root_str=str(root_bound))
+    except OSError as exc:
+        return _early_fail("ANCHOR_FILE_READ_FAILED", root_str=str(root_bound), detail=str(exc))
+    if not resolved_anc.is_relative_to(root_bound):
+        return _early_fail("ANCHOR_FILE_OUTSIDE_REPO_ROOT", root_str=str(root_bound))
+
+    try:
+        raw_bytes = read_bounded_bytes(abs_anc, 256 * 1024)
+    except FileNotFoundError:
+        return _early_fail("ANCHOR_FILE_NOT_FOUND", root_str=str(root_bound))
+    except (ValueError, OSError) as exc:
+        return _early_fail("ANCHOR_FILE_READ_FAILED", root_str=str(root_bound), detail=str(exc))
+
+    violations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    utf8_bytes = len(raw_bytes)
+    if utf8_bytes > ANCHOR_RECOVERY_WARN_BYTES:
+        warnings.append({"code": "ANCHOR_RECOVERY_TRUNCATION_WARNING", "bytes": utf8_bytes, "max_bytes": ANCHOR_RECOVERY_WARN_BYTES})
+    if raw_bytes.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        violations.append({"code": "ANCHOR_UTF8_BOM_FORBIDDEN"})
+    if b"\x00" in raw_bytes:
+        violations.append({"code": "ANCHOR_CONTAINS_NUL_BYTE"})
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        violations.append({"code": "ANCHOR_INVALID_UTF8"})
+        return {
+            "ok": False, "mode": "lite", "file": str(anchors_path), "repo_root": str(root_bound),
+            "utf8_bytes": utf8_bytes, "metadata": {}, "heading_set_kind": None, "sections": [],
+            "checked_links": [], "violation_count": len(violations), "violations": violations, "warnings": warnings,
+        }
+
+    if raw_text.startswith("\ufeff"):
+        raw_text = raw_text.lstrip("\ufeff")
+    parsed = parse_project_anchors(raw_text)
+    if parsed["unclosed_fence"]:
+        violations.append({"code": "ANCHOR_UNCLOSED_FENCE"})
+    if parsed["valid"] is not True and not parsed["unclosed_fence"]:
+        if not any(e.get("code") == "ANCHOR_UNCLOSED_FRONTMATTER" for e in parsed["frontmatter_errors"]):
+            violations.append({"code": "ANCHOR_PARSE_INVALID"})
+
+    metadata: dict[str, str] = dict(parsed["frontmatter"])
+    if not parsed["has_frontmatter"]:
+        violations.append({"code": "ANCHOR_MISSING_FRONTMATTER", "line": 1})
+    for fm_err in parsed["frontmatter_errors"]:
+        if (fm_err.get("code") == "ANCHOR_INVALID_METADATA_VALUE" and fm_err.get("key") == "active_batch_id"
+                and _is_exact_na_frontmatter_scalar(fm_err.get("value"))
+                and not any(e.get("code") == "ANCHOR_DUPLICATE_METADATA_KEY" and e.get("key") == "active_batch_id"
+                            for e in parsed["frontmatter_errors"])):
+            metadata["active_batch_id"] = "N/A"
+            continue
+        violations.append(dict(fm_err))
+
+    active_batch = metadata.get("active_batch_id", "").strip()
+    if not active_batch and not any(v.get("key") == "active_batch_id" for v in violations):
+        violations.append({"code": "ANCHOR_MISSING_METADATA", "key": "active_batch_id"})
+    reorg_at = metadata.get("last_reorganized_at", "").strip()
+    if not reorg_at:
+        if not any(v.get("key") == "last_reorganized_at" for v in violations):
+            violations.append({"code": "ANCHOR_MISSING_METADATA", "key": "last_reorganized_at"})
+    elif not _is_valid_iso8601_with_seconds(reorg_at):
+        violations.append({"code": "ANCHOR_INVALID_METADATA_VALUE", "key": "last_reorganized_at",
+                           "value": reorg_at, "reason": "requires_iso8601_with_seconds_and_tz"})
+
+    h1_lines, h2_sections, h2_headings = list(parsed["h1_lines"]), list(parsed["h2_sections"]), list(parsed["h2_headings"])
+    if len(h1_lines) > 1:
+        violations.append({"code": "ANCHOR_MULTIPLE_H1_TITLES", "lines": h1_lines})
+    if h1_lines and h2_sections and any(ln > int(h2_sections[0]["heading_line"]) for ln in h1_lines):
+        violations.append({"code": "ANCHOR_H1_AFTER_H2", "lines": h1_lines})
+    if parsed["heading_set_kind"] not in ("required", "legacy"):
+        violations.append({"code": "ANCHOR_SECTION_STRUCTURE_INVALID", "expected": list(REQUIRED_ANCHOR_HEADINGS),
+                           "legacy_expected": list(LEGACY_ANCHOR_HEADINGS), "found": h2_headings})
+
+    scanned: list[dict[str, Any]] = list(parsed["scanned_lines"])
+    by_lineno = {int(r["lineno"]): r for r in scanned}
+    ref_defs: dict[str, str] = {}
+    ref_def_linenos: set[int] = set()
+
+    def _consume_opt_title(base_qd: int, next_idx: int) -> int:
+        if next_idx < len(scanned):
+            nxt_t = scanned[next_idx]
+            if not (nxt_t["in_fence"] or nxt_t["in_indented_code"]):
+                nxt_unq, nxt_qd = _strip_quote_prefix(str(nxt_t["visible"]))
+                if nxt_qd == base_qd and _LITE_REF_TITLE_LINE_RE.match(nxt_unq):
+                    ref_def_linenos.add(int(nxt_t["lineno"]))
+                    return 1
+        return 0
+
+    s_i = 0
+    while s_i < len(scanned):
+        rec = scanned[s_i]
+        if not (rec["in_fence"] or rec["in_indented_code"]):
+            vis_unq, rec_qd = _strip_quote_prefix(str(rec["visible"]))
+            if m_rd := _LITE_REF_DEF_RE.match(vis_unq):
+                rkey = re.sub(r"\s+", " ", m_rd.group(1).strip()).lower()
+                rtgt = (m_rd.group(2) or m_rd.group(3) or "").strip()
+                if rkey and rkey not in ref_defs:
+                    ref_defs[rkey] = rtgt
+                ref_def_linenos.add(int(rec["lineno"]))
+                s_i += 1 + (_consume_opt_title(rec_qd, s_i + 1) if m_rd.group(4) is None else 0)
+                continue
+            if (m_rh := _LITE_REF_HEAD_RE.match(vis_unq)) and s_i + 1 < len(scanned):
+                nxt = scanned[s_i + 1]
+                if not (nxt["in_fence"] or nxt["in_indented_code"]):
+                    nxt_unq, nxt_qd = _strip_quote_prefix(str(nxt["visible"]))
+                    if nxt_qd == rec_qd and (m_dst := _LITE_REF_DEST_RE.match(nxt_unq)):
+                        rkey = re.sub(r"\s+", " ", m_rh.group(1).strip()).lower()
+                        rtgt = (m_dst.group(1) or m_dst.group(2) or "").strip()
+                        if rkey and rkey not in ref_defs:
+                            ref_defs[rkey] = rtgt
+                        ref_def_linenos.update((int(rec["lineno"]), int(nxt["lineno"])))
+                        s_i += 2 + (_consume_opt_title(rec_qd, s_i + 2) if m_dst.group(3) is None else 0)
+                        continue
+        s_i += 1
+
+    for sec in h2_sections:
+        sec_recs = [by_lineno[ln] for ln in range(int(sec["start_line"]), int(sec["end_line"]) + 1)
+                    if ln in by_lineno and ln not in ref_def_linenos]
+        has_content = any((not r["in_fence"] and _strip_quote_prefix(str(r["visible"]))[0].strip())
+                          or (r["in_fence"] and not r["is_fence_delim"] and str(r["raw"]).strip()) for r in sec_recs)
+        if not has_content:
+            violations.append({"code": "ANCHOR_EMPTY_SECTION", "section": sec["heading"]})
+
+    checked_links: list[str] = []
+    sec2 = (parsed["sections_by_name"].get(REQUIRED_ANCHOR_HEADINGS[1])
+            or parsed["sections_by_name"].get(LEGACY_ANCHOR_HEADINGS[1]))
+    if sec2 is not None:
+        sec2_recs = [by_lineno[ln] for ln in range(int(sec2["start_line"]), int(sec2["end_line"]) + 1) if ln in by_lineno]
+        sec2_links, sec2_vis_text = _extract_lite_md_links(sec2_recs, ref_defs, ref_def_linenos)
+        if active_batch and active_batch.upper() != "N/A":
+            batch_re = rf"(?<!{_ID_CHAR}|#)(?<!{_ID_CHAR}\.){re.escape(active_batch)}(?!{_ID_CHAR}|\.{_ID_CHAR})"
+            if not re.search(batch_re, sec2_vis_text):
+                violations.append({"code": "ANCHOR_BATCH_ID_NOT_IN_SEC2", "active_batch_id": active_batch})
+
+        for lk_ln, raw_target in sec2_links:
+            low_raw = raw_target.lower()
+            if low_raw.startswith(("http://", "https://", "mailto:")) or raw_target.startswith("#"):
+                continue
+            decoded_rel = unquote(raw_target.split("#", 1)[0].split("?", 1)[0])
+            second_dec = unquote(decoded_rel)
+            has_ctrl = any(ord(c) < 32 or ord(c) == 127 for c in raw_target + decoded_rel)
+            bad_double_enc = ("%2e%2e" in decoded_rel.lower() or "%2e%2e" in second_dec.lower()
+                              or second_dec.startswith(("/", "\\", "~"))
+                              or (second_dec != decoded_rel and Path(second_dec).parts.count("..") > Path(decoded_rel).parts.count("..")))
+            if (not decoded_rel or has_ctrl or bad_double_enc or raw_target.startswith(("/", "\\", "~"))
+                    or decoded_rel.startswith(("/", "\\", "~", "%"))
+                    or _LITE_URI_SCHEME_RE.match(raw_target) or _LITE_URI_SCHEME_RE.match(decoded_rel)):
+                violations.append({"code": "ANCHOR_SEC2_NON_RELATIVE_LINK", "line": lk_ln, "target": raw_target})
+                continue
+            bad_seg = False
+            for seg in re.split(r"[\\/]+", decoded_rel):
+                if not seg or seg in (".", ".."):
+                    continue
+                if seg.endswith((".", " ")) or ":" in seg or seg.rstrip(". ").split(".", 1)[0].rstrip(". ").upper() in _WIN_RESERVED_DEVICE_NAMES:
+                    bad_seg = True
+                    break
+            if bad_seg:
+                violations.append({"code": "ANCHOR_SEC2_UNSAFE_LINK_PATH", "line": lk_ln, "target": raw_target})
+                continue
+            cand_raw = resolved_anc.parent / decoded_rel
+            try:
+                cand_norm = Path(os.path.normpath(str(cand_raw)))
+            except (ValueError, OSError):
+                violations.append({"code": "ANCHOR_SEC2_BROKEN_LINK", "line": lk_ln, "target": raw_target})
+                continue
+            if not cand_norm.is_relative_to(root_bound):
+                violations.append({"code": "ANCHOR_SEC2_LINK_ESCAPES_ROOT", "line": lk_ln, "target": raw_target, "repo_root": str(root_bound)})
+                continue
+            try:
+                if is_reparse_or_link(cand_norm) or not is_safe_local_path(cand_norm):
+                    violations.append({"code": "ANCHOR_SEC2_UNSAFE_LINK_TARGET", "line": lk_ln, "target": raw_target})
+                    continue
+                resolved_tgt = strip_win_extended_drive(win_fs_path(cand_norm).resolve())
+            except OSError:
+                violations.append({"code": "ANCHOR_SEC2_BROKEN_LINK", "line": lk_ln, "target": raw_target})
+                continue
+            if not resolved_tgt.is_relative_to(root_bound):
+                violations.append({"code": "ANCHOR_SEC2_LINK_ESCAPES_ROOT", "line": lk_ln, "target": raw_target, "repo_root": str(root_bound)})
+                continue
+            checked_links.append(raw_target)
+            try:
+                st_tgt = win_fs_path(resolved_tgt).lstat()
+            except OSError:
+                violations.append({"code": "ANCHOR_SEC2_BROKEN_LINK", "line": lk_ln, "target": raw_target})
+                continue
+            if decoded_rel.endswith(("/", "\\")) or not _valid_regular_nlink(st_tgt, allow_zero_nlink=_is_cloud_sync_path(resolved_tgt)):
+                violations.append({"code": "ANCHOR_SEC2_LINK_NOT_FILE", "line": lk_ln, "target": raw_target})
 
     return {
-        "valid": valid,
-        "unclosed_fence": unclosed_fence,
-        "has_frontmatter": has_frontmatter,
-        "frontmatter": frontmatter,
-        "active_batch_id": frontmatter.get("active_batch_id", ""),
-        "last_reorganized_at": frontmatter.get("last_reorganized_at", ""),
-        "frontmatter_end_line": frontmatter_end_line,
-        "frontmatter_errors": frontmatter_errors,
-        "scanned_lines": scanned,
-        "h1_lines": h1_lines,
-        "h2_headings": h2_headings,
-        "heading_set_kind": heading_set_kind,
-        "h2_sections": h2_sections,
-        "sections_by_name": sections_by_name,
-        "modeling_premise_items": modeling_premise_items,
-        "modeling_premises": modeling_premises,
-        "pending_parameters": pending_parameters,
-        "rejected_branches": rejected_branches,
+        "ok": len(violations) == 0, "mode": "lite", "file": str(anchors_path), "repo_root": str(root_bound),
+        "utf8_bytes": utf8_bytes, "metadata": metadata, "heading_set_kind": parsed["heading_set_kind"],
+        "sections": h2_headings, "checked_links": checked_links, "violation_count": len(violations),
+        "violations": violations, "warnings": warnings,
     }
 
 
@@ -1769,7 +2106,6 @@ def quote_sqlite_ident(name: str) -> str:
 
 
 def _sqlite_stat_sig(path: Path, *, optional: bool) -> tuple[int, int, int] | None:
-    """采集源文件 (st_ino, st_mtime_ns, st_size) 快照指纹，缺失且 optional=True 时返回 None。"""
     try:
         st = win_fs_path(path).lstat()
     except FileNotFoundError:
@@ -1780,7 +2116,6 @@ def _sqlite_stat_sig(path: Path, *, optional: bool) -> tuple[int, int, int] | No
 
 
 def _check_sqlite_journal(path: Path, *, allow_zero_nlink: bool) -> None:
-    """拒绝非空或非独立普通文件的经典回滚日志 -journal，防止只读快照读取未提交脏页。"""
     if not is_safe_local_path(path):
         raise ValueError(f"SQLite 回滚日志路径不安全: {path}")
     try:
@@ -1792,7 +2127,6 @@ def _check_sqlite_journal(path: Path, *, allow_zero_nlink: bool) -> None:
 
 
 def _rmtree_snap_dir(snap_dir: Path) -> None:
-    """清理私有快照临时目录，Windows 下对短暂句柄占用按 (0.01, 0.03, 0.08) 退避重试。"""
     import shutil
 
     fs_dir = win_fs_path(snap_dir)
@@ -1803,27 +2137,21 @@ def _rmtree_snap_dir(snap_dir: Path) -> None:
             shutil.rmtree(fs_dir)
             return
         except OSError as exc:
-            if (
-                os.name == "nt"
-                and (getattr(exc, "winerror", None) in (5, 32, 145) or isinstance(exc, PermissionError))
-                and idx < len(_WIN_SNAP_CLEANUP_DELAYS)
-            ):
+            if (os.name == "nt" and (getattr(exc, "winerror", None) in (5, 32, 145) or isinstance(exc, PermissionError))
+                    and idx < len(_WIN_SNAP_CLEANUP_DELAYS)):
                 time.sleep(delay)
                 continue
             shutil.rmtree(fs_dir, ignore_errors=True)
             return
 
 
+class _SqliteMemberBudgetExceeded(ValueError):
+    pass
+
+
 def _copy_sqlite_member(
-    src: Path,
-    dst: Path,
-    *,
-    max_bytes: int,
-    allow_zero_nlink: bool,
-    optional: bool,
-    allow_lock_skip: bool = False,
+    src: Path, dst: Path, *, max_bytes: int, allow_zero_nlink: bool, optional: bool, allow_lock_skip: bool = False,
 ) -> int:
-    """以 O_NOFOLLOW 与 fstat 身份校验分块流式有界复制单个 SQLite 主库或旁文件，返回实际复制字节数。"""
     if not is_safe_local_path(src):
         raise ValueError(f"SQLite 路径不安全: {src}")
     fs_src = win_fs_path(src)
@@ -1836,8 +2164,7 @@ def _copy_sqlite_member(
     if not _valid_regular_nlink(anchor, allow_zero_nlink=allow_zero_nlink):
         raise ValueError(f"SQLite 目标须为无硬链接的普通文件: {src}")
     if anchor.st_size > max_bytes:
-        raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
-
+        raise _SqliteMemberBudgetExceeded(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
     rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         rfd = os.open(fs_src, rflags)
@@ -1848,48 +2175,43 @@ def _copy_sqlite_member(
     except OSError as exc:
         if exc.errno == getattr(errno, "ELOOP", -1):
             raise ValueError(f"SQLite 路径为符号链接: {src}") from exc
+        if allow_lock_skip and (isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EAGAIN)
+                                or getattr(exc, "winerror", None) in (32, 33)):
+            if is_reparse_or_link(src):
+                raise ValueError(f"SQLite 路径为符号链接: {src}") from exc
+            return 0
         raise
-
     fs_dst = win_fs_path(dst)
-    wflags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    wfd: int | None = None
-    total = 0
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    wfd, total = None, 0
     try:
         opened = os.fstat(rfd)
-        if (
-            not os.path.samestat(opened, anchor)
-            or opened.st_nlink != anchor.st_nlink
-            or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)
-        ):
+        if (not os.path.samestat(opened, anchor) or opened.st_nlink != anchor.st_nlink
+                or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)):
             raise ValueError(f"读取前 SQLite 文件身份变化: {src}")
         if opened.st_size > max_bytes:
-            raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
+            raise _SqliteMemberBudgetExceeded(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
         wfd = os.open(fs_dst, wflags, 0o600 if os.name != "nt" else 0o666)
         while True:
             try:
                 chunk = os.read(rfd, _SQLITE_SNAPSHOT_CHUNK)
             except OSError as exc:
-                if allow_lock_skip and (
-                    exc.errno in (errno.EACCES, errno.EAGAIN)
-                    or getattr(exc, "winerror", None) in (32, 33)
-                ):
+                if allow_lock_skip and (isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EAGAIN)
+                                        or getattr(exc, "winerror", None) in (32, 33)):
                     os.close(wfd)
                     wfd = None
-                    with contextlib.suppress(OSError):
+                    try:
                         fs_dst.unlink()
+                    except OSError as unlink_exc:
+                        if fs_dst.exists():
+                            raise SnapshotConsistencyError(f"SQLite 旁文件不完整副本移除失败: {dst}") from unlink_exc
                     return 0
                 raise
             if not chunk:
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
+                raise _SqliteMemberBudgetExceeded(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
             view = memoryview(chunk)
             while view:
                 n = os.write(wfd, view)
@@ -1917,17 +2239,52 @@ _SNAP_DB = "snapshot.sqlite3"
 _SNAP_FILES = frozenset({_SNAP_DB, _SNAP_DB + "-wal", _SNAP_DB + "-shm"})
 
 
+def _is_pid_alive(pid: Any) -> bool:
+    if type(pid) is not int or pid <= 0 or pid > 0x7FFFFFFF:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_proc, wait_obj, close_h = kernel32.OpenProcess, kernel32.WaitForSingleObject, kernel32.CloseHandle
+        open_proc.argtypes, open_proc.restype = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE
+        wait_obj.argtypes, wait_obj.restype = (wintypes.HANDLE, wintypes.DWORD), wintypes.DWORD
+        close_h.argtypes, close_h.restype = (wintypes.HANDLE,), wintypes.BOOL
+        handle = open_proc(0x00100000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            return wait_obj(handle, 0) == 258
+        finally:
+            close_h(handle)
+    with contextlib.suppress(OSError):
+        for ln in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.startswith("State:"):
+                return "\tZ" not in ln and " Z " not in ln
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _snapshot_owner(workspace: Path) -> dict[str, Any]:
     clean_ws = strip_win_extended_drive(Path(workspace)).expanduser().absolute()
-    return {
-        "schema": 1,
-        "purpose": "uguard-readonly-sqlite-snapshot",
-        "workspace": os.path.normcase(str(clean_ws)),
-    }
+    return {"schema": 1, "purpose": "uguard-readonly-sqlite-snapshot", "workspace": os.path.normcase(str(clean_ws)), "pid": os.getpid()}
+
+
+def _matches_snapshot_owner(meta: Any, expected: dict[str, Any]) -> bool:
+    return (isinstance(meta, dict) and meta.get("schema") == expected["schema"]
+            and meta.get("purpose") == expected["purpose"] and meta.get("workspace") == expected["workspace"])
 
 
 def clean_sqlite_snapshot_workspace(ws_abs: Path, *, remove: bool = True) -> None:
-    """调用方须独占工作目录。核验归属后清理快照成员；无 owner.json 但为空且 mtime > 60s 的崩溃孤儿空目录自动回收。"""
+    """核验独占工作目录归属后清理快照成员，并对满 60 秒且原进程已退出的残留目录执行回收。"""
     if not is_safe_path_string(ws_abs):
         raise ValueError("SQLite 快照目录路径异常")
     ws_abs = strip_win_extended_drive(Path(ws_abs)).expanduser().absolute()
@@ -1949,27 +2306,42 @@ def clean_sqlite_snapshot_workspace(ws_abs: Path, *, remove: bool = True) -> Non
         if is_reparse_or_link(strip_win_extended_drive(entry)) or not _valid_regular_nlink(info, allow_zero_nlink=False):
             raise ValueError("SQLite 快照成员类型异常")
         members[entry.name] = info
+    now_ts = time.time()
     if not members:
-        if (time.time() - st.st_mtime) > _ORPHAN_EMPTY_SNAP_TTL_SEC:
+        if (now_ts - st.st_mtime) >= _ORPHAN_EMPTY_SNAP_TTL_SEC:
             if not os.path.samestat(st, fs_ws.lstat()):
                 raise ValueError("SQLite 快照目录身份已变化")
             if remove:
                 fs_ws.rmdir()
             return
         raise ValueError("SQLite 快照归属不符")
-    if "owner.json" not in members or json.loads(read_bounded_bytes(ws_abs / "owner.json", 16384)) != _snapshot_owner(ws_abs):
+    if "owner.json" not in members:
+        raise ValueError("SQLite 快照归属不符")
+    raw_owner = read_bounded_bytes(ws_abs / "owner.json", 16384)
+    expected_owner = _snapshot_owner(ws_abs)
+    owner_corrupt, owner_meta = False, None
+    if not raw_owner.strip():
+        owner_corrupt = True
+    else:
+        try:
+            owner_meta = json.loads(raw_owner.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            owner_corrupt = True
+    if owner_corrupt:
+        latest_mtime = max(st.st_mtime, *(m.st_mtime for m in members.values()))
+        m_pid = re.search(rb'"pid"\s*:\s*(-?\d+)', raw_owner)
+        stale_pid = int(m_pid.group(1)) if m_pid else None
+        if (now_ts - latest_mtime) < _ORPHAN_EMPTY_SNAP_TTL_SEC or (stale_pid is not None and _is_pid_alive(stale_pid)):
+            raise ValueError("SQLite 快照归属不符或残留目录未达回收阈值")
+    elif not _matches_snapshot_owner(owner_meta, expected_owner):
         raise ValueError("SQLite 快照归属不符")
     for name in sorted(members, key=lambda item: item == "owner.json"):
         if name == "owner.json" and not remove:
             continue
         path = fs_ws / name
         current = path.lstat()
-        if (
-            not os.path.samestat(st, fs_ws.lstat())
-            or not os.path.samestat(members[name], current)
-            or not _valid_regular_nlink(current, allow_zero_nlink=False)
-            or not is_safe_local_path(ws_abs / name)
-        ):
+        if (not os.path.samestat(st, fs_ws.lstat()) or not os.path.samestat(members[name], current)
+                or not _valid_regular_nlink(current, allow_zero_nlink=False) or not is_safe_local_path(ws_abs / name)):
             raise ValueError("SQLite 快照成员身份已变化")
         path.unlink()
     if remove:
@@ -1978,18 +2350,9 @@ def clean_sqlite_snapshot_workspace(ws_abs: Path, *, remove: bool = True) -> Non
 
 @contextlib.contextmanager
 def readonly_sqlite_snapshot(
-    db_path: Path,
-    *,
-    max_bytes: int = 512 * 1024 * 1024,
-    allow_zero_nlink: bool = False,
-    workspace_dir: Path | None = None,
+    db_path: Path, *, max_bytes: int = 512 * 1024 * 1024, allow_zero_nlink: bool = False, workspace_dir: Path | None = None,
 ) -> Iterator[sqlite3.Connection]:
-    """将 SQLite 主库及实际存在的 -wal/-shm 旁文件按总字节预算 max_bytes 复制到私有快照目录并执行只读完整性核验。
-
-    无论是受管 workspace_dir 还是临时 mkdtemp 目录，一律先写入 owner.json 再复制主库、-wal、-shm。
-    打开后执行 PRAGMA quick_check(1) == 'ok'；若复制前后文件指纹变化或只读打开/quick_check(1) 失败，
-    按有界退避重试至多 3 次（共 4 次尝试），仍失败则清理快照并抛出 SnapshotConsistencyError。
-    """
+    """将 SQLite 主库及旁文件有界复制至私有快照目录并校验 quick_check(1)，并发撕裂时退避重试至多 3 次。"""
     import sqlite3
     import tempfile
 
@@ -2010,9 +2373,7 @@ def readonly_sqlite_snapshot(
     if st.st_size > max_bytes:
         raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {db_path}")
 
-    wal_src = Path(str(clean) + "-wal")
-    shm_src = Path(str(clean) + "-shm")
-    journal_src = Path(str(clean) + "-journal")
+    wal_src, shm_src, journal_src = Path(str(clean) + "-wal"), Path(str(clean) + "-shm"), Path(str(clean) + "-journal")
     managed_root: Path | None = None
     if workspace_dir is not None:
         if not is_safe_path_string(workspace_dir):
@@ -2026,11 +2387,7 @@ def readonly_sqlite_snapshot(
         ws_nc = os.path.normcase(str(ws_abs))
         for src_cand in (clean, wal_src, shm_src, journal_src):
             src_nc = os.path.normcase(str(src_cand))
-            if (
-                src_nc == ws_nc
-                or src_nc.startswith(ws_nc.rstrip("\\/") + os.sep)
-                or ws_nc.startswith(src_nc.rstrip("\\/") + os.sep)
-            ):
+            if src_nc == ws_nc or src_nc.startswith(ws_nc.rstrip("\\/") + os.sep) or ws_nc.startswith(src_nc.rstrip("\\/") + os.sep):
                 raise ValueError(f"SQLite 快照工作目录不可与源数据库或旁文件重叠: {workspace_dir}")
         clean_sqlite_snapshot_workspace(ws_abs)
         _ensure_safe_parent(ws_abs, dir_mode=0o700)
@@ -2061,9 +2418,16 @@ def readonly_sqlite_snapshot(
         elif cur_dir is not None:
             _rmtree_snap_dir(cur_dir)
 
+    def _sample_sigs() -> tuple[Any, Any, Any, int]:
+        s_db = _sqlite_stat_sig(clean, optional=False)
+        s_wal = _sqlite_stat_sig(wal_src, optional=True)
+        s_shm = _sqlite_stat_sig(shm_src, optional=True)
+        tot = (s_db[2] if s_db else 0) + (s_wal[2] if s_wal else 0) + (s_shm[2] if s_shm else 0)
+        return s_db, s_wal, s_shm, tot
+
     snap_dir: Path | None = None
     conn: sqlite3.Connection | None = None
-    max_attempts = len(_SQLITE_SNAP_RETRY_DELAYS) + 1  # 4 attempts: initial + 3 retries
+    max_attempts = len(_SQLITE_SNAP_RETRY_DELAYS) + 1
     try:
         for attempt in range(max_attempts):
             if managed_root is not None:
@@ -2073,57 +2437,40 @@ def readonly_sqlite_snapshot(
                 if os.name != "nt":
                     with contextlib.suppress(OSError):
                         os.chmod(snap_dir, 0o700)
-                write_new_bytes(
-                    snap_dir / "owner.json",
-                    json.dumps(_snapshot_owner(snap_dir)).encode("utf-8"),
-                    dir_mode=0o700,
-                )
+                write_new_bytes(snap_dir / "owner.json", json.dumps(_snapshot_owner(snap_dir)).encode("utf-8"), dir_mode=0o700)
 
-            db_member_name = (
-                _SNAP_DB
-                if (managed_root is not None or clean.name.lower() == "owner.json")
-                else clean.name
-            )
+            db_member_name = _SNAP_DB if (managed_root is not None or clean.name.lower() == "owner.json") else clean.name
             snap_db = snap_dir / db_member_name
-            snap_wal = snap_dir / (snap_db.name + "-wal")
-            snap_shm = snap_dir / (snap_db.name + "-shm")
-            remaining = max_bytes
+            snap_wal, snap_shm, remaining = snap_dir / f"{snap_db.name}-wal", snap_dir / f"{snap_db.name}-shm", max_bytes
 
-            before_db = _sqlite_stat_sig(clean, optional=False)
-            before_wal = _sqlite_stat_sig(wal_src, optional=True)
-            before_shm = _sqlite_stat_sig(shm_src, optional=True)
+            before_db, before_wal, before_shm, before_total = _sample_sigs()
             _check_sqlite_journal(journal_src, allow_zero_nlink=allow_zero_nlink)
+            if before_total > max_bytes:
+                rc_db, rc_wal, rc_shm, rc_total = _sample_sigs()
+                _discard_current_attempt(snap_dir)
+                snap_dir = None
+                if (attempt > 0 or (rc_db, rc_wal, rc_shm) != (before_db, before_wal, before_shm)) and attempt < len(_SQLITE_SNAP_RETRY_DELAYS):
+                    time.sleep(_SQLITE_SNAP_RETRY_DELAYS[attempt])
+                    continue
+                if rc_total > max_bytes:
+                    raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {db_path}")
+                raise SnapshotConsistencyError(f"复制期间 SQLite 文件身份变化: {db_path}")
 
-            copied_db = _copy_sqlite_member(
-                clean,
-                snap_db,
-                max_bytes=remaining,
-                allow_zero_nlink=allow_zero_nlink,
-                optional=False,
-            )
-            remaining -= copied_db
-            copied_wal = _copy_sqlite_member(
-                wal_src,
-                snap_wal,
-                max_bytes=remaining,
-                allow_zero_nlink=allow_zero_nlink,
-                optional=True,
-                allow_lock_skip=False,
-            )
-            remaining -= copied_wal
-            copied_shm = _copy_sqlite_member(
-                shm_src,
-                snap_shm,
-                max_bytes=remaining,
-                allow_zero_nlink=allow_zero_nlink,
-                optional=True,
-                allow_lock_skip=True,
-            )
-            remaining -= copied_shm
+            try:
+                remaining -= _copy_sqlite_member(clean, snap_db, max_bytes=remaining, allow_zero_nlink=allow_zero_nlink, optional=False)
+                remaining -= _copy_sqlite_member(wal_src, snap_wal, max_bytes=remaining, allow_zero_nlink=allow_zero_nlink, optional=True)
+                remaining -= _copy_sqlite_member(shm_src, snap_shm, max_bytes=remaining, allow_zero_nlink=allow_zero_nlink, optional=True, allow_lock_skip=True)
+            except _SqliteMemberBudgetExceeded:
+                _discard_current_attempt(snap_dir)
+                snap_dir = None
+                if attempt < len(_SQLITE_SNAP_RETRY_DELAYS):
+                    time.sleep(_SQLITE_SNAP_RETRY_DELAYS[attempt])
+                    continue
+                if _sample_sigs()[3] > max_bytes:
+                    raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {db_path}") from None
+                raise SnapshotConsistencyError(f"复制期间 SQLite 文件身份变化: {db_path}") from None
 
-            after_db = _sqlite_stat_sig(clean, optional=False)
-            after_wal = _sqlite_stat_sig(wal_src, optional=True)
-            after_shm = _sqlite_stat_sig(shm_src, optional=True)
+            after_db, after_wal, after_shm, _ = _sample_sigs()
             _check_sqlite_journal(journal_src, allow_zero_nlink=allow_zero_nlink)
 
             if after_db != before_db or after_wal != before_wal:
@@ -2132,25 +2479,36 @@ def readonly_sqlite_snapshot(
                 if attempt < len(_SQLITE_SNAP_RETRY_DELAYS):
                     time.sleep(_SQLITE_SNAP_RETRY_DELAYS[attempt])
                     continue
+                if _sample_sigs()[3] > max_bytes:
+                    raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {db_path}")
                 raise SnapshotConsistencyError(f"复制期间 SQLite 文件身份变化: {db_path}")
 
             fs_snap_shm = win_fs_path(snap_shm)
-            if after_shm != before_shm and fs_snap_shm.exists():
-                with contextlib.suppress(OSError):
-                    fs_snap_shm.unlink()
-
             try:
+                if after_shm != before_shm and fs_snap_shm.exists():
+                    try:
+                        fs_snap_shm.unlink()
+                    except OSError as exc:
+                        raise SnapshotConsistencyError(f"SQLite 旁文件 -shm 已变化且临时副本移除失败: {snap_shm}") from exc
                 if fs_snap_shm.exists():
                     try:
                         conn = _open_ro_validated(snap_db)
                     except (sqlite3.DatabaseError, SnapshotConsistencyError):
-                        with contextlib.suppress(OSError):
+                        try:
                             fs_snap_shm.unlink()
+                        except OSError as exc:
+                            raise SnapshotConsistencyError(f"SQLite 旁文件 -shm 重建前移除失败: {snap_shm}") from exc
                         conn = _open_ro_validated(snap_db)
                 else:
                     conn = _open_ro_validated(snap_db)
             except (sqlite3.DatabaseError, SnapshotConsistencyError) as exc:
-                _discard_current_attempt(snap_dir)
+                try:
+                    _discard_current_attempt(snap_dir)
+                except OSError as cleanup_exc:
+                    if attempt >= len(_SQLITE_SNAP_RETRY_DELAYS):
+                        raise SnapshotConsistencyError(
+                            f"SQLite 只读快照一致性清理未完成 ({db_path}): {exc}"
+                        ) from cleanup_exc
                 snap_dir = None
                 if attempt < len(_SQLITE_SNAP_RETRY_DELAYS):
                     time.sleep(_SQLITE_SNAP_RETRY_DELAYS[attempt])
@@ -2165,6 +2523,54 @@ def readonly_sqlite_snapshot(
             with contextlib.suppress(sqlite3.Error, OSError):
                 conn.close()
         if managed_root is not None:
-            clean_sqlite_snapshot_workspace(managed_root)
+            if conn is None:
+                with contextlib.suppress(OSError):
+                    clean_sqlite_snapshot_workspace(managed_root)
+            else:
+                clean_sqlite_snapshot_workspace(managed_root)
         elif snap_dir is not None:
             _rmtree_snap_dir(snap_dir)
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="core.py",
+        description="L0 安全底座命令行工具（提供 --runtime-only 模式下的四节课题基准文件轻量静态核验）",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_anc = sub.add_parser("audit-anchors", help="静态核验课题 `.cae/project_anchors.md` 的元数据、四节结构与相对文件链接")
+    p_anc.add_argument(
+        "--anchors",
+        "--file",
+        dest="anchors",
+        default=".cae/project_anchors.md",
+        help="目标 `project_anchors.md` 文件路径（默认 `.cae/project_anchors.md`）",
+    )
+    p_anc.add_argument(
+        "--repo-root",
+        default="",
+        help="可选指定课题仓库根目录（默认按 .cae 父目录或文件所在目录推导）",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "audit-anchors":
+        anc_raw = str(args.anchors or "").strip()
+        if not anc_raw:
+            parser.error("--anchors 路径不能为空")
+        repo_arg_raw = args.repo_root
+        if repo_arg_raw is not None and repo_arg_raw != "" and not str(repo_arg_raw).strip():
+            parser.error("--repo-root 路径不能为空白字符串")
+        r_root: Path | None = Path(str(repo_arg_raw).strip()) if str(repo_arg_raw or "").strip() else None
+        res = audit_project_anchors_lite(Path(anc_raw), repo_root=r_root)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

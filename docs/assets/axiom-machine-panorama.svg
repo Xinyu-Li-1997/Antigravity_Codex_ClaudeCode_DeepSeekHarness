@@ -83,30 +83,32 @@ text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
 <text class="arr-lbl" x="305" y="258" text-anchor="middle">提交源码</text>
 <rect class="card-mid" x="330" y="84" width="332" height="366"/>
 <text class="sec-cyan" x="344" y="105">二、沙盒重编与三道核验（I2–I6, I8–I9）</text>
-<rect class="subcard" x="342" y="118" width="308" height="94"/>
-<text class="subhdr-cyan" x="350" y="137">第一道：原生解析器与白名单（I8, I9）</text>
-<text class="body" x="350" y="158">调用 Lean 原生解析器扫描全语法树</text>
-<text class="body" x="350" y="178">拦截 #eval、macro、syntax、elab、run_tac</text>
-<text class="muted-sm" x="350" y="198">禁属性修饰、项级 set_option 与额外公理</text>
-<line x1="496" y1="212" x2="496" y2="226" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
-<rect class="subcard" x="342" y="228" width="308" height="98"/>
-<text class="subhdr-cyan" x="350" y="247">第二道：受限 Ctx 与 ND(c)（I2, I3, I4）</text>
-<text class="body-xs" x="350" y="268">单构造子非递归 Ctx，禁 Subtype、Sigma 与新归纳</text>
-<text class="body-xs" x="350" y="288">禁止隐式类型类实例与 Sort 0 证明项字段</text>
-<text class="muted-xs" x="350" y="308">自动生成 ND(c)：载体至少二元、关系双向可满足</text>
-<line x1="496" y1="326" x2="496" y2="340" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
-<rect class="subcard" x="342" y="342" width="308" height="96"/>
-<text class="subhdr-cyan" x="350" y="361">第三道：沙盒重编与内核签名复核（I5, I6）</text>
-<text class="body-xs" x="350" y="382">忽略本地旧 .olean 缓存，于独立临时目录重编</text>
-<text class="body-xs" x="350" y="402">trustLevel = 0 内核重放并校验经典公理闭包</text>
-<text class="muted-xs" x="350" y="422">独立构造期望定理签名提交 addDeclCore 复核</text>
+<rect class="subcard" x="342" y="116" width="308" height="90"/>
+<text class="subhdr-cyan" x="350" y="134">第一道：原生解析器与语法白名单（I8, I9）</text>
+<text class="body-xs" x="350" y="153">编译前调用 Lean 原生解析器扫描全语法树</text>
+<text class="body-xs" x="350" y="171">拦截 #eval、macro、syntax、elab、run_tac</text>
+<text class="muted-xs" x="350" y="189">禁属性修饰、项级 set_option 与额外公理</text>
+<line x1="496" y1="206" x2="496" y2="218" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
+<rect class="subcard" x="342" y="220" width="308" height="90"/>
+<text class="subhdr-cyan" x="350" y="238">第二道：隔离沙盒重编与公理闭包（I5）</text>
+<text class="body-xs" x="350" y="257">忽略本地旧 .olean 缓存，于独立临时目录重编</text>
+<text class="body-xs" x="350" y="275">trustLevel = 0 内核重放并校验经典公理闭包</text>
+<text class="muted-xs" x="350" y="293">拦截 Lean.ofReduceBool 等编译器信任公理</text>
+<line x1="496" y1="310" x2="496" y2="322" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
+<rect class="subcard" x="342" y="324" width="308" height="116"/>
+<text class="subhdr-cyan" x="350" y="341">第三道：Ctx 文法、ND(c) 与槽位复核（I2–I4, I6）</text>
+<text class="body-xs" x="350" y="359">单构造子非递归 Ctx，禁 Subtype、Sigma、类型类与证明项</text>
+<text class="body-xs" x="350" y="377">生成 ND(c)：载体至少二元、关系双向可满足</text>
+<text class="muted-xs" x="350" y="395">已锁定配置可按 exempt_nd_fields 豁免指定载体或关系</text>
+<text class="muted-xs" x="350" y="413">model_pos 为独立正模型槽位（不由 delta_t3 隐式替代）</text>
+<text class="muted-xs" x="350" y="430">自构造期望签名提交 addDeclCore 独立复核全部槽位</text>
 <line x1="662" y1="267" x2="712" y2="267" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
 <text class="arr-lbl" x="688" y="258" text-anchor="middle">优先裁定</text>
 <rect class="card-out" x="714" y="84" width="462" height="366"/>
 <text class="sec-slate" x="728" y="105">三、命题诊断结论 claim_status（I7 矛盾阻断优先序 0 → 6）</text>
 <rect class="sub-red" x="726" y="118" width="438" height="74"/>
 <text class="alarm" x="734" y="136">[优先级 0a, 0b] KERNEL_ALARM 与 LOCK_BROKEN（最高级阻断）</text>
-<text class="body-xs" x="734" y="156">0a KERNEL_ALARM：证伴反例、否伴正例、矛盾伴模型，或必要与严格见证并存</text>
+<text class="body-xs" x="734" y="156">0a KERNEL_ALARM：证明与反例并存、否证与正例并存、矛盾伴模型，或必要与严格见证并存</text>
 <text class="muted-xs" x="734" y="176">0b LOCK_BROKEN：语法、Ctx 文法、公理闭包、签名或五文件锁定摘要未通过</text>
 <rect class="sub-orange" x="726" y="200" width="438" height="70"/>
 <text class="warn-orange" x="734" y="218">[优先级 1] PREMISES_INCONSISTENT（拦截矛盾前提伪证）</text>
@@ -115,7 +117,7 @@ text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
 <rect class="sub-green" x="726" y="278" width="438" height="76"/>
 <text class="ok" x="734" y="296">[优先级 2a, 2b] 有效证明与否证（绝对模型见证与相对相容结论）</text>
 <text class="ok-xs" x="734" y="316">2a PROVED · REFUTED：证出目标或否定，且具满足 ND(c) 与 Gamma 的模型</text>
-<text class="muted-xs" x="734" y="336">2b PROVED_RELATIVE · REFUTED_RELATIVE：已锁课题声明相对相容</text>
+<text class="muted-d" x="734" y="336">2b PROVED_RELATIVE · REFUTED_RELATIVE：已锁且声明相对相容、缺 ND(c) 模型但有证明或否证</text>
 <rect class="sub-cyan" x="726" y="362" width="438" height="76"/>
 <text class="subhdr-cyan-sm" x="734" y="380">[优先级 3, 4, 6] 独立、单向排除与开放状态（四态判定）</text>
 <text class="body-xs" x="734" y="400">3 INDEPENDENT：同时具备非退化正反模型，说明前提不足以推导或否证</text>
@@ -128,8 +130,8 @@ text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
 <text class="sec-purple" x="38" y="508">四、匿名化（I12）与定义人工复核</text>
 <rect class="subcard" x="36" y="518" width="260" height="68"/>
 <text class="badge" x="44" y="536">一对一标识符匿名化（anonymize, I12）</text>
-<text class="body-xs" x="44" y="555">非 Init 用户符号重命名为 Z_001 起</text>
-<text class="muted-xs" x="44" y="573">隔离重编校验匿名化前后逻辑等价</text>
+<text class="body-xs" x="44" y="555">重命名字段与非保留声明（跳过已有名称）</text>
+<text class="muted-xs" x="44" y="573">隔离重编校验匿名化前后定义体与定理类型一致</text>
 <rect class="subcard" x="36" y="596" width="260" height="64"/>
 <text class="subhdr-cyan-sm" x="44" y="614">audit-claim 回执回显定义供人工终审</text>
 <text class="body-xs" x="44" y="633">核对 Gamma、phi 与 delta 展开式</text>
@@ -137,12 +139,14 @@ text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
 <rect class="card-delta" x="324" y="488" width="852" height="182"/>
 <text class="sec-green" x="338" y="508">五、补充前提分类流向 delta_status（I10 语法预筛 → I11 见证分级）</text>
 <rect class="subcard" x="338" y="518" width="186" height="144"/>
-<text class="subhdr-cyan-sm" x="346" y="537">T0 有界展开语法预筛（I10）</text>
-<text class="body-d" x="346" y="560">64 轮展开（&lt;=10000 节点）</text>
-<text class="body-d" x="346" y="582">禁直接或间接引 Gamma 与目标</text>
-<text class="body-d" x="346" y="604">禁含非 Init、非 Ctx 常量</text>
-<text class="body-d" x="346" y="626">禁定义恒假并核验 cond_proof</text>
-<text class="muted-d" x="346" y="648">按模型见证分流至右侧四态</text>
+<text class="subhdr-cyan-sm" x="346" y="535">T0 语法预检与条件推导（I10）</text>
+<text class="body-d" x="346" y="553">语法预检（&lt;=512 辅助定义）</text>
+<text class="body-d" x="346" y="570">最多展开 64 轮（&lt;=10,000 节点）</text>
+<text class="body-d" x="346" y="587">禁止与 False 定义等价</text>
+<text class="body-d" x="346" y="604">禁直接或间接引 Gamma 与目标</text>
+<text class="body-d" x="346" y="621">展开后表达式禁含非 Init、非 Ctx 常量</text>
+<text class="body-d" x="346" y="638">与 cond_proof 条件推导联合核验</text>
+<text class="muted-d" x="346" y="654">按模型见证分流至右侧四态</text>
 <line x1="524" y1="590" x2="854" y2="590" stroke="#94a3b8" stroke-width="1.6"/>
 <circle cx="534" cy="590" r="2.5" fill="#94a3b8"/>
 <circle cx="854" cy="590" r="2.5" fill="#94a3b8"/>
@@ -159,13 +163,13 @@ text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
 <text class="body-d" x="874" y="555">通过 T0、cond_proof、逐项极小与联合相容见证</text>
 <text class="muted-d" x="874" y="572">且具必要性证明 delta_nec：在 Gamma 下与目标互推</text>
 <rect class="sub-amber" x="548" y="598" width="298" height="64"/>
-<text class="warn" x="556" y="616">UNWITNESSED（缺模型见证，须人工核查）</text>
+<text class="warn" x="556" y="616">UNWITNESSED（分级证据未齐备，须人工核查）</text>
 <text class="body-d" x="556" y="635">通过 T0 与 cond_proof，未齐备极小、相容及严格或必要见证</text>
-<text class="muted-d" x="556" y="652">未由机器排除内联改写，须人工核查展开式</text>
+<text class="muted-d" x="556" y="652">分级所需见证组合未齐备，须人工核查展开式</text>
 <rect class="sub-red" x="866" y="598" width="300" height="64"/>
 <text class="alarm" x="874" y="616">REJECTED（补充前提被拒收）</text>
-<text class="body-d" x="874" y="635">T0 未过（引 Gamma 或目标、外部常量或恒假）</text>
-<text class="muted-d" x="874" y="652">展开超万节点，或缺少有效条件推导 cond_proof</text>
+<text class="body-d" x="874" y="635">T0 未通过（引 Gamma 或目标、外部常量，或与 False 定义等价）</text>
+<text class="muted-d" x="874" y="652">展开超 10,000 节点，或缺少有效条件推导 cond_proof</text>
 <rect class="subcard" x="24" y="682" width="1152" height="26"/>
 <text class="mono" x="600" y="699" text-anchor="middle">图件核对: python3.14 -B -X utf8 runtime/axioms/cae_axioms.py export-panorama --check  |  内核重放: python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean</text>
 </svg>

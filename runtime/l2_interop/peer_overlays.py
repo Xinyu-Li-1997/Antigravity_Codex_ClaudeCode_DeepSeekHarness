@@ -36,6 +36,24 @@ except ModuleNotFoundError as _exc:
 
 
 _DSH_SKILL_PLUGINS: tuple[str, ...] = ("skill", "skill-filesystem", "tool-skill", "upstream-skills")
+_DSH_SUBAGENT_PLUGINS: tuple[str, ...] = (
+    "subagent",
+    "agent-team",
+    "tool-agent-team",
+    "subagent-spawn-in-process",
+    "subagent-fork-in-process",
+    "tool-subagent-control",
+    "tool-subagent",
+    "tool-subagent-fork",
+)
+_DSH_CLEAN_ISOLATION_PLUGINS: tuple[str, ...] = (
+    "web",
+    "web-search-deepseek",
+    "web-deepseek-api",
+    "web-fetch-http",
+    "tool-web",
+    "mcp-resources",
+)
 
 _OPENCODE_READONLY_ENV_FLAGS: dict[str, str] = {
     "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
@@ -136,7 +154,7 @@ def build_dsh_patch_overlay(
     ephemeral_root: str | Path = "",
     skills: bool = True,
 ) -> list[dict[str, Any]]:
-    """构造供 DSH `0.2.2+` 与 `0.3.0+` `--patch <file.json>` 使用的覆盖层数组。"""
+    """构造供 DSH `0.2.2+`、`0.3.0+` 与 `0.4.0+` `--patch <file.json>` 使用的覆盖层数组。"""
     model_clean = catalog.validate_model_name(model)
     effort_clean = catalog.validate_effort(effort, "dsh")
     overlay: list[dict[str, Any]] = []
@@ -157,8 +175,9 @@ def build_dsh_patch_overlay(
         if "provider" not in patch_cfg:
             patch_cfg["provider"] = "deepseek-official"
         overlay.append({"id": "agent-default-model", "config": patch_cfg})
+    overlay.extend({"id": name, "disabled": True} for name in _DSH_SUBAGENT_PLUGINS)
     if not skills:
-        overlay.extend({"id": name, "disabled": True} for name in _DSH_SKILL_PLUGINS)
+        overlay.extend({"id": name, "disabled": True} for name in (*_DSH_SKILL_PLUGINS, *_DSH_CLEAN_ISOLATION_PLUGINS))
     root_text = str(ephemeral_root).strip()
     if root_text:
         base_root = Path(root_text)
@@ -337,7 +356,10 @@ def _split_yaml_mapping_line(content: str) -> tuple[str, str] | None:
         tail = content[end_q + 1 :].lstrip(" \t")
         if not tail.startswith(":"):
             return None
-        return key_obj, tail[1:].strip()
+        after_colon = tail[1:]
+        if after_colon and after_colon[0] not in (" ", "\t"):
+            return None
+        return key_obj, after_colon.strip()
     if content[0] == "'":
         idx = 1
         end_q = -1
@@ -357,11 +379,14 @@ def _split_yaml_mapping_line(content: str) -> tuple[str, str] | None:
         tail = content[end_q + 1 :].lstrip(" \t")
         if not tail.startswith(":"):
             return None
-        return key_str, tail[1:].strip()
-    m_kv = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$", content)
+        after_colon = tail[1:]
+        if after_colon and after_colon[0] not in (" ", "\t"):
+            return None
+        return key_str, after_colon.strip()
+    m_kv = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(?:$|[ \t]+(.*)$)", content)
     if not m_kv:
         return None
-    return m_kv.group(1), m_kv.group(2).strip()
+    return m_kv.group(1), (m_kv.group(2) or "").strip()
 
 
 def _parse_opencode_frontmatter(text: str) -> dict[str, Any] | None:
@@ -686,7 +711,7 @@ def build_command(
                 raise ValueError("Antigravity 交互窗口模式不支持禁用技能（--disable-slash-commands 仅限无头打印模式），请改用后台 --preset clean 或保留技能启动交互模式。")
         else:
             print_timeout = f"{max(1, math.ceil(timeout))}s" if timeout > 0 else "0s"
-            cmd.extend(["--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", print_timeout])
+            cmd.extend(["--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", print_timeout, "--no-server"])
             if not skills:
                 cmd.append("--disable-slash-commands")
         cmd.extend(["--mode", "plan", "--sandbox"] if eff_readonly else ["--mode", "accept-edits"])
@@ -740,7 +765,7 @@ def build_command(
         else:
             cmd.extend(["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none"])
             if not skills:
-                cmd.append("--disable-slash-commands")
+                cmd.extend(["--disable-slash-commands", "--safe-mode"])
             if eff_readonly:
                 cmd.extend(["--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob"])
             else:

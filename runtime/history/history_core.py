@@ -347,9 +347,12 @@ def purge_excluded_pending(
             with contextlib.suppress(OSError, ValueError):
                 pstat = store.regular(pfile)
             if src_files:
+                excl_map = (cfg or {}).get("_excluded_seen_map")
                 for sf in src_files:
                     with contextlib.suppress(OSError, ValueError):
-                        collect.record_excluded_seen(state, sf, st=pstat)
+                        rec = collect.record_excluded_seen(state, sf)
+                        if isinstance(excl_map, dict):
+                            excl_map[rec["path_sha256"]] = rec
             elif pstat is not None:
                 with contextlib.suppress(OSError, ValueError):
                     collect.record_excluded_seen(state, pfile, st=pstat)
@@ -608,9 +611,12 @@ def flush(state, cfg, issues, *, selected=None, verified_sql=None, verified_sour
         staged.clear()
 
     def _drop_excluded_pending_file(pfile: Path, src_files: list[str] | tuple[str, ...] = ()) -> None:
+        excl_map = cfg.get("_excluded_seen_map")
         for sf in src_files:
             with contextlib.suppress(OSError, ValueError):
-                collect.record_excluded_seen(state, sf)
+                rec = collect.record_excluded_seen(state, sf)
+                if isinstance(excl_map, dict):
+                    excl_map[rec["path_sha256"]] = rec
         try:
             store.regular(pfile)
             core.win_fs_path(pfile).unlink()
@@ -736,7 +742,7 @@ def _source_cache(path, issues):
                             store._HEX.fullmatch(k) and type(v) is int and v > 0 for k, v in counts.items())):
                     raise ValueError("bad_cache_sql")
         return cache
-    except (ValueError, TypeError, KeyError, RecursionError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
         issues.append("invalid_source_cache")
         return {}
 
@@ -835,7 +841,8 @@ def _begin_scheduled_sync(
                 return None, {"status": "skipped", "reason": "schedule_cooldown"}
         elif last_success_dt is not None:
             elapsed = (now_dt - last_success_dt).total_seconds()
-            if 0 <= elapsed < base_interval * 60:
+            cooldown_sec = max(0, base_interval * 60 - 15)
+            if 0 <= elapsed < cooldown_sec:
                 return None, {"status": "skipped", "reason": "schedule_cooldown"}
 
     cloud_configured = bool(isinstance(cfg.get("dest"), str) and cfg["dest"].strip())
@@ -911,7 +918,7 @@ def _finish_scheduled_sync(
         and result.get("status") == "ok"
     )
     if full_ok:
-        next_dt = now_dt + dt.timedelta(minutes=base_interval)
+        next_dt = now_dt + dt.timedelta(seconds=max(0, base_interval * 60 - 15))
         sched.update(
             running=False,
             last_success_at=now_dt.isoformat(timespec="seconds"),
@@ -969,6 +976,8 @@ def _save_last_sync(state: Path, result: dict) -> None:
 
 def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=False, side=None, scheduled=False):
     issues: list[str] = []
+    cloud_issues: list[str] = []
+    storage_warnings: list[str] = []
     candidates = 0
     written = 0
     local_written = 0
@@ -976,10 +985,25 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
     eff_side = side or cfg.get("side")
     eff_excl = sanitize.effective_exclusions(cfg)
     cloud_configured = bool(isinstance(cfg.get("dest"), str) and cfg["dest"].strip())
+    storage_aborted = False
     if not dry:
-        query.ensure_state_layout(state)
-        if stop is None:
-            query.recover_index_state(state, cfg, issues, side=eff_side, scheduled=scheduled, strict_staging=False)
+        try:
+            store.check_storage_budget(
+                state,
+                cfg,
+                side=eff_side,
+                required_bytes=query._INDEX_CONTROL_BYTES,
+                is_rebuild=False,
+                scheduled=scheduled,
+                warnings_out=storage_warnings,
+            )
+            if stop is None and os.path.lexists(core.win_fs_path(state)):
+                query.recover_index_state(state, cfg, issues, side=eff_side, scheduled=scheduled, strict_staging=False)
+            query.ensure_state_layout(state)
+        except store.StorageBudgetError as exc:
+            if exc.reason not in issues:
+                issues.append(exc.reason)
+            storage_aborted = True
     online = store.check_destination(cfg) if cloud_configured else False
     masks = sanitize.safe_path(state / "redactions/stop-masks.json")
     stop_cwds = sanitize.safe_path(state / "redactions/stop-cwds.json")
@@ -1005,7 +1029,6 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
     if cwd_issue and stop is None and legacy is None:
         issues.append(cwd_issue)
     blocked_dsh_home = None if cfg.get("include_dsh_headless") else _dsh_home()
-    storage_warnings: list[str] = []
     excluded_seen_map = store.load_excluded_seen(state) if os.path.lexists(core.win_fs_path(state)) else {}
     stat_cache = store.load_source_stat_cache(state) if os.path.lexists(core.win_fs_path(state)) else {}
     local_docs_map = store.load_local_docs(state) if os.path.lexists(core.win_fs_path(state)) else {}
@@ -1019,11 +1042,12 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
         "_stop_cwd_issue": cwd_issue,
         "_pending_stop_keys": set(),
         "_require_origin": bool(cwd_issue and eff_excl),
-        "_cwd_map_path": stop_cwds if stop is not None and not dry else None,
+        "_cwd_map_path": stop_cwds if not dry else None,
         "_ext_snap_state": state if (not dry and stop is None) else None,
         "_ext_dry": bool(dry),
         "_sync_side": eff_side,
         "_unbound_pending_bytes": None,
+        "_unbound_local_bytes": 0,
         "_scheduled": bool(scheduled),
         "_storage_warnings": storage_warnings,
         "_excluded_seen_map": excluded_seen_map,
@@ -1034,11 +1058,11 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
         "_cloud_online": bool(online),
         "_saw_excluded": False,
     }
-    if not dry:
+    if not dry and not storage_aborted:
         purged = purge_excluded_pending(state, exclude=eff_excl, blocked_dsh_home=blocked_dsh_home, cfg=cfg, issues=issues)
         if purged > 0:
             cfg["_saw_excluded"] = True
-    if stop is not None and not dry and len(bound_dirs) >= store.STOP_CWD_LIMIT:
+    if stop is not None and not dry and not storage_aborted and len(bound_dirs) >= store.STOP_CWD_LIMIT:
         pending_stop_keys: set[str] = set()
         with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
             for pfile in store._pending_files(state):
@@ -1052,28 +1076,37 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
     cache_path = sanitize.safe_path(state / 'sources.json')
     cache = {}
     available = {}
-    storage_aborted = False
+    cloud_manifest_broken = False
     upsert_attempted = False
     upsert_failed_reason = ""
-    if online and stop is None and legacy is None:
+    if online and stop is None and legacy is None and not storage_aborted:
         if len(cfg["projects"]) > 1:
             cfg["_moves"] = {}
         if core.win_fs_path(cache_path).exists():
             previous = _source_cache(cache_path, issues)
-            ledger_docs = dict(store.load_ledger(cfg, store.owner(cfg))['docs'])
-            # 离线期间出现 A→B→A 时，云端旧 A 不能替代暂存 B 后的当前快照。
             try:
-                for rel in store.pending_paths(state):
-                    ledger_docs[rel] = {}
-            except (OSError, ValueError):
-                # 无法核对待交付记录时停止本轮，避免按旧摘要跳过变更或将全部历史重新入队。
-                issues.append("pending_unreadable")
-                storage_aborted = True
-            if full:
-                # 回填仍须重读所有现存原件，旧摘要仅用于证明归属变更和缺源 SQL 去重。
-                cfg.update(_prior_cache=previous, _prior_docs=ledger_docs)
-            else:
-                cache, available = previous, ledger_docs
+                ledger_docs = dict(store.load_ledger(cfg, store.owner(cfg))['docs'])
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                issues.append("invalid_manifest")
+                cloud_issues.append("invalid_manifest")
+                cloud_manifest_broken = True
+                ledger_docs = {}
+            if not cloud_manifest_broken:
+                # 离线期间出现 A→B→A 时，云端旧 A 不能替代暂存 B 后的当前快照。
+                try:
+                    for rel in store.pending_paths(state):
+                        ledger_docs[rel] = {}
+                except (OSError, ValueError):
+                    # 无法核对待交付记录时停止云端增量缓存跳过，但本机采集照常推进。
+                    issues.append("pending_unreadable")
+                    cloud_issues.append("pending_unreadable")
+                    cloud_manifest_broken = True
+            if not cloud_manifest_broken:
+                if full:
+                    # 回填仍须重读所有现存原件，旧摘要仅用于证明归属变更和缺源 SQL 去重。
+                    cfg.update(_prior_cache=previous, _prior_docs=ledger_docs)
+                else:
+                    cache, available = previous, ledger_docs
     try:
         for item, text in (() if storage_aborted else _documents(
             cfg, issues, decompress, legacy, stop, cache=cache, available=available,
@@ -1137,12 +1170,13 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
             store.save_source_stat_cache(state, stat_cache)
         except (OSError, ValueError, TypeError, RecursionError):
             issues.append("source_stat_cache_save_failed")
-    if not dry:
+    if not dry and not storage_aborted:
         purged_after = purge_excluded_pending(state, exclude=eff_excl, blocked_dsh_home=blocked_dsh_home, cfg=cfg, issues=issues)
         if purged_after > 0:
             cfg["_saw_excluded"] = True
-        if not storage_aborted and not upsert_attempted:
-            drain_res = store.drain_dirty_index_docs(state, cfg)
+        need_backfill_local = bool(full and (not cloud_configured or not online))
+        if need_backfill_local or not upsert_attempted:
+            drain_res = store.drain_dirty_index_docs(state, cfg, backfill_missing=need_backfill_local)
             if not drain_res.get("local_index_ok", True):
                 upsert_failed_reason = str(drain_res.get("index_error") or "index_busy")
                 if upsert_failed_reason not in issues:
@@ -1166,11 +1200,14 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
     }
     cache_status: dict = {"status": "skipped"}
     readback_status: dict = {"status": "skipped"}
-    cloud_issues: list[str] = []
 
-    if not dry:
+    if dry:
+        if os.path.lexists(core.win_fs_path(state)):
+            pending = store.pending_count(state, issues)
+    else:
         if storage_aborted:
             archive_status["status"] = "deferred"
+            archive_status["confirmed"] = False
             index_status = {"status": "deferred", "current": False}
         elif online:
             manifest_ok = False
@@ -1183,9 +1220,9 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
                                       verified_sources=seen, rebuild=full and not issues, observations=observations)
                 flush_issues = issues[pre_flush_idx:]
                 cloud_issues.extend(flush_issues)
-                manifest_ok = not any(issue.startswith("owner_manifest_") or issue in (
+                manifest_ok = not cloud_manifest_broken and not any(issue.startswith("owner_manifest_") or issue in (
                     "index_recovery_required", "pending_or_destination_invalid", "pending_unreadable",
-                    "pending_excluded_delete_failed",
+                    "pending_excluded_delete_failed", "invalid_manifest",
                 ) for issue in flush_issues)
                 archive_clean = manifest_ok and not flush_issues
                 archive_status = {
@@ -1240,6 +1277,10 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
                     readback_status = {"status": "deferred"}
             elif stop is None:
                 index_status = {"status": "deferred", "reason": "archive_incomplete", "current": False}
+                if legacy is None:
+                    readback_status = {"status": "deferred"}
+            if stop is None and legacy is None and readback_status.get("status") == "deferred":
+                cloud_issues.append("readback_deferred")
             for w in storage_warnings:
                 if w not in observations:
                     observations[w] += 1
@@ -1265,10 +1306,21 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
         elif not online and index_status.get("status") not in ("deferred", "partial"):
             index_status = {"status": "ok", "current": True}
 
-    local_capture_ok = not storage_aborted and not any(
-        x in issues
-        for x in ("pending_unreadable", "insufficient_disk_space", "host_disk_low", "host_disk_unknown", "unreadable_document")
+    capture_fail_codes = (
+        "pending_unreadable",
+        "insufficient_disk_space",
+        "host_disk_low",
+        "host_disk_unknown",
+        "unreadable_document",
+        "unreadable_transcript",
+        "unreadable_compressed",
+        "unreadable_directory",
+        "unreadable_legacy",
+        "unreadable_project_document",
     )
+    local_capture_ok = not storage_aborted and not any(x in issues for x in capture_fail_codes)
+    if not dry and not cloud_configured and not storage_aborted and not local_capture_ok:
+        archive_status = {"status": "partial", "confirmed": False, "written": local_written}
     cloud_sync_status = store.compute_cloud_sync_status(
         cfg,
         online=online,
@@ -1342,6 +1394,8 @@ def _config(state):
     store.owner(cfg)
     for alias in cfg["projects"].values():
         sanitize.label(alias)
+        if alias.casefold() == "unassigned":
+            raise ValueError("invalid_config")
     dest_clean = raw_dest.strip()
     if ((dest_clean and _overlap(state, Path(dest_clean))) or
             _overlap(state, _opencode_data_dir()) or
@@ -1397,29 +1451,62 @@ def _enable(state, args, prev, side):
         name, sep, folder = item.partition('=')
         if not sep or not folder or len(name) > 28:
             raise ValueError("bad_project")
+        proj_alias = sanitize.label(name)
+        if proj_alias.casefold() == "unassigned":
+            raise ValueError("bad_project")
         root = sanitize.safe_path(sanitize.policy_path(folder))
         if (not core.win_fs_path(root).is_dir() or root == Path.home() or root == Path(root.anchor)
                 or _overlap(root, state) or (dest is not None and _overlap(root, dest)) or _overlap(root, headless)
                 or _overlap(root, opencode_data)
                 or any(_overlap(root, p) for _, p in roots())):
             raise ValueError("unsafe_project")
-        projects[str(root)] = sanitize.label(name)
+        projects[str(root)] = proj_alias
     if dest is not None and any(_overlap(dest, Path(p)) for p in projects):
         raise ValueError("overlapping_destination")
-    if dest is not None:
-        library = store.enroll(dest, prev.get('library') if (prev and prev.get('library')) else None, args.dry_run,
-                               expected_sha256=expected)
-    else:
-        library = (prev.get('library') if (prev and prev.get('library')) else None) or secrets.token_hex(12)
     merged_exclude = sorted(
         {sanitize.normalize_exclude_rule(x) for x in (prev or {}).get('exclude', [])}
         | {sanitize.normalize_exclude_rule(x) for x in getattr(args, 'exclude', ())}
     )
+    merged_globs = (
+        sorted({sanitize.normalize_exclude_rule(x) for x in prev["exclude_globs"]})
+        if (prev and prev.get("exclude_globs"))
+        else None
+    )
+    if dest is not None:
+        prev_lib = prev.get("library") if (prev and prev.get("library")) else None
+        if prev and prev_dest:
+            enroll_expected = prev_lib
+            seed_lib = None
+        elif prev and not prev_dest:
+            if requested is not None:
+                enroll_expected = None
+                seed_lib = None
+            elif core.win_fs_path(dest / store.LIBRARY / store.MARKER).exists():
+                enroll_expected = prev_lib
+                seed_lib = None
+            else:
+                enroll_expected = None
+                seed_lib = prev_lib
+        else:
+            enroll_expected = None
+            seed_lib = None
+        library = store.enroll(
+            dest,
+            enroll_expected,
+            args.dry_run,
+            expected_sha256=expected,
+            seed_library=seed_lib,
+        )
+        if not args.dry_run and prev and prev_lib and library != prev_lib and os.path.lexists(core.win_fs_path(state)):
+            with contextlib.suppress(OSError, ValueError):
+                query._recover_or_prepare_staging(state, prev, prepare=False)
+    else:
+        library = (prev.get('library') if (prev and prev.get('library')) else None) or secrets.token_hex(12)
     cfg = {'schema': 1, 'enabled': True, 'device': prev['device'] if prev else dev_label + '-' + secrets.token_hex(8),
          'alias': dev_label, 'side': side, 'dest': str(dest) if dest is not None else "", 'projects': projects,
          'library': library, 'include_dsh_headless': include, 'exclude': merged_exclude}
-    if prev and prev.get("exclude_globs"):
-        cfg["exclude_globs"] = sorted({sanitize.normalize_exclude_rule(x) for x in prev["exclude_globs"]})
+    if merged_globs:
+        cfg["exclude_globs"] = merged_globs
     if prev and isinstance(prev.get("wsl_host_mount"), str) and prev["wsl_host_mount"].strip():
         cfg["wsl_host_mount"] = prev["wsl_host_mount"].strip()
     if expected and dest is not None:
@@ -1454,6 +1541,12 @@ def run(args, side, decompress, *, state_dir: str | Path | None = None):
         raise ValueError("invalid_state_dir")
     if args.action == "since":
         query.validate_since_args(args)
+    if args.action == "search":
+        query.validate_search_args(args)
+    if args.action == "import-legacy":
+        raw_legacy_src = getattr(args, "source", None)
+        if not isinstance(raw_legacy_src, str) or not raw_legacy_src.strip() or "\x00" in raw_legacy_src:
+            raise ValueError("invalid_legacy_source")
     scheduled = bool(getattr(args, "scheduled", False))
     dry = bool(getattr(args, 'dry_run', False))
     sched_interval = getattr(args, "interval_minutes", None)
@@ -1484,15 +1577,19 @@ def run(args, side, decompress, *, state_dir: str | Path | None = None):
 
     def execute():
         cfg = _config(state)
+        inherited_dest = False
         if args.action == 'init':
+            prev_dest = _text((cfg or {}).get("dest", "")).strip()
+            raw_arg_dest = _text(getattr(args, "dest", "")).strip()
+            inherited_dest = bool(not raw_arg_dest and prev_dest)
             cfg = _enable(state, args, cfg, side)
         if args.action == 'disable' and cfg:
             store.save(state / 'config.json', {**cfg, 'enabled': False})
             return {"status": "disabled"}
-        if args.action == 'status' and cfg:
-            return store.status(state, cfg)
-        if not cfg or not cfg["enabled"]:
+        if not cfg:
             return {"status": "skipped", "reason": "not_enabled"}
+        if args.action == 'status':
+            return store.status(state, cfg)
         if args.action == 'since':
             return query.since(state, cfg, args)
         if args.action == 'search':
@@ -1504,17 +1601,23 @@ def run(args, side, decompress, *, state_dir: str | Path | None = None):
                 os.path.lexists(fs_index.with_name(fs_index.name + ext)) for ext in ("-wal", "-shm", "-journal")
             )
             local_index_ok, _, wm = store._inspect_local_index_health_readonly(state)
-            cloud_st = store.compute_cloud_sync_status(cfg, online=online, pending_cnt=store.pending_count(state, []))
+            pending_issues: list[str] = []
+            pending_cnt = store.pending_count(state, pending_issues)
+            local_capture_ok = len(pending_issues) == 0
+            cloud_st = store.compute_cloud_sync_status(
+                cfg, online=online, pending_cnt=pending_cnt, cloud_issues=pending_issues,
+            )
             if not has_any_index:
+                miss_issues = (['index_missing'] if (online or not cloud_configured) else []) + pending_issues
                 return {
-                    'status': 'partial' if (online or not cloud_configured) else 'offline',
-                    'local_capture_ok': True,
+                    'status': 'partial' if (online or not cloud_configured or pending_issues) else 'offline',
+                    'local_capture_ok': local_capture_ok,
                     'local_index_ok': False,
                     'cloud_sync_status': cloud_st,
                     'reason': 'index_missing',
                     'count': 0,
                     'items': [],
-                    'issues': ['index_missing'] if (online or not cloud_configured) else [],
+                    'issues': list(dict.fromkeys(miss_issues)),
                     'source': 'local_index',
                 }
             try:
@@ -1523,54 +1626,75 @@ def run(args, side, decompress, *, state_dir: str | Path | None = None):
                 code = store._classify_sqlite_error(exc) if isinstance(exc, sqlite3.OperationalError) else 'index_unreadable'
                 return {
                     'status': code,
-                    'local_capture_ok': True,
+                    'local_capture_ok': local_capture_ok,
                     'local_index_ok': False,
                     'cloud_sync_status': cloud_st,
                     'reason': code,
                     'count': 0,
                     'items': [],
-                    'issues': [],
+                    'issues': list(pending_issues),
                     'source': 'local_index',
                 }
+            top_st = 'partial' if pending_issues else ('ok' if (online or not cloud_configured) else 'offline')
             return {
-                'status': 'ok' if (online or not cloud_configured) else 'offline',
-                'local_capture_ok': True,
+                'status': top_st,
+                'local_capture_ok': local_capture_ok,
                 'local_index_ok': local_index_ok,
                 'cloud_sync_status': cloud_st,
                 'watermarks': wm,
                 'count': len(data),
                 'items': data,
-                'issues': [],
+                'issues': list(pending_issues),
                 'source': 'local_index',
             }
+        if not cfg["enabled"]:
+            return {"status": "skipped", "reason": "disabled"}
         if args.action == 'reindex':
             issues: list[str] = []
             cloud_configured = bool(isinstance(cfg.get("dest"), str) and cfg["dest"].strip())
             online = store.check_destination(cfg) if cloud_configured else False
             if cloud_configured and not online:
                 drain_res = store.drain_dirty_index_docs(state, cfg)
+                inspected_ok, health_issue, wm_after = store._inspect_local_index_health_readonly(state)
+                pending_issues = []
+                store.pending_count(state, pending_issues)
+                if not drain_res["local_index_ok"] and drain_res.get("index_error"):
+                    issues.append(str(drain_res["index_error"]))
+                if health_issue and health_issue not in issues:
+                    issues.append(health_issue)
+                for pi in pending_issues:
+                    if pi not in issues:
+                        issues.append(pi)
+                eff_idx_ok = bool(drain_res["local_index_ok"] and inspected_ok)
                 return {
-                    'status': 'offline',
-                    'local_capture_ok': True,
-                    'local_index_ok': drain_res['local_index_ok'],
+                    'status': 'partial' if (not eff_idx_ok or issues) else 'offline',
+                    'local_capture_ok': len(pending_issues) == 0,
+                    'local_index_ok': eff_idx_ok,
                     'cloud_sync_status': 'pending',
                     'watermarks': {
-                        'capture_gen': drain_res['capture_gen'],
-                        'index_gen': drain_res['index_gen'],
-                        'dirty_doc_ids': drain_res['dirty_doc_ids'],
+                        'capture_gen': wm_after['capture_gen'],
+                        'index_gen': wm_after['index_gen'],
+                        'dirty_doc_ids': list(wm_after['dirty_doc_ids']),
                     },
                     'indexed': 0,
                     'issues': issues,
                     'offline_reason': store.diagnose_offline_reason(cfg),
                 }
             index_status, _ = _commit_index(state, cfg, issues, force=True, side=side)
-            local_index_ok, _, wm = store._inspect_local_index_health_readonly(state)
+            local_index_ok, health_issue2, wm = store._inspect_local_index_health_readonly(state)
+            if health_issue2 and health_issue2 not in issues:
+                issues.append(health_issue2)
+            pending_issues2: list[str] = []
+            pending_cnt2 = store.pending_count(state, pending_issues2)
+            for pi in pending_issues2:
+                if pi not in issues:
+                    issues.append(pi)
             return {
-                'status': 'partial' if issues else 'ok',
-                'local_capture_ok': True,
+                'status': 'partial' if (issues or not local_index_ok) else 'ok',
+                'local_capture_ok': len(pending_issues2) == 0,
                 'local_index_ok': local_index_ok,
                 'cloud_sync_status': store.compute_cloud_sync_status(
-                    cfg, online=online, pending_cnt=store.pending_count(state, []), cloud_issues=issues,
+                    cfg, online=online, pending_cnt=pending_cnt2, cloud_issues=issues,
                 ),
                 'watermarks': wm,
                 'indexed': index_status["indexed"],
@@ -1596,7 +1720,7 @@ def run(args, side, decompress, *, state_dir: str | Path | None = None):
             _save_last_sync(state, res)
             return res
         legacy = Path(args.source) if args.action == 'import-legacy' else None
-        return _sync(
+        sync_res = _sync(
             state,
             cfg,
             decompress,
@@ -1606,6 +1730,9 @@ def run(args, side, decompress, *, state_dir: str | Path | None = None):
             side=side,
             scheduled=False,
         )
+        if inherited_dest:
+            sync_res["inherited_dest"] = True
+        return sync_res
 
     if dry or readonly_action or (not core.win_fs_path(state).exists() and args.action != 'init'):
         return execute()
@@ -1623,12 +1750,42 @@ def on_stop(path, cwd, client, sid, decompress, *, state_dir: str | Path | None 
         try:
             locks.enter_context(core.advisory_file_lock(state / 'history.lock', dir_mode=0o700, timeout_sec=0.05))
         except TimeoutError:
-            return {"status": "skipped", "reason": "lock_busy", "total_exported": 0}
+            warnings: list[str] = []
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                cfg_ro = _config(state)
+                if cfg_ro and cfg_ro.get("enabled"):
+                    eff_excl = sanitize.effective_exclusions(cfg_ro)
+                    p_pol = sanitize.policy_path(path) if (path is not None and str(path).strip()) else None
+                    c_pol = sanitize.policy_path(cwd) if (cwd is not None and str(cwd).strip()) else None
+                    if p_pol is not None and eff_excl:
+                        denied_cwd = (
+                            str(c_pol)
+                            if (c_pol is not None and session_sources._denied_cwd([str(c_pol)], eff_excl))
+                            else (
+                                str(p_pol.absolute())
+                                if sanitize.is_excluded_path(p_pol.absolute(), eff_excl)
+                                else None
+                            )
+                        )
+                        if denied_cwd is not None:
+                            try:
+                                cwd_map = sanitize.safe_path(state / "redactions/stop-cwds.json")
+                                store.record_stop_cwd(p_pol, {**cfg_ro, "_cwd_map_path": cwd_map}, denied_cwd)
+                            except (OSError, ValueError):
+                                warnings.append("stop_cwd_persist_failed")
+                            try:
+                                collect.record_excluded_seen(state, p_pol)
+                            except (OSError, ValueError):
+                                warnings.append("excluded_state_persist_failed")
+            res: dict[str, object] = {"status": "skipped", "reason": "lock_busy", "total_exported": 0}
+            if warnings:
+                res["warnings"] = warnings
+            return res
         # 等锁期间可能已经停用采集或新增排除目录。
         cfg = _config(state)
         if cfg is None:
             return None
         if not cfg['enabled']:
-            return {'status': 'skipped', 'total_exported': 0}
+            return {'status': 'skipped', 'reason': 'disabled', 'total_exported': 0}
         data = _sync(state, cfg, decompress, stop=(path, cwd, client, sid))
         return {**data, "total_exported": data["written"]}

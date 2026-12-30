@@ -31,6 +31,7 @@ except ModuleNotFoundError as _exc:
 __all__ = (
     "safe_message",
     "clean",
+    "clean_stateful",
     "decode_lenient_escape_body",
     "decode_lenient_json_str",
     "is_hidden_kv",
@@ -61,7 +62,7 @@ _MASK = "[REDACTED]"
 
 
 # 仅完整同名的标准边界可整块替换。残缺头尾的检测接受制表符、换行及缺失空格。
-# 算法名中的单连字符不能跨越下一段分隔线，否则密文中的 END 会误吞正常尾标。
+# 算法名中的单连字符不能跨越下一段分隔线，否则密文中的 END 会错误匹配正常尾标。
 _KEY_LABEL = r"[A-Z0-9_\s]*(?:-(?!-)[A-Z0-9_\s]*)*PRIVATE\s*KEY(?:\s*BLOCK)?"
 _KEY_EDGE = r"(?<!-)-{3,}+\s*"
 PRIVATE_KEY_RE = re.compile(
@@ -79,7 +80,7 @@ _PRIVATE_KEY_MARKER_RE = re.compile(
 
 
 _AUTH_BEARER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:Authorization[ \t]*:[ \t]*)?(?:Bearer|(Basic))[ \t]+)"
+    r"(?i)(?<![A-Za-z0-9_-])((?:Authorization[ \t]*:(?:[ \t]*\r?\n[ \t]*|[ \t]*))?(?:Bearer|(Basic))(?:[ \t]*\r?\n[ \t]*|[ \t]+))"
     r"(?(2)(?=[A-Za-z0-9._~+/=-]{4})[A-Za-z0-9._~+/-]+|[A-Za-z0-9._~+/-]{6,})=*(?![A-Za-z0-9_-])"
 )
 
@@ -102,6 +103,17 @@ _SECRET_VALUE = (
 )
 
 
+_ENV_SECRET_VALUE = (
+    r"""(?:(?:"(?:\\[^\r\n]|[^"\\\r\n])*+"?|'(?:\\[^\r\n]|[^'\\\r\n])*+'?)[^\s,;}\]]*"""
+    r"""|(?:\\[^\r\n]|[^\s\\,;}\]])++)"""
+)
+
+
+_MULTILINE_QUOTED_SECRET_VALUE = (
+    r"""(?:"(?:\\[\s\S]|[^"\\])*+"|'(?:\\[\s\S]|[^'\\])*+')[^\s,;}\]]*"""
+)
+
+
 _CLI_FLAG_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(?:"
     rf"sshpass[ \t]+-p[ \t]*{_SECRET_VALUE}"
@@ -111,14 +123,42 @@ _CLI_FLAG_SECRET_RE = re.compile(
 )
 
 
-_ENV_KV_SECRET_RE = re.compile(
+_CLI_FLAG_ML_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?:"
+    rf"sshpass[ \t]+-p[ \t]*{_MULTILINE_QUOTED_SECRET_VALUE}"
+    rf"|--(?:password|passwd|api[_-]?key|secret|token)(?:[ \t]+|=){_MULTILINE_QUOTED_SECRET_VALUE}"
+    r"""|send(?:[ \t]+--)?[ \t]+(?:"(?:\\[\s\S]|[^"\\])*\\r"|'(?:\\[\s\S]|[^'\\])*\\r')"""
+    r")"
+)
+
+
+_NON_CRED_CAMEL_PASS_PREFIX = (
+    r"(?<!(?<![A-Za-z])[Bb]y)"
+    r"(?<!(?<![A-Za-z])(?:[Ll]ow|[Aa]ll|[Cc]om))"
+    r"(?<!(?<![A-Za-z])(?:[Hh]igh|[Bb]and))"
+    r"(?<!By)(?<!Low|All|Com)(?<!High|Band)"
+)
+
+
+_ENV_KV_PREFIX_PAT = (
     r"(?i)(?<![A-Za-z0-9_.-])"
-    r"(['\"]?(?:[A-Za-z0-9_.-]{0,96}?[_.-])?"
+    r"(['\"]?(?:(?:[A-Za-z0-9_.-]{0,96}?[_.-])?"
     r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-]?access[_-]?key|[_-]?key)?|"
-    r"private[_-]?key|client[_-]?secret|passwd|password|credential|auth[_-]?header|"
-    r"auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?id|conversation[_-]?id|"
-    r"thread[_-]?id|token|secret)['\"]?[ \t]*[:=][ \t]*+)"
-    rf"(?!\[REDACTED\](?:\s|$)){_SECRET_VALUE}"
+    r"private[_-]?key|client[_-]?secret|passwd|password|passphrase|passcode|passkey|pass|"
+    r"credential|auth[_-]?header|auth[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"session[_-]?id|conversation[_-]?id|thread[_-]?id|token|secret)"
+    rf"|(?-i:(?:[A-Za-z0-9_.-]{{0,96}}?[_.-])?[A-Za-z0-9]{{0,95}}[a-z0-9]{_NON_CRED_CAMEL_PASS_PREFIX}Pass))"
+    r"['\"]?[ \t]*[:=][ \t]*+)"
+)
+
+
+_ENV_KV_SECRET_RE = re.compile(
+    rf"{_ENV_KV_PREFIX_PAT}(?!\[REDACTED\](?:[\s,;}}\]]|$)){_ENV_SECRET_VALUE}"
+)
+
+
+_ENV_KV_ML_SECRET_RE = re.compile(
+    rf"{_ENV_KV_PREFIX_PAT}(?!\[REDACTED\](?:[\s,;}}\]]|$)){_MULTILINE_QUOTED_SECRET_VALUE}"
 )
 
 
@@ -139,32 +179,60 @@ _HOME_SEG = r"""[^\\/\s`"')\]}>,;]+"""
 _HOME_TAIL_SEG = r"""[^\\/\s`")\]}>,;]+"""
 
 
+_HOME_TAIL_NAME_WORD = r"""(?-i:[A-Z0-9\u00c0-\u00de])[A-Za-z0-9.'\u00c0-\u024f-]*"""
+
+
+_HOME_QUOTED_SPACE = re.compile(
+    rf"""(?i)(?<=["'`=])(?:[a-z]:[\\/]+users[\\/]+|/mnt/[a-z]/users/|/Users/){_HOME_SEG}"""
+    rf"""(?: (?!{_HOME_PREP_STOP}\b)[A-Za-z0-9.'\u00c0-\u024f-]+){{1,4}}(?=["'`\r\n])"""
+)
+
+
 _HOME = re.compile(
     rf"(?i)(?:"
-    rf"[a-z]:\\+users\\+(?:{_HOME_SEG}(?: (?!{_HOME_PREP_STOP}\b)[\w.'-]+){{0,4}}(?=\\)|{_HOME_TAIL_SEG})"
-    rf"|(?:[a-z]:/+users/+|/mnt/[a-z]/users/|/Users/)(?:{_HOME_SEG}(?: (?!{_HOME_PREP_STOP}\b)[\w.'-]+){{0,4}}(?=/)|{_HOME_TAIL_SEG})"
+    rf"[a-z]:\\+users\\+(?:{_HOME_SEG}(?: (?!{_HOME_PREP_STOP}\b)[\w.'-]+){{0,4}}(?=\\)|{_HOME_SEG}(?: (?!{_HOME_PREP_STOP}\b){_HOME_TAIL_NAME_WORD}){{1,4}}|{_HOME_TAIL_SEG})"
+    rf"|(?:[a-z]:/+users/+|/mnt/[a-z]/users/|/Users/)(?:{_HOME_SEG}(?: (?!{_HOME_PREP_STOP}\b)[\w.'-]+){{0,4}}(?=/)|{_HOME_SEG}(?: (?!{_HOME_PREP_STOP}\b){_HOME_TAIL_NAME_WORD}){{1,4}}|{_HOME_TAIL_SEG})"
     rf"|/home/(?:{_HOME_SEG}(?=/)|{_HOME_TAIL_SEG})"
     rf"|[\\/]{{2,4}}wsl(?:\.localhost|\$)[\\/]{{1,2}}{_HOME_SEG}[\\/]{{1,2}}home[\\/]{{1,2}}(?:{_HOME_SEG}(?=[\\/])|{_HOME_TAIL_SEG})"
     rf")"
 )
 
 
+_IPV6_NO_PREV_HEXTET = (
+    r"(?<!(?<![A-Za-z0-9_])[0-9a-f]:)"
+    r"(?<!(?<![A-Za-z0-9_])[0-9a-f]{2}:)"
+    r"(?<!(?<![A-Za-z0-9_])[0-9a-f]{3}:)"
+    r"(?<!(?<![A-Za-z0-9_])[0-9a-f]{4}:)"
+)
+
+
 _LOCATION = re.compile(
     r"(?i)(?<![0-9.])(?:(?:10|127)(?:\.\d{1,3}){3}"
     r"|(?:192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2})(?![0-9]|\.\d)"
-    r"|(?<![0-9a-f:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+(?![0-9a-f:])"
-    r"|(?<![0-9a-f:-])[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}(?![0-9a-f:-])"
+    rf"|(?<![0-9a-f])(?<!::){_IPV6_NO_PREV_HEXTET}(?:f[cd][0-9a-f]{{2}}|fe[89ab][0-9a-f])"
+    r"(?:::[0-9a-f]{0,4}(?::[0-9a-f]{1,4})*|(?::[0-9a-f]{1,4})+(?:::[0-9a-f]{0,4}(?::[0-9a-f]{1,4})*)?)(?:%[A-Za-z0-9_.-]+)?(?![0-9a-f]|:[0-9a-f])"
+    r"|(?<![0-9a-f])(?<!(?<![A-Za-z0-9_])[0-9a-f]{2}[:-])[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}(?![0-9a-f]|\1[0-9a-f]{2}(?![A-Za-z0-9_]))"
 )
 
 
-# 链接采用 ASCII 环视与可打印 ASCII 主体，防止吞并紧随其后的中日韩正文字符。
+# 链接采用纯 ASCII 协议头与环视，允许主机名起始处出现合法 IPv6 方括号字面量，并按平衡圆括号续扫嵌套参数。
+_URL_CHAR = r"!#-&*-;=?-Z\\^_a-z{|}~"
+_URL_PAREN_CHAR = r"!#-&*-;=?-_a-z{|}~"
+_IPV6_HOST_PAT = r"\[(?=[0-9A-Fa-f:.]*:)[0-9A-Fa-f:.]+(?:%25[A-Za-z0-9_.-]+)?\]"
 _LINK = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_.+-])[a-z][a-z0-9+.-]*://[^\s<>()\[\]"'`\u0080-\uffff]+(?:\([^\s()<>"'`\u0080-\uffff]*\)[^\s<>()\[\]"'`\u0080-\uffff]*)*"""
+    rf"(?<![A-Za-z0-9_.+-])[A-Za-z][A-Za-z0-9+.-]*://"
+    rf"(?:[A-Za-z0-9._~:%+!$&'()*+,;=-]+@)?(?:{_IPV6_HOST_PAT}[{_URL_CHAR}]*|[{_URL_CHAR}]+)"
+    rf"(?:\([{_URL_PAREN_CHAR}]*\)[{_URL_CHAR}]*)*"
 )
+_URL_CHAR_RUN_RE = re.compile(rf"[{_URL_CHAR}]+")
+_URL_PAREN_CHAR_RUN_RE = re.compile(rf"[{_URL_PAREN_CHAR}]+")
+_URL_PAREN_SEG_RE = re.compile(rf"[{_URL_PAREN_CHAR}()']+")
+_URL_PCT_HEX_TAIL_RE = re.compile(r"%[0-9A-Fa-f]{2}\Z")
 
 
 _SENSITIVE_FRAGMENT_RE = re.compile(
-    r"(?i)#.*(?:token|secret|key|password|passwd|auth|code|state|session|credential|signature|sig|jwt)\s*="
+    r"#.*(?:token|secret|key|password|passwd|auth|code|state|session|credential|signature|sig|jwt)\s*=",
+    re.ASCII | re.I,
 )
 
 
@@ -179,7 +247,16 @@ _EMAIL = re.compile(
 )
 
 
-_FIELD = re.compile(r"(?i)key|token|secret|password|auth|credential|private|bearer|pass|hash|(?:session|thread|conversation)[_-]?id")
+_FIELD = re.compile(
+    r"(?i:key|token|secret|password|passwd|passphrase|passcode|passkey|auth|credential|private|bearer|hash"
+    r"|(?:session|thread|conversation)[_-]?id)"
+    rf"|(?<=[a-z0-9]){_NON_CRED_CAMEL_PASS_PREFIX}Pass(?![a-z])"
+    r"|(?i:(?<![A-Za-z0-9])pass(?![A-Za-z]))"
+)
+
+
+def _fold_text_case(text: str) -> str:
+    return text.upper().casefold()
 
 
 def lexical_path_key(raw: str | Path) -> str:
@@ -187,12 +264,12 @@ def lexical_path_key(raw: str | Path) -> str:
     val = core.strip_win_extended_drive(Path(raw)) if os.name == "nt" else raw
     text = os.path.normpath(str(val)).replace("\\", "/")
     if os.name == "nt" or _CASE_INSENSITIVE_POSIX_RE.match(text):
-        return text.casefold()
+        return _fold_text_case(text)
     return text
 
 
 def path_is_relative_to(path: str | Path, base: str | Path) -> bool:
-    """词法判断 path 是否位于 base 目录之内，在 Windows 与 WSL /mnt/<drive> 挂载路径上大小写不敏感。"""
+    """词法判断 path 是否位于 base 目录之内，在 Windows 与 WSL `/mnt/<drive>` 挂载路径上大小写不敏感。"""
     p_str = lexical_path_key(path)
     b_str = lexical_path_key(base)
     if p_str == b_str:
@@ -204,11 +281,215 @@ def path_is_relative_to(path: str | Path, base: str | Path) -> bool:
     return p_norm == b_norm or p_norm.startswith(b_norm + "/")
 
 
+def _is_sensitive_url(url: str) -> bool:
+    return "@" in url or "?" in url or bool(_SENSITIVE_FRAGMENT_RE.search(url))
+
+
+def _is_odd_backslash_escaped(text: str, idx: int, bound: int = 0) -> bool:
+    bs = 0
+    cur = idx - 1
+    while cur >= bound and text[cur] == "\\":
+        bs += 1
+        cur -= 1
+    return (bs % 2) == 1
+
+
+def _build_url_paren_close_map(text: str) -> dict[int, tuple[int, bool]]:
+    close_at: dict[int, tuple[int, bool]] = {}
+    for seg in _URL_PAREN_SEG_RE.finditer(text):
+        chunk = seg.group(0)
+        if "(" not in chunk or ")" not in chunk:
+            continue
+        base = seg.start()
+        seg_end = seg.end()
+        stack: list[list[int | bool]] = []
+        for offset, ch in enumerate(chunk):
+            pos = base + offset
+            if ch == "(":
+                stack.append([pos, -1, False, False])
+            elif ch == ")":
+                if not stack:
+                    continue
+                open_idx, _, had_comma_sq, comma_after_sq = stack.pop()
+                close_at[int(open_idx)] = (pos, bool(had_comma_sq or comma_after_sq))
+            elif ch == "'" and stack:
+                if _is_odd_backslash_escaped(text, pos, base):
+                    continue
+                if int(stack[-1][1]) < 0:
+                    if (
+                        pos > base and text[pos - 1].isascii() and text[pos - 1].isalnum()
+                        and pos + 1 < seg_end and text[pos + 1].isascii() and text[pos + 1].isalnum()
+                    ):
+                        continue
+                    stack[-1][1] = pos
+                    stack[-1][3] = False
+                else:
+                    sp = int(stack[-1][1])
+                    if stack[-1][3]:
+                        valid_inner_sq = (
+                            sp > base
+                            and (
+                                text[sp - 1] in "(=,:+&?#/;!~*$["
+                                or _URL_PCT_HEX_TAIL_RE.search(text, base, sp) is not None
+                            )
+                            and text[sp + 1 : pos].strip(",") != ""
+                            and not (
+                                pos + 1 < seg_end
+                                and text[pos + 1].isascii()
+                                and text[pos + 1].isalnum()
+                            )
+                        )
+                        if not valid_inner_sq:
+                            stack[-1][2] = True
+                    stack[-1][1] = -1
+                    stack[-1][3] = False
+            elif ch == "," and stack and int(stack[-1][1]) >= 0:
+                stack[-1][3] = True
+    return close_at
+
+
+def _match_url_single_quoted_seg(
+    text: str, start_sq: int, close_at: dict[int, tuple[int, bool]] | None
+) -> int | None:
+    n = len(text)
+    if start_sq >= n or text[start_sq] != "'":
+        return None
+    cur = start_sq + 1
+    while cur < n:
+        if m := _URL_PAREN_CHAR_RUN_RE.match(text, cur):
+            cur = m.end()
+            continue
+        ch = text[cur]
+        if ch == "'":
+            if _is_odd_backslash_escaped(text, cur, start_sq + 1):
+                cur += 1
+                continue
+            return cur + 1
+        if ch == "(" and close_at is not None and (hit := close_at.get(cur)) is not None:
+            cur = hit[0] + 1
+            continue
+        return None
+    return None
+
+
+def _is_url_param_sq_prefix(text: str, start: int, idx: int) -> bool:
+    return ("?" in text[start:idx] or "#" in text[start:idx]) and (
+        text[idx - 1] in "=,:+&?#/;!~*$"
+        or _URL_PCT_HEX_TAIL_RE.search(text, start, idx) is not None
+    )
+
+
+def _outer_sq_continues_to_close(
+    text: str, start: int, sq_end: int, close_at: dict[int, tuple[int, bool]] | None
+) -> bool:
+    n = len(text)
+    cur = sq_end
+    if cur < n and text[cur] == "'" and not _is_odd_backslash_escaped(text, cur, start):
+        return True
+    advanced = False
+    while cur < n:
+        if tail_m := _URL_CHAR_RUN_RE.match(text, cur):
+            cur = tail_m.end()
+            advanced = True
+            continue
+        if close_at and (hit := close_at.get(cur)) is not None and not hit[1]:
+            cur = hit[0] + 1
+            advanced = True
+            continue
+        if text[cur] == "'":
+            if _is_odd_backslash_escaped(text, cur, start):
+                cur += 1
+                advanced = True
+                continue
+            if (
+                advanced
+                and _is_url_param_sq_prefix(text, start, cur)
+                and (nxt := _match_url_single_quoted_seg(text, cur, close_at)) is not None
+                and text[cur + 1 : nxt - 1].strip(",:;") != ""
+            ):
+                if nxt < n and text[nxt] == "'" and not _is_odd_backslash_escaped(text, nxt, start):
+                    return True
+                if nxt < n and (
+                    _URL_CHAR_RUN_RE.match(text, nxt) is not None
+                    or (close_at is not None and (nh := close_at.get(nxt)) is not None and not nh[1])
+                ):
+                    cur = nxt
+                    continue
+            return advanced
+        return False
+    return False
+
+
+def _iter_link_spans(text: str):
+    if "://" not in text:
+        return
+    close_at = _build_url_paren_close_map(text) if ("(" in text and ")" in text) else None
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _LINK.search(text, pos)
+        if m is None:
+            return
+        start, end = m.span()
+        outer_sq = start > 0 and text[start - 1] == "'"
+        while end < n:
+            if tail_m := _URL_CHAR_RUN_RE.match(text, end):
+                end = tail_m.end()
+                continue
+            if close_at and (hit := close_at.get(end)) is not None:
+                close_idx, had_comma_sq = hit
+                if not (outer_sq and had_comma_sq):
+                    end = close_idx + 1
+                    continue
+            if text[end] == "'":
+                if _is_odd_backslash_escaped(text, end, start):
+                    end += 1
+                    continue
+                if _is_url_param_sq_prefix(text, start, end):
+                    if (sq_end := _match_url_single_quoted_seg(text, end, close_at)) is not None:
+                        if not outer_sq:
+                            end = sq_end
+                            while end < n and text[end] == "'" and (
+                                sq_next := _match_url_single_quoted_seg(text, end, close_at)
+                            ) is not None:
+                                end = sq_next
+                            continue
+                        if (
+                            text[end + 1 : sq_end - 1].strip(",:;") != ""
+                            and _outer_sq_continues_to_close(text, start, sq_end, close_at)
+                        ):
+                            end = sq_end
+                            continue
+                if not outer_sq and (
+                    end > start and text[end - 1].isascii() and text[end - 1].isalnum()
+                    and end + 1 < n and text[end + 1].isascii() and text[end + 1].isalnum()
+                ):
+                    end += 1
+                    continue
+            break
+        yield start, end
+        pos = end
+
+
 def _redact_link(match: re.Match[str]) -> str:
     url = match.group(0)
-    if "@" in url or "?" in url or _SENSITIVE_FRAGMENT_RE.search(url):
-        return _MASK
-    return url
+    return _MASK if _is_sensitive_url(url) else url
+
+
+def _redact_links(text: str) -> str:
+    spans = [sp for sp in _iter_link_spans(text) if _is_sensitive_url(text[sp[0]:sp[1]])]
+    if not spans:
+        return text
+    parts: list[str] = []
+    pos = 0
+    for rs, re_ in spans:
+        if rs > pos:
+            parts.append(text[pos:rs])
+        parts.append(_MASK)
+        pos = re_
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts)
 
 
 def redact(text: str, identifiers=()) -> str:
@@ -217,12 +498,21 @@ def redact(text: str, identifiers=()) -> str:
     if _PRIVATE_KEY_MARKER_RE.search(text) or "\x00" in text:
         raise ValueError("unsafe_text")
     text.encode("utf8")
-    text = _LINK.sub(_redact_link, text)
+    ml_spans: list[tuple[int, int]] = []
+    if ("\n" in text or "\r" in text) and ('"' in text or "'" in text):
+        ml_spans.extend(m.span() for m in _CLI_FLAG_ML_SECRET_RE.finditer(text))
+        ml_spans.extend((m.end(1), m.end()) for m in _ENV_KV_ML_SECRET_RE.finditer(text))
+    if ml_spans:
+        single_spans: list[tuple[int, int]] = list(ml_spans)
+        single_spans.extend(m.span() for m in _CLI_FLAG_SECRET_RE.finditer(text))
+        single_spans.extend((m.end(1), m.end()) for m in _ENV_KV_SECRET_RE.finditer(text))
+        text = _apply_merged_spans(text, single_spans)
+    text = _redact_links(text)
     text = _AUTH_BEARER_RE.sub(rf"\1{_MASK}", text)
     text = _TOKEN_SECRET_RE.sub(_MASK, text)
     text = _CLI_FLAG_SECRET_RE.sub(_MASK, text)
     text = _ENV_KV_SECRET_RE.sub(rf"\1{_MASK}", text)
-    for pattern in (_HOME, _LOCATION, _EMAIL, _UUID):
+    for pattern in (_HOME_QUOTED_SPACE, _HOME, _LOCATION, _EMAIL, _UUID):
         text = pattern.sub(_MASK, text)
     ids = [v for v in dict.fromkeys(identifiers) if isinstance(v, str) and v and v in text]
     if ids:
@@ -279,18 +569,16 @@ def _canonical_glob_target(raw_path: str | Path) -> tuple[str, str]:
     if re.match(r"^[A-Za-z]:(?:/|$)", s):
         drv = s[0].lower()
         rest = posixpath.normpath("/" + s[2:].lstrip("/")).lstrip("/")
-        canon = f"/__drv__/{drv}" + (f"/{rest.casefold()}" if rest else "")
-        return canon, f"{drv}:/{rest.casefold()}".rstrip("/") or f"{drv}:"
+        canon = f"/__drv__/{drv}" + (f"/{rest}" if rest else "")
+        return canon, f"{drv}:/{rest}".rstrip("/") or f"{drv}:"
     if _CASE_INSENSITIVE_POSIX_RE.match(s) and s.lower().startswith("/mnt/"):
         parts = [p for p in posixpath.normpath(s).split("/") if p]
         if len(parts) >= 2 and len(parts[1]) == 1 and parts[1].isalpha():
             drv = parts[1].lower()
-            rest = "/".join(p.casefold() for p in parts[2:])
+            rest = "/".join(parts[2:])
             canon = f"/__drv__/{drv}" + (f"/{rest}" if rest else "")
             return canon, f"{drv}:/{rest}".rstrip("/") or f"{drv}:"
     norm = posixpath.normpath(s)
-    if os.name == "nt":
-        norm = norm.casefold()
     return norm, norm
 
 
@@ -305,6 +593,8 @@ def _glob_parts(pattern: str) -> tuple[bool, bool, list[str]]:
         drv = norm_pat[5].lower()
         tail = norm_pat[6:].lstrip("/")
         norm_pat = f"/__drv__/{drv}" + (f"/{tail}" if tail else "")
+    elif _CASE_INSENSITIVE_POSIX_RE.match(norm_pat):
+        pass
     elif os.name != "nt" and not norm_pat.startswith("**"):
         case_fold = False
 
@@ -321,40 +611,67 @@ def _glob_parts(pattern: str) -> tuple[bool, bool, list[str]]:
     return anchored, case_fold, segs
 
 
+_GLOB_SEG_CACHE: dict[tuple[str, bool], re.Pattern[str]] = {}
+
+
+def _compile_glob_segment(segment: str, case_fold: bool) -> re.Pattern[str]:
+    key = (segment, case_fold)
+    cached = _GLOB_SEG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    body = glob.translate(segment, recursive=False, include_hidden=True, seps="/")
+    body = body.removesuffix(r"\z").removesuffix(r"\Z")
+    body = re.sub(r"(?<!\\)\[(?!\^/])", "(?!/)[", body)
+    compiled = re.compile(r"\A" + body + r"\Z", re.I if case_fold else 0)
+    if len(_GLOB_SEG_CACHE) < 512:
+        _GLOB_SEG_CACHE[key] = compiled
+    return compiled
+
+
+def _match_glob_segment(segment: str, part: str, case_fold: bool) -> bool:
+    if not has_glob_magic(segment):
+        return (_fold_text_case(segment) == _fold_text_case(part)) if case_fold else (segment == part)
+    return _compile_glob_segment(segment, case_fold).fullmatch(part) is not None
+
+
 def glob_overlaps_tree(pattern: str, root: Path) -> bool:
     """判断通配规则能否命中来源目录或其后代，不枚举禁读目录。"""
     anchored, case_fold, segs = _glob_parts(pattern)
     if not anchored:
         return True
     canonical, _ = _canonical_glob_target(root)
-    for segment, part in zip(segs, canonical.strip("/").split("/")):
+    for segment, part in zip(segs, [p for p in canonical.strip("/").split("/") if p]):
         if segment == "**":
             return True
-        if case_fold:
-            segment, part = segment.casefold(), part.casefold()
-        if not fnmatch.fnmatchcase(part, segment):
+        if not _match_glob_segment(segment, part, case_fold):
             return False
     return True
 
 
-def _compile_exclude_glob(pattern: str) -> re.Pattern[str]:
-    cached = _GLOB_RE_CACHE.get(pattern)
-    if cached is not None:
-        return cached
+def _match_exclude_glob(pattern: str, target: str) -> bool:
     anchored, case_fold, segs = _glob_parts(pattern)
-    # 目录规则也覆盖后代。只翻译目录本身，保留段边界和中间 ** 的零段匹配。
+    if anchored and not target.startswith("/"):
+        return False
     if not segs:
-        expr = r"^"
-    else:
-        body = glob.translate("/".join(segs), recursive=True, include_hidden=True, seps="/")
-        body = body.removesuffix(r"\z").removesuffix(r"\Z")
-        # 否定字符类及包含斜杠编码的区间也只能匹配当前路径段。
-        body = re.sub(r"(?<!\\)\[(?!\^/])", "(?!/)[", body)
-        expr = (r"^/" if anchored else r"(?:^|/)") + body + r"(?=/|\Z)"
-    compiled = re.compile(expr, re.I if case_fold else 0)
-    if len(_GLOB_RE_CACHE) < 512:
-        _GLOB_RE_CACHE[pattern] = compiled
-    return compiled
+        return True
+    parts = [p for p in target.split("/") if p and p != "."]
+    n = len(parts)
+    states = {0} if anchored else set(range(n + 1))
+    for seg in segs:
+        if not states:
+            return False
+        if seg == "**":
+            states = set(range(min(states), n + 1))
+        elif not has_glob_magic(seg):
+            if case_fold:
+                want = _fold_text_case(seg)
+                states = {idx + 1 for idx in states if idx < n and _fold_text_case(parts[idx]) == want}
+            else:
+                states = {idx + 1 for idx in states if idx < n and parts[idx] == seg}
+        else:
+            seg_re = _compile_glob_segment(seg, case_fold)
+            states = {idx + 1 for idx in states if idx < n and seg_re.fullmatch(parts[idx]) is not None}
+    return bool(states)
 
 
 def is_excluded_path(target_path: str | Path, exclusions) -> bool:
@@ -369,16 +686,17 @@ def is_excluded_path(target_path: str | Path, exclusions) -> bool:
             continue
         rule = blocked.strip()
         if has_glob_magic(rule):
-            pat = _compile_exclude_glob(rule)
-            if pat.search(canon) or (alt != canon and pat.search(alt)):
+            if _match_exclude_glob(rule, canon) or (alt != canon and _match_exclude_glob(rule, alt)):
                 return True
         else:
             if path_is_relative_to(s, rule):
                 return True
-            if re.match(r"^[a-z]:", alt):
+            if re.match(r"^[a-zA-Z]:", alt):
                 _, rule_alt = _canonical_glob_target(rule)
-                if re.match(r"^[a-z]:", rule_alt) and (alt == rule_alt or alt.startswith(rule_alt + "/")):
-                    return True
+                if re.match(r"^[a-zA-Z]:", rule_alt):
+                    alt_cf, rule_cf = _fold_text_case(alt), _fold_text_case(rule_alt)
+                    if alt_cf == rule_cf or alt_cf.startswith(rule_cf + "/"):
+                        return True
     return False
 
 
@@ -587,7 +905,7 @@ def _parse_record_timestamp(raw: str) -> tuple[dt.datetime | None, bool]:
 
 
 def _cross_side_path_parts(raw: str) -> tuple[str, tuple[str, ...]]:
-    """纯词法归一化目录路径组件，跨匹配 Windows 盘符与 WSL /mnt/<drive> 而不访问文件系统。"""
+    """纯词法归一化目录路径组件，跨匹配 Windows 盘符与 WSL `/mnt/<drive>` 而不访问文件系统。"""
     if not isinstance(raw, str):
         raise ValueError("invalid_cwd")
     text = raw.strip()
@@ -906,6 +1224,7 @@ def _has_unclosed_fence_in_tail(tail: str, ch: str = "", flen: int = 3, close_le
     closed_chars: set[str] = {ch} if ch else set()
     escaped_alts: list[tuple[str, int]] = []
     saw_inner_closed_bare = False
+    saw_same_short = False
 
     def _hits_closed(c: str, length: int) -> bool:
         return (not ch) or (c in closed_chars and (c != ch or length >= flen))
@@ -922,43 +1241,49 @@ def _has_unclosed_fence_in_tail(tail: str, ch: str = "", flen: int = 3, close_le
             active = (l_ch, l_len, rest_non_ws)
             inner_alt = None
             saw_inner_closed_bare = False
+            saw_same_short = False
         elif l_ch == active[0] and l_len >= active[1]:
             if not has_info:
                 if close_len > flen and l_ch == ch and l_len >= close_len and active[1] < close_len:
                     return True
                 if (
-                    (not active[2] and l_len > active[1] and _hits_closed(active[0], active[1]))
-                    or saw_inner_closed_bare
+                    saw_inner_closed_bare
                     or (inner_alt is not None and _hits_closed(inner_alt[0], inner_alt[1]))
                 ):
                     return True
+                if not active[2] and l_len > active[1]:
+                    escaped_alts.append((active[0], active[1]))
                 if inner_alt is not None:
                     escaped_alts.append((inner_alt[0], inner_alt[1]))
                 closed_chars.add(active[0])
                 active = None
                 inner_alt = None
                 saw_inner_closed_bare = False
+                saw_same_short = False
             elif not active[2] or rest_non_ws:
                 return True
             elif _hits_closed(l_ch, l_len):
                 saw_inner_closed_bare = True
+        elif l_ch == active[0]:
+            if has_info and _hits_closed(l_ch, l_len):
+                saw_inner_closed_bare = True
+            else:
+                saw_same_short = True
         else:
             if has_info and not rest_non_ws and _hits_closed(l_ch, l_len):
                 saw_inner_closed_bare = True
             if inner_alt is None:
                 inner_alt = (l_ch, l_len, rest_non_ws)
-            elif (
-                l_ch == inner_alt[0]
-                and l_len >= inner_alt[1]
-                and not has_info
-                and (inner_alt[2] or l_len == inner_alt[1])
-            ):
+            elif l_ch == inner_alt[0] and l_len >= inner_alt[1] and not has_info:
+                if not inner_alt[2] and l_len > inner_alt[1]:
+                    escaped_alts.append((inner_alt[0], inner_alt[1]))
                 inner_alt = None
             elif _hits_closed(l_ch, l_len) or _hits_closed(inner_alt[0], inner_alt[1]):
                 return True
     return active is not None and (
         (not active[2] and _hits_closed(active[0], active[1]))
         or saw_inner_closed_bare
+        or (saw_same_short and _hits_closed(active[0], flen))
         or (inner_alt is not None and _hits_closed(inner_alt[0], inner_alt[1]))
     )
 
@@ -1125,7 +1450,7 @@ def _scan_valid_fence_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _mask_valid_fences(text: str) -> str:
+def _mask_valid_fences(text: str, *, stream: bool = False) -> str:
     valid_fences = _scan_valid_fence_spans(text)
     top_inline = _top_single_line_inline_spans(text, valid_fences)
     mask_spans: list[tuple[int, int]] = list(valid_fences)
@@ -1140,7 +1465,7 @@ def _mask_valid_fences(text: str) -> str:
             if attrs.rstrip().endswith("/"):
                 continue
             t_cf = tm.group("host_open_tag").casefold()
-            if not _is_safe_top_inline_open_tag(text, cs, ce, t_cf, valid_fences, top_inline):
+            if not _is_safe_top_inline_open_tag(text, cs, ce, t_cf, valid_fences, top_inline, stream=stream):
                 safe = False
                 break
         if safe:
@@ -1375,6 +1700,8 @@ def _is_safe_top_inline_open_tag(
     t_cf: str,
     valid_fences: list[tuple[int, int]],
     top_inline_spans: list[tuple[int, int]],
+    *,
+    stream: bool = False,
 ) -> bool:
     code_inner = _code_span_inner(text, cs, ce)
     norm_inner = _cm_normalize_code_inner(code_inner)
@@ -1452,11 +1779,33 @@ def _is_safe_top_inline_open_tag(
         if tm_attrs.rstrip().endswith("/"):
             pos_chk = te
             continue
-        close_sp = _find_host_close_span(text, te, t_cf)
+        close_sp = _find_host_close_span(text, te, t_cf, stream=stream)
         if close_sp is None:
             return True
         pos_chk = close_sp[1]
     return True
+
+
+def _find_eof_open_fence_start(buf: str, start: int, end: int) -> int | None:
+    active: tuple[str, int] | None = None
+    active_start = 0
+    pos = start
+    first_partial = pos > 0 and pos < end and buf[pos - 1] != "\n"
+    while pos < end:
+        nl = buf.find("\n", pos, end)
+        line_end = end if nl < 0 else nl + 1
+        if not first_partial:
+            parsed = _parse_fence_line(buf[pos : nl if nl >= 0 else end])
+            if parsed is not None:
+                l_ch, l_len, has_info = parsed
+                if active is None:
+                    active = (l_ch, l_len)
+                    active_start = pos
+                elif l_ch == active[0] and l_len >= active[1] and not has_info:
+                    active = None
+        first_partial = False
+        pos = line_end
+    return active_start if active is not None else None
 
 
 def _scan_raw_closed_fences(buf: str, start: int, limit: int | None = None) -> list[tuple[int, int]]:
@@ -1569,7 +1918,13 @@ def _strip_stolen_crossline_bt(
     return cur_buf, _inline_code_spans_in_region(cur_buf, start, end, fences)
 
 
-def _find_host_close_span(text: str, host_open_end: int, tag_cf: str) -> tuple[int, int] | None:
+def _find_host_close_span(
+    text: str, host_open_end: int, tag_cf: str, *, stream: bool = False
+) -> tuple[int, int] | None:
+    if stream:
+        eof_fs = _find_eof_open_fence_start(text, host_open_end, len(text))
+        if eof_fs is not None:
+            text = text[:eof_fs]
     n = len(text)
     closed_fence_spans = _scan_raw_closed_fences(text, host_open_end)
     work_text, inline_code_spans = _strip_stolen_crossline_bt(
@@ -1758,14 +2113,125 @@ def _find_host_close_span(text: str, host_open_end: int, tag_cf: str) -> tuple[i
     return None
 
 
-def _strip_host_outside_valid_fences(text: str, issues=None) -> str:
+def _count_unclosed_host_depth(text: str, host_open_end: int, tag_cf: str) -> int:
+    closed_fences = _scan_raw_closed_fences(text, host_open_end)
+    _, inline_spans = _strip_stolen_crossline_bt(text, host_open_end, len(text), closed_fences, tag_cf)
+    depth = 1
+    cf_idx = 0
+    ic_idx = 0
+    pos = host_open_end
+    n = len(text)
+    while pos < n:
+        while cf_idx < len(closed_fences) and closed_fences[cf_idx][1] <= pos:
+            cf_idx += 1
+        if cf_idx < len(closed_fences) and closed_fences[cf_idx][0] <= pos < closed_fences[cf_idx][1]:
+            pos = closed_fences[cf_idx][1]
+            continue
+        while ic_idx < len(inline_spans) and inline_spans[ic_idx][1] <= pos:
+            ic_idx += 1
+        if ic_idx < len(inline_spans) and inline_spans[ic_idx][0] <= pos < inline_spans[ic_idx][1]:
+            pos = inline_spans[ic_idx][1]
+            continue
+        next_cf = closed_fences[cf_idx][0] if (cf_idx < len(closed_fences) and closed_fences[cf_idx][0] > pos) else n
+        tm = _ANY_TAG_TOKEN_RE.search(text, pos, next_cf)
+        if tm is None:
+            pos = next_cf
+            continue
+        ts, te = tm.span()
+        while ic_idx < len(inline_spans) and inline_spans[ic_idx][1] <= ts:
+            ic_idx += 1
+        if ic_idx < len(inline_spans) and inline_spans[ic_idx][0] <= ts < inline_spans[ic_idx][1]:
+            pos = inline_spans[ic_idx][0]
+            continue
+        is_cl, t_name, t_attrs = _unpack_any_tag(tm)
+        if t_name == tag_cf:
+            if is_cl:
+                if depth > 1:
+                    depth -= 1
+            elif not t_attrs.rstrip().endswith("/"):
+                depth += 1
+        pos = te
+    return max(1, depth)
+
+
+def _encode_unclosed_host_state(text: str, host_open_end: int, tag_cf: str) -> list[str]:
+    active: tuple[str, int, bool] | None = None
+    active_start = 0
+    pos = host_open_end
+    n = len(text)
+    first_partial = pos > 0 and pos < n and text[pos - 1] != "\n"
+    while pos < n:
+        nl = text.find("\n", pos, n)
+        line_end = n if nl < 0 else nl + 1
+        raw_line = text[pos : nl if nl >= 0 else n]
+        if not first_partial:
+            parsed = _parse_fence_line(raw_line)
+            if parsed is not None:
+                l_ch, l_len, has_info = parsed
+                if active is None:
+                    active = (l_ch, l_len, has_info)
+                    active_start = pos
+                elif l_ch == active[0] and l_len >= active[1] and not has_info:
+                    active = None
+        first_partial = False
+        pos = line_end
+    if active is None:
+        return [tag_cf] * _count_unclosed_host_depth(text, host_open_end, tag_cf)
+    f_ch, f_len, has_info = active
+    state = [tag_cf] * _count_unclosed_host_depth(text[:active_start], host_open_end, tag_cf)
+    state.append(f"fence:{f_ch * f_len}:1" if has_info else f"fence:{f_ch * f_len}")
+    return state
+
+
+def _extract_open_fence_state(
+    open_tags: list[str] | tuple[str, ...],
+) -> tuple[list[str], str, str, int] | None:
+    outer_tags: list[str] = []
+    for tok in open_tags:
+        if not isinstance(tok, str) or not tok:
+            continue
+        if tok.startswith("fence:"):
+            if not outer_tags:
+                return None
+            parts = tok.split(":")
+            f_run = parts[1] if len(parts) >= 2 else ""
+            if len(f_run) >= 3 and f_run[0] in ("`", "~") and f_run == f_run[0] * len(f_run):
+                return outer_tags, tok, f_run[0], len(f_run)
+            return None
+        outer_tags.append(tok)
+    return None
+
+
+def _restore_open_tags_prefix(open_tags: list[str] | tuple[str, ...]) -> str:
+    restored: list[str] = []
+    saw_host = False
+    for tok in open_tags:
+        if not isinstance(tok, str) or not tok:
+            continue
+        if tok.startswith("fence:"):
+            if not saw_host:
+                continue
+            parts = tok.split(":")
+            f_run = parts[1] if len(parts) >= 2 else ""
+            if len(f_run) >= 3 and f_run[0] in ("`", "~") and f_run == f_run[0] * len(f_run):
+                restored.append(f"{f_run} x\n" if (len(parts) >= 3 and parts[2] == "1") else f"{f_run}\n")
+        else:
+            saw_host = True
+            restored.append(f"<{tok}>\n")
+    return "".join(restored)
+
+
+def _strip_host_outside_valid_fences_stateful(
+    text: str, issues=None, *, stream: bool = False
+) -> tuple[str, list[str]]:
     if "<" not in text:
-        return text
+        return text, []
     valid_fences = _scan_valid_fence_spans(text)
     top_inline_spans = _top_single_line_inline_spans(text, valid_fences)
     ic_idx = 0
     ic_len = len(top_inline_spans)
     out: list[str] = []
+    unclosed_out: list[str] = []
     emit_pos = 0
     pos = 0
     n = len(text)
@@ -1803,54 +2269,102 @@ def _strip_host_outside_valid_fences(text: str, issues=None) -> str:
         t_cf = m.group("host_open_tag").casefold()
         if in_top_inline:
             cs, ce = top_inline_spans[ic_idx]
-            if _is_safe_top_inline_open_tag(text, cs, ce, t_cf, valid_fences, top_inline_spans):
+            if _is_safe_top_inline_open_tag(text, cs, ce, t_cf, valid_fences, top_inline_spans, stream=stream):
                 pos = end
                 continue
         if start > emit_pos:
             out.append(text[emit_pos:start])
-        close_span = _find_host_close_span(text, end, t_cf)
+        close_span = _find_host_close_span(text, end, t_cf, stream=stream)
         if close_span is None:
             if issues is not None:
                 issues.append("masked_message")
+            unclosed_out = _encode_unclosed_host_state(text, end, t_cf)
             emit_pos = n
             break
         emit_pos = pos = close_span[1]
     if emit_pos < n:
         out.append(text[emit_pos:])
-    return "".join(out)
+    return "".join(out), unclosed_out
 
 
-def clean(text, issues=None):
+def _strip_host_outside_valid_fences(text: str, issues=None) -> str:
+    return _strip_host_outside_valid_fences_stateful(text, issues, stream=False)[0]
+
+
+def _clean_impl(
+    text: str,
+    open_tags: list[str] | tuple[str, ...] = (),
+    issues=None,
+    *,
+    stream: bool = True,
+) -> tuple[str, list[str]]:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    if text.lstrip().startswith(("# AGENTS.md instructions", "<!-- user-guard:managed:start -->")):
-        return ""
+    if not open_tags and text.lstrip().startswith(("# AGENTS.md instructions", "<!-- user-guard:managed:start -->")):
+        return "", []
     envelope = text.lstrip().startswith("<USER_REQUEST>") and "</USER_REQUEST>" in text
     if envelope:
         text = text.split("<USER_REQUEST>", 1)[1].rsplit("</USER_REQUEST>", 1)[0]
-    low = text.casefold()
-    if "<skill" in low:
-        text = _sub_outside_valid_fences(_FENCED_OR_SKILL_BLOCK_RE, text, lambda _m: "")
-    if "<send_user_message_question_reply" in low:
-        text = _sub_outside_valid_fences(
-            _FENCED_OR_CODEX_REPLY_RE, text, lambda m: _format_codex_question_reply(m, issues)
-        )
-    # 删除会把分散的标签片段拼成新的标签。每次变化均缩短正文。
+    eff_open = open_tags
+    fence_state = _extract_open_fence_state(open_tags) if open_tags else None
+    if fence_state is not None:
+        outer_tags, fence_tok, f_ch, f_len = fence_state
+        close_end = -1
+        pos = 0
+        n = len(text)
+        while pos < n:
+            nl = text.find("\n", pos, n)
+            line_end = n if nl < 0 else nl + 1
+            parsed = _parse_fence_line(text[pos : nl if nl >= 0 else n])
+            if parsed is not None and parsed[0] == f_ch and parsed[1] >= f_len and not parsed[2]:
+                close_end = line_end
+                break
+            pos = line_end
+        if close_end < 0:
+            if text and issues is not None:
+                issues.append("masked_message")
+            return "", [*outer_tags, fence_tok]
+        text = text[close_end:]
+        eff_open = outer_tags
+    if eff_open:
+        prefix = _restore_open_tags_prefix(eff_open)
+        if prefix:
+            text = prefix + text
+    # 删除会把分散的标签片段拼成新的标签（含暴露出的 <skill> 块）。每次变化均缩短正文。
+    pending_open: list[str] = []
     while True:
-        nxt = _strip_host_outside_valid_fences(text, issues)
+        nxt = text
+        low = nxt.casefold()
+        if "<skill" in low:
+            nxt = _sub_outside_valid_fences(_FENCED_OR_SKILL_BLOCK_RE, nxt, lambda _m: "")
+        if "<send_user_message_question_reply" in low:
+            nxt = _sub_outside_valid_fences(
+                _FENCED_OR_CODEX_REPLY_RE, nxt, lambda m: _format_codex_question_reply(m, issues)
+            )
+        nxt, rem_open = _strip_host_outside_valid_fences_stateful(nxt, issues, stream=stream)
+        if rem_open:
+            pending_open = rem_open
         if nxt == text:
             break
         text = nxt
     if text.lstrip().startswith(("# AGENTS.md instructions", "<!-- user-guard:managed:start -->")):
-        return ""
-    unmatched = _METADATA.search(_mask_valid_fences(text))
+        return "", pending_open
+    unmatched = _METADATA.search(_mask_valid_fences(text, stream=stream))
     if unmatched:
         if not envelope or not text[:unmatched.start()].strip():
-            return ""
+            return "", pending_open
         # 在客户端明确标出的用户正文中保留首个未知边界之前的文字。
         text = text[:unmatched.start()] + "[REDACTED]"
         if issues is not None:
             issues.append("masked_message")
-    return text.strip("\n") if text.strip() else ""
+    return (text.strip("\n") if text.strip() else ""), pending_open
+
+
+def clean_stateful(text: str, open_tags: list[str] | tuple[str, ...] = (), issues=None) -> tuple[str, list[str]]:
+    return _clean_impl(text, open_tags, issues, stream=True)
+
+
+def clean(text, issues=None):
+    return _clean_impl(text, (), issues, stream=False)[0]
 
 
 _FINISH_INTERNAL_KEYS = frozenset({"analysis", "reasoning", "thinking", "thought"})
@@ -2464,25 +2978,19 @@ def _redacted_body_spans_for_path(
     mask = _MASK
     mask_map: list[tuple[int, int] | None] = [None] * len(mask)
 
-    def _apply_re(
+    def _apply_spans(
         cur_s: str,
         cur_map: list[tuple[int, int] | None],
-        pat: re.Pattern[str],
-        span_fn,
+        spans: list[tuple[int, int]],
         out_hits: list[tuple[int, int]],
     ) -> tuple[str, list[tuple[int, int] | None]]:
-        matches = list(pat.finditer(cur_s))
-        if not matches:
+        if not spans:
             return cur_s, cur_map
         s_parts: list[str] = []
         m_parts: list[tuple[int, int] | None] = []
         pos = 0
         changed = False
-        for m in matches:
-            sp = span_fn(m)
-            if sp is None:
-                continue
-            rs, re_ = sp
+        for rs, re_ in spans:
             if rs < pos or rs >= re_:
                 continue
             changed = True
@@ -2502,6 +3010,16 @@ def _redacted_body_spans_for_path(
             m_parts.extend(cur_map[pos:])
         return "".join(s_parts), m_parts
 
+    def _apply_re(
+        cur_s: str,
+        cur_map: list[tuple[int, int] | None],
+        pat: re.Pattern[str],
+        span_fn,
+        out_hits: list[tuple[int, int]],
+    ) -> tuple[str, list[tuple[int, int] | None]]:
+        spans = [sp for m in pat.finditer(cur_s) if (sp := span_fn(m)) is not None]
+        return _apply_spans(cur_s, cur_map, spans, out_hits)
+
     def _run_pass(
         cur_s: str,
         cur_map: list[tuple[int, int] | None],
@@ -2514,20 +3032,17 @@ def _redacted_body_spans_for_path(
             cur_s.encode("utf8")
         except UnicodeEncodeError:
             return None
-        cur_s, cur_map = _apply_re(
+        cur_s, cur_map = _apply_spans(
             cur_s,
             cur_map,
-            _LINK,
-            lambda m: m.span()
-            if ("@" in (u := m.group(0)) or "?" in u or _SENSITIVE_FRAGMENT_RE.search(u))
-            else None,
+            [sp for sp in _iter_link_spans(cur_s) if _is_sensitive_url(cur_s[sp[0]:sp[1]])],
             out_hits,
         )
         cur_s, cur_map = _apply_re(cur_s, cur_map, _AUTH_BEARER_RE, lambda m: (m.end(1), m.end()), out_hits)
         cur_s, cur_map = _apply_re(cur_s, cur_map, _TOKEN_SECRET_RE, lambda m: m.span(), out_hits)
         cur_s, cur_map = _apply_re(cur_s, cur_map, _CLI_FLAG_SECRET_RE, lambda m: m.span(), out_hits)
         cur_s, cur_map = _apply_re(cur_s, cur_map, _ENV_KV_SECRET_RE, lambda m: (m.end(1), m.end()), out_hits)
-        for pat in (_HOME, _LOCATION, _EMAIL, _UUID):
+        for pat in (_HOME_QUOTED_SPACE, _HOME, _LOCATION, _EMAIL, _UUID):
             cur_s, cur_map = _apply_re(cur_s, cur_map, pat, lambda m: m.span(), out_hits)
         return cur_s, cur_map
 

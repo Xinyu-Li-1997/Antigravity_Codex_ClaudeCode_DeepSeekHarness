@@ -65,28 +65,16 @@ _parse_record_timestamp = sanitize._parse_record_timestamp
 cwd_prefix_token = sanitize.cwd_prefix_token
 compute_cwd_prefix_tokens = sanitize.compute_cwd_prefix_tokens
 _parse_session_turns = sanitize._parse_session_turns
-
-
 LIBRARY = "科研工作历史"
-
-
 MARKER = "library.json"
-
-
 MAX_PENDING_PACKET = MAX_DOCUMENT * 2 + 1024 * 1024
-
-
 _HEX = re.compile(r"[0-9a-f]{24}")
 
 
 def stream_bounded_lines(
-    stream,
-    issues: list[str],
-    *,
-    max_line_bytes: int | None = None,
-    max_total_bytes: int | None = None,
+    stream, issues: list[str], *, max_line_bytes: int | None = None, max_total_bytes: int | None = None,
 ):
-    """按 LF 有界流式读取字节行；超长单行跳过至行尾并登记 oversize_record，超总上限登记 oversize_session。"""
+    """按 LF 流式读取有界字节行并登记超限项。"""
     line_limit = core.CODEX_META_MAX_LINE_BYTES if max_line_bytes is None else max_line_bytes
     total = 0
     while True:
@@ -110,8 +98,6 @@ def stream_bounded_lines(
 
 
 STOP_CWD_LIMIT = 8192
-
-
 AGY_BRAIN_PLAN_FILES = (
     "implementation_plan.md", "task.md", "walkthrough.md",
     ".system_generated/swarm/board.jsonl", ".system_generated/swarm/plan.json",
@@ -129,7 +115,7 @@ def stop_mask_key(path):
 
 
 def stop_directories(path: Path, cfg: dict) -> tuple[str, ...]:
-    """仅用原件路径核对 Stop 登记，原件移走后仍能复查同一会话的转录与规划附件。"""
+    """按原件路径核对 Stop 登记并关联同会话附件。"""
     saved = cfg.get("_stop_cwds")
     if not saved:
         return ()
@@ -155,12 +141,14 @@ def _stop_cwds_checksum(entries: dict[str, str], excluded_evicted: bool = False)
     if excluded_evicted:
         return fingerprint(
             json.dumps(
-                {"entries": entries, "excluded_evicted": True},
-                sort_keys=True,
-                separators=(",", ":"),
+                {"entries": entries, "excluded_evicted": True}, sort_keys=True, separators=(",", ":"),
             ).encode("ascii")
         )
     return _mask_checksum(entries)
+
+
+def _is_abs_or_drive_path(raw: str) -> bool:
+    return Path(raw).is_absolute() or bool(re.match(r"^[A-Za-z]:[/\\]", raw))
 
 
 def load_stop_cwds_state(path) -> tuple[dict[str, str], bool]:
@@ -172,11 +160,9 @@ def load_stop_cwds_state(path) -> tuple[dict[str, str], bool]:
     entries = payload.get("entries")
     raw_evicted = payload.get("excluded_evicted", False)
     if (
-        payload.get("schema") != 1
-        or type(raw_evicted) is not bool
-        or not isinstance(entries, dict)
+        payload.get("schema") != 1 or type(raw_evicted) is not bool or not isinstance(entries, dict)
         or not all(_HEX.fullmatch(k) and isinstance(v, str) and "\x00" not in v
-                   and Path(v).is_absolute() for k, v in entries.items())
+                   and _is_abs_or_drive_path(v) for k, v in entries.items())
         or payload.get("sha256") != _stop_cwds_checksum(entries, raw_evicted)
     ):
         raise ValueError("invalid_stop_cwds")
@@ -186,86 +172,89 @@ def load_stop_cwds_state(path) -> tuple[dict[str, str], bool]:
 def record_stop_cwd(path, cfg: dict, cwd_str: str) -> None:
     if not cwd_str or "\x00" in cwd_str or not cfg.get("_cwd_map_path"):
         return
-    norm_cwd = os.path.normpath(str(cwd_str))
-    if not Path(norm_cwd).is_absolute():
+    raw_str = str(cwd_str).strip()
+    norm_cwd = raw_str.replace("/", "\\") if (os.name == "nt" and re.match(r"^[A-Za-z]:[/\\]", raw_str)) else os.path.normpath(raw_str)
+    if os.name == "nt":
+        norm_cwd = os.path.normpath(norm_cwd)
+    if not _is_abs_or_drive_path(norm_cwd):
         return
-    map_path = cfg["_cwd_map_path"]
-    excluded_evicted = bool(cfg.get("_stop_cwds_excluded_evicted", False))
-    if not excluded_evicted and "_stop_cwds_excluded_evicted" not in cfg:
-        with contextlib.suppress(OSError, ValueError, RecursionError):
-            _, disk_evicted = load_stop_cwds_state(map_path)
-            if disk_evicted:
-                excluded_evicted = True
-                cfg["_stop_cwds_excluded_evicted"] = True
-    cwds = dict(cfg.get("_stop_cwds", {}))
-    exclusions = (
-        cfg["exclude"]
-        if "exclude" in cfg and isinstance(cfg.get("exclude"), (list, tuple, set, frozenset))
-        else None
-    )
+    map_path = safe_path(cfg["_cwd_map_path"])
+    lock_path = safe_path(map_path.parent / "stop-cwds.lock")
+    has_excl_cfg = "exclude" in cfg or "exclude_globs" in cfg
+    exclusions = effective_exclusions(cfg) if has_excl_cfg else None
     is_excl = is_excluded_cwd(norm_cwd, exclusions) if exclusions is not None else False
 
-    def _persist() -> None:
-        payload: dict = {
-            "schema": 1,
-            "entries": cwds,
-            "sha256": _stop_cwds_checksum(cwds, excluded_evicted),
-        }
-        if excluded_evicted:
-            payload["excluded_evicted"] = True
-        save(map_path, payload)
-        cfg["_stop_cwds"] = cwds
-        cfg["_stop_cwds_excluded_evicted"] = excluded_evicted
-
-    key = stop_mask_key(path)
-    if key in cwds:
-        same_val = cwds.get(key) == norm_cwd
-        is_tail = next(reversed(cwds)) == key
-        if not is_tail or not same_val:
-            cwds.pop(key, None)
-            cwds[key] = norm_cwd
-        if not same_val or (not is_tail and (is_excl or len(cwds) >= STOP_CWD_LIMIT)):
-            _persist()
-        elif not is_tail:
-            cfg["_stop_cwds"] = cwds
-        return
-    if len(cwds) >= STOP_CWD_LIMIT:
-        if exclusions is None:
-            # 未提供排除规则时不可盲目淘汰旧记录。
-            raise ValueError("stop_cwds_full")
-        pending_keys = cfg.get("_pending_stop_keys") or ()
-        need = len(cwds) - STOP_CWD_LIMIT + 1
-        archived_normal = [
-            k for k, v in cwds.items()
-            if not is_excluded_cwd(v, exclusions) and k not in pending_keys
-        ]
-        pending_normal = [
-            k for k, v in cwds.items()
-            if not is_excluded_cwd(v, exclusions) and k in pending_keys
-        ]
-        evict_candidates = archived_normal + pending_normal
-        if len(evict_candidates) >= need:
-            for k in evict_candidates[:need]:
-                cwds.pop(k, None)
-        else:
-            for k in evict_candidates:
-                cwds.pop(k, None)
-            if is_excl:
-                rem = len(cwds) - STOP_CWD_LIMIT + 1
-                if rem > 0:
-                    for k in list(cwds.keys())[:rem]:
-                        cwds.pop(k, None)
+    with core.advisory_file_lock(lock_path, dir_mode=0o700):
+        excluded_evicted = bool(cfg.get("_stop_cwds_excluded_evicted", False))
+        cwds = dict(cfg.get("_stop_cwds", {}))
+        if os.path.lexists(core.win_fs_path(map_path)):
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                disk_cwds, disk_evicted = load_stop_cwds_state(map_path)
+                merged_cwds = dict(disk_cwds)
+                merged_cwds.update(cwds)
+                cwds = merged_cwds
+                if disk_evicted:
                     excluded_evicted = True
+                    cfg["_stop_cwds_excluded_evicted"] = True
+
+        def _persist() -> None:
+            payload: dict = {
+                "schema": 1, "entries": cwds, "sha256": _stop_cwds_checksum(cwds, excluded_evicted),
+            }
+            if excluded_evicted:
+                payload["excluded_evicted"] = True
+            core.atomic_write_json(map_path, payload, reject_hardlink=True, dir_mode=0o700)
+            cfg["_stop_cwds"] = cwds
+            cfg["_stop_cwds_excluded_evicted"] = excluded_evicted
+
+        key = stop_mask_key(path)
+        if key in cwds:
+            same_val = cwds.get(key) == norm_cwd
+            is_tail = next(reversed(cwds)) == key
+            if not is_tail or not same_val:
+                cwds.pop(key, None)
+                cwds[key] = norm_cwd
+            if not same_val or (not is_tail and (is_excl or len(cwds) >= STOP_CWD_LIMIT)):
+                _persist()
+            elif not is_tail:
+                cfg["_stop_cwds"] = cwds
+            return
+        if len(cwds) >= STOP_CWD_LIMIT:
+            if exclusions is None:
+                # 未提供排除规则时不可盲目淘汰旧记录。
+                raise ValueError("stop_cwds_full")
+            pending_keys = cfg.get("_pending_stop_keys") or ()
+            need = len(cwds) - STOP_CWD_LIMIT + 1
+            archived_normal = [
+                k for k, v in cwds.items()
+                if not is_excluded_cwd(v, exclusions) and k not in pending_keys
+            ]
+            pending_normal = [
+                k for k, v in cwds.items()
+                if not is_excluded_cwd(v, exclusions) and k in pending_keys
+            ]
+            evict_candidates = archived_normal + pending_normal
+            if len(evict_candidates) >= need:
+                for k in evict_candidates[:need]:
+                    cwds.pop(k, None)
             else:
-                if evict_candidates:
-                    _persist()
-                return
-    cwds[key] = norm_cwd
-    _persist()
+                for k in evict_candidates:
+                    cwds.pop(k, None)
+                if is_excl:
+                    rem = len(cwds) - STOP_CWD_LIMIT + 1
+                    if rem > 0:
+                        for k in list(cwds.keys())[:rem]:
+                            cwds.pop(k, None)
+                        excluded_evicted = True
+                else:
+                    if evict_candidates:
+                        _persist()
+                    return
+        cwds[key] = norm_cwd
+        _persist()
 
 
 def _win_volume_is_virtual(drive_root: str) -> bool:
-    """通过 Win32 卷类型与文件系统名称识别远程挂载盘或非本地 NTFS 与 ReFS 虚拟云盘（如 Google DriveFS FAT32）。"""
     try:
         import ctypes
 
@@ -278,14 +267,7 @@ def _win_volume_is_virtual(drive_root: str) -> bool:
         fs_buf = ctypes.create_unicode_buffer(64)
         vol_buf = ctypes.create_unicode_buffer(261)
         ok = k32.GetVolumeInformationW(
-            ctypes.c_wchar_p(drive_root),
-            vol_buf,
-            len(vol_buf),
-            None,
-            None,
-            None,
-            fs_buf,
-            len(fs_buf),
+            ctypes.c_wchar_p(drive_root), vol_buf, len(vol_buf), None, None, None, fs_buf, len(fs_buf),
         )
         if not ok:
             return False
@@ -299,7 +281,6 @@ def _win_volume_is_virtual(drive_root: str) -> bool:
 
 
 def _posix_mount_is_virtual(target: Path) -> bool:
-    """在 POSIX 下通过 /proc/self/mounts 识别 FUSE、DrvFS、9P 或网络云盘挂载点。"""
     best_len = -1
     best_fstype = ""
     target_str = str(target)
@@ -317,18 +298,12 @@ def _posix_mount_is_virtual(target: Path) -> bool:
     except OSError:
         return False
     return best_fstype.startswith("fuse") or best_fstype in {
-        "drvfs",
-        "9p",
-        "cifs",
-        "smbfs",
-        "davfs",
-        "vboxsf",
-        "vmhgfs",
+        "drvfs", "9p", "cifs", "smbfs", "davfs", "vboxsf", "vmhgfs",
     }
 
 
 def _virtual_drive(path: Path) -> bool:
-    # DriveFS 经 Windows 盘符、WSL DrvFS 与 Linux FUSE 云盘挂载均可能返回零链接计数或固定挂载权限。
+    # 虚拟云盘挂载可能返回零链接计数或固定挂载权限。
     target = core.strip_win_extended_drive(path).expanduser().absolute()
     if os.name == 'nt':
         if not re.fullmatch(r'[A-Za-z]:', target.drive):
@@ -358,13 +333,7 @@ def _open_file(path, flags, mode):
         os.close(fd)
 
 
-def read_bytes(
-    path: Path,
-    limit: int = MAX_DOCUMENT,
-    *,
-    max_bytes: int | None = None,
-    cloud=False,
-) -> bytes:
+def read_bytes(path: Path, limit: int = MAX_DOCUMENT, *, max_bytes: int | None = None, cloud=False) -> bytes:
     effective_limit = limit if max_bytes is None else max_bytes
     target = safe_path(path)
     fs_path = core.win_fs_path(target)
@@ -406,7 +375,6 @@ def save(path: Path, data: dict, *, state: Path | None = None, storage: dict | N
 
 
 def _save_local_bytes(path: Path, raw: bytes, *, state: Path | None = None):
-    """本机状态由 history.lock 串行写入。交付线程共用一个有归属标记的原子写入暂存文件。"""
     target = safe_path(path)
     state = safe_path(state or target.parent)
     if not target.is_relative_to(state):
@@ -453,10 +421,10 @@ def now() -> str:
 
 
 def state_path(explicit: str | Path | None = None) -> Path:
-    """确定本机历史状态根目录的词法路径：--state-dir > CAE_HISTORY_HOME > UGUARD_HISTORY_STATE_DIR > 平台默认。"""
+    """按显式参数、环境变量与平台默认顺序确定状态目录。"""
     if explicit is not None and str(explicit).strip():
         return policy_path(explicit)
-    for env_key in ("CAE_HISTORY_HOME", "UGUARD_HISTORY_STATE_DIR"):
+    for env_key in ("UGUARD_HISTORY_STATE_DIR", "CAE_HISTORY_HOME"):
         override = os.environ.get(env_key, "")
         if override.strip():
             return policy_path(override)
@@ -474,14 +442,13 @@ def _wsl_drive(path: Path) -> bool:
 
 
 def mounted(path: Path) -> bool:
-    """WSL 的驱动器路径未挂载时，不能用本地目录代替云盘。"""
+    """核验 WSL 驱动器路径已挂载。"""
     if _wsl_drive(path):
         return Path(*path.parts[:3]).is_mount()
     return True
 
 
 def _cloud_atomic_write_bytes(path: Path, data: bytes) -> None:
-    """向云盘库目标原子写入字节；兼容虚拟挂载盘 st_nlink==0 与不支持 POSIX chmod 的挂载层，拒绝链接与硬链接。"""
     target = safe_path(path)
     fs_target = core.win_fs_path(target)
     is_cloud_mount = _virtual_drive(target)
@@ -496,8 +463,7 @@ def _cloud_atomic_write_bytes(path: Path, data: bytes) -> None:
             try:
                 pst = fs_parent.lstat()
                 if (
-                    stat.S_ISDIR(pst.st_mode)
-                    and not stat.S_ISLNK(pst.st_mode)
+                    stat.S_ISDIR(pst.st_mode) and not stat.S_ISLNK(pst.st_mode)
                     and (not hasattr(os, "getuid") or pst.st_uid == os.getuid())
                     and (pst.st_mode & 0o077) != 0
                 ):
@@ -511,7 +477,7 @@ def _cloud_atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def diagnose_offline_reason(cfg: dict) -> str:
-    """纯只读诊断云盘历史库离线原因，不执行外部挂载、提权或写入操作。"""
+    """只读诊断云盘历史库离线原因。"""
     raw_dest = cfg.get("dest")
     if not isinstance(raw_dest, str) or not raw_dest.strip():
         return "destination_missing"
@@ -544,7 +510,7 @@ def diagnose_offline_reason(cfg: dict) -> str:
     return "library_verification_failed"
 
 
-def enroll(dest: Path, expected: str | None, dry: bool, *, expected_sha256=None) -> str:
+def enroll(dest: Path, expected: str | None, dry: bool, *, expected_sha256=None, seed_library: str | None = None) -> str:
     dest = safe_path(dest)
     if not mounted(dest) or not core.win_fs_path(dest).is_dir():
         raise ValueError("missing_destination")
@@ -566,7 +532,7 @@ def enroll(dest: Path, expected: str | None, dry: bool, *, expected_sha256=None)
         return key
     if expected_sha256 is not None or expected or fs_base.exists():
         raise ValueError("unrecognized_library")
-    key = secrets.token_hex(12)
+    key = seed_library if (isinstance(seed_library, str) and _HEX.fullmatch(seed_library)) else secrets.token_hex(12)
     if not dry:
         fs_base.mkdir(mode=0o700)
         marker_bytes = (json.dumps({"schema": 1, "library": key}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -587,8 +553,7 @@ def check_destination(cfg):
         return False
     try:
         dest = safe_path(Path(raw_dest))
-        return enroll(dest, cfg['library'], True,
-                      expected_sha256=cfg.get('library_sha256')) == cfg['library']
+        return enroll(dest, cfg['library'], True, expected_sha256=cfg.get('library_sha256')) == cfg['library']
     except (ValueError, OSError, RecursionError):
         return False
 
@@ -620,7 +585,7 @@ def make_path(item):
 
 
 def pending_paths(state):
-    """待交付路径即使与上次在线摘要相同，本轮仍须核对最新正文。"""
+    """收集全部待交付归档相对路径。"""
     paths = set()
     for file in _pending_files(state):
         try:
@@ -632,7 +597,6 @@ def pending_paths(state):
 
 
 def _pending_files(state: Path) -> Iterator[Path]:
-    """首次入队前可以没有目录。已有目录读取失败时，不能把待交付集合当作空集。"""
     pending = core.win_fs_path(safe_path(state / "pending"))
     try:
         pending.lstat()
@@ -644,7 +608,7 @@ def _pending_files(state: Path) -> Iterator[Path]:
 
 
 def pending_count(state: Path, issues: list[str]) -> int:
-    """无法核实条数时保留整数字段，调用方须同时报告 pending_unreadable。"""
+    """统计待交付条目数，异常时登记 `pending_unreadable`。"""
     try:
         return sum(1 for _ in _pending_files(state))
     except (OSError, ValueError):
@@ -654,14 +618,8 @@ def pending_count(state: Path, issues: list[str]) -> int:
 
 
 _EXCLUDED_SEEN_REL = Path("state") / "excluded_seen.json"
-
-
 _SOURCE_STAT_CACHE_REL = Path("state") / "source_stat_cache.json"
-
-
 _WATERMARKS_REL = Path("state") / "watermarks.json"
-
-
 _LOCAL_DOCS_REL = Path("state") / "local_docs.json"
 
 
@@ -680,7 +638,7 @@ def _parse_iso_utc_safe(raw: object) -> dt.datetime | None:
 
 
 def load_excluded_seen(state: Path, *, now_dt: dt.datetime | None = None) -> dict[str, dict]:
-    """读取并按 7 天有效期过滤 state/excluded_seen.json，仅含非内容统计字段。"""
+    """读取并按 7 天有效期过滤 `state/excluded_seen.json`。"""
     cur_now = now_dt or dt.datetime.now(dt.timezone.utc)
     target = safe_path(state / _EXCLUDED_SEEN_REL)
     fs_target = core.win_fs_path(target)
@@ -706,21 +664,10 @@ def load_excluded_seen(state: Path, *, now_dt: dt.datetime | None = None) -> dic
         exp_raw = entry.get("expires_at")
         exp_dt = _parse_iso_utc_safe(exp_raw)
         if (
-            isinstance(psha, str)
-            and re.fullmatch(r"[0-9a-f]{64}", psha)
-            and type(sz) is int
-            and sz >= 0
-            and type(mt) is int
-            and mt >= 0
-            and exp_dt is not None
-            and exp_dt > cur_now
+            isinstance(psha, str) and re.fullmatch(r"[0-9a-f]{64}", psha) and type(sz) is int and sz >= 0
+            and type(mt) is int and mt >= 0 and exp_dt is not None and exp_dt > cur_now
         ):
-            active[psha] = {
-                "path_sha256": psha,
-                "size": sz,
-                "mtime_ns": mt,
-                "expires_at": str(exp_raw),
-            }
+            active[psha] = {"path_sha256": psha, "size": sz, "mtime_ns": mt, "expires_at": str(exp_raw)}
     return active
 
 
@@ -751,12 +698,9 @@ def load_source_stat_cache(state: Path) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for k, v in entries.items():
         if (
-            isinstance(k, str)
-            and re.fullmatch(r"[0-9a-f]{64}", k)
-            and isinstance(v, dict)
+            isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k) and isinstance(v, dict)
             and (v.get("kind") == "positive" or v.get("kind") == "negative" and _valid_negative(v))
-            and type(v.get("size")) is int
-            and type(v.get("mtime_ns")) is int
+            and type(v.get("size")) is int and type(v.get("mtime_ns")) is int
         ):
             out[k] = v
     return out
@@ -771,30 +715,20 @@ def is_negative_stat_cached(cache_map: dict[str, dict], source_path: Path, st: o
     psha = source_path_sha256(source_path)
     entry = cache_map.get(psha)
     return bool(
-        entry
-        and entry.get("kind") == "negative"
-        and _valid_negative(entry)
-        and entry.get("size") == st.st_size
-        and entry.get("mtime_ns") == st.st_mtime_ns
+        entry and entry.get("kind") == "negative" and _valid_negative(entry)
+        and entry.get("size") == st.st_size and entry.get("mtime_ns") == st.st_mtime_ns
     )
 
 
 def record_negative_stat_cache(
-    cache_map: dict[str, dict],
-    source_path: Path,
-    st: os.stat_result,
-    reason: str,
+    cache_map: dict[str, dict], source_path: Path, st: os.stat_result, reason: str,
 ) -> None:
     if reason not in NEGATIVE_STAT_REASONS:
         return
     psha = source_path_sha256(source_path)
     cache_map[psha] = {
-        "kind": "negative",
-        "path_sha256": psha,
-        "size": int(st.st_size),
-        "mtime_ns": int(st.st_mtime_ns),
-        "reason": str(reason),
-        "updated_at": now(),
+        "kind": "negative", "path_sha256": psha, "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns),
+        "reason": str(reason), "updated_at": now(),
     }
 
 
@@ -812,10 +746,16 @@ def load_ledger(cfg, source, *, required=False):
             or not isinstance(ledger.get('docs'), dict) or not isinstance(ledger.get('readback'), dict)):
         raise ValueError("invalid_manifest")
     for rel, item in ledger["docs"].items():
-        if (not isinstance(item, dict) or owner(item) != source or rel != item["path"] or make_path(item) != rel
-                or not isinstance(item.get("stamp"), str)
-                or not isinstance(item.get("project"), str)
-                or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
+        try:
+            valid_item = (
+                isinstance(item, dict) and owner(item) == source and rel == item.get("path")
+                and make_path(item) == rel and isinstance(item.get("stamp"), str)
+                and isinstance(item.get("project"), str) and isinstance(item.get("sha256"), str)
+                and bool(re.fullmatch(r"[0-9a-f]{64}", item["sha256"]))
+            )
+        except (KeyError, TypeError, ValueError):
+            valid_item = False
+        if not valid_item:
             raise ValueError("untrusted_manifest")
     return ledger
 
@@ -827,7 +767,7 @@ def _sources(cfg):
 
 
 def _checkpoint(state, cfg):
-    # 不在云盘中登记本机目录。每个来源仅保存上次成功回读的路径及正文摘要。
+    # 仅在本机保存上次成功回读的路径及正文摘要。
     return safe_path(state / ("manifest-" + digest(cfg["library"], owner(cfg)) + ".json"))
 
 
@@ -840,7 +780,6 @@ def _ledger_digest(ledger):
 
 
 def _index_preserved(db, cfg, docs, queued=()):
-    """升级时允许正常的追加及有旧版原文可回读的改写，拒绝同路径的内容回退。"""
     root = safe_path(Path(cfg["dest"]) / LIBRARY)
     for path, text in db.execute("SELECT path,body FROM docs WHERE owner=?", (owner(cfg),)):
         if path in queued:
@@ -879,7 +818,7 @@ def resolve_readonly_index_path(state: Path) -> Path:
 
 
 def is_local_index_ok(watermarks: dict) -> bool:
-    """严格代数水位判定：local_index_ok = (index_gen >= capture_gen and len(dirty_doc_ids) == 0)。"""
+    """核验 `index_gen >= capture_gen` 且 `dirty_doc_ids` 为空。"""
     cap_gen = watermarks.get("capture_gen")
     idx_gen = watermarks.get("index_gen")
     dirty = watermarks.get("dirty_doc_ids")
@@ -903,19 +842,12 @@ def load_watermarks(state: Path) -> dict:
     idx_gen = payload.get("index_gen")
     dirty = payload.get("dirty_doc_ids")
     if (
-        payload.get("schema") != 1
-        or type(cap_gen) is not int
-        or cap_gen < 0
-        or type(idx_gen) is not int
-        or idx_gen < 0
-        or not isinstance(dirty, list)
-        or not all(isinstance(d, str) and d for d in dirty)
+        payload.get("schema") != 1 or type(cap_gen) is not int or cap_gen < 0 or type(idx_gen) is not int
+        or idx_gen < 0 or not isinstance(dirty, list) or not all(isinstance(d, str) and d for d in dirty)
     ):
         raise ValueError("invalid_watermarks")
     return {
-        "schema": 1,
-        "capture_gen": cap_gen,
-        "index_gen": idx_gen,
+        "schema": 1, "capture_gen": cap_gen, "index_gen": idx_gen,
         "dirty_doc_ids": list(dict.fromkeys(dirty)),
     }
 
@@ -927,10 +859,7 @@ def save_watermarks(state: Path, capture_gen: int, index_gen: int, dirty_doc_ids
     lock_file = safe_path(state / "state" / "watermarks.lock")
     target = safe_path(state / _WATERMARKS_REL)
     payload = {
-        "schema": 1,
-        "capture_gen": capture_gen,
-        "index_gen": index_gen,
-        "dirty_doc_ids": dedup_dirty,
+        "schema": 1, "capture_gen": capture_gen, "index_gen": index_gen, "dirty_doc_ids": dedup_dirty,
         "updated_at": now(),
     }
     with core.advisory_file_lock(lock_file, dir_mode=0o700):
@@ -939,7 +868,6 @@ def save_watermarks(state: Path, capture_gen: int, index_gen: int, dirty_doc_ids
 
 
 def _can_publish(state, cfg, ledger, issues, *, rebuild_from=None, readonly=False, prior=None):
-    """来源由一个环境独占。云盘回退或清单未到齐时，连回读回执也不能覆盖。"""
     index = resolve_readonly_index_path(state)
     if prior is None and (_has_index_sidecar(index) or os.path.lexists(core.win_fs_path(state / _PUBLISH_INTENT_NAME))):
         issues.append("index_recovery_required")
@@ -951,7 +879,7 @@ def _can_publish(state, cfg, ledger, issues, *, rebuild_from=None, readonly=Fals
     intent = safe_path(checkpoint.with_suffix(".publishing"))
     fs_intent = core.win_fs_path(intent)
     if present and fs_intent.exists() and read_json(intent).get("sha256") == _ledger_digest(ledger):
-        # 已写出清单而本机确认中断。只接受与本次拟写内容完全一致的回读。
+        # 仅接受与拟写清单摘要一致的中断后回读确认。
         if not readonly:
             save(checkpoint, current)
             fs_intent.unlink()
@@ -960,8 +888,7 @@ def _can_publish(state, cfg, ledger, issues, *, rebuild_from=None, readonly=Fals
         previous = read_json(checkpoint)
         if previous == current and present:
             return True
-        # 只能在显式全量复查时，从本次重新读到的完整原件恢复丢失的清单。
-        # 旧合卷或历史修订无从重建时保留原检查点，等待挂载恢复。
+        # 仅在显式全量复查且所有旧原件摘要一致时允许重建丢失清单。
         if (rebuild_from is not None and not present and not current and previous
                 and all(rebuild_from.get(p) == sha for p, sha in previous.items())):
             return True
@@ -992,52 +919,31 @@ def _generation(ledger):
 
 
 _LEGACY_TMP_DIR_RE = re.compile(r"^tmp[a-z0-9_]{6,20}$", re.I)
-
-
 _LEGACY_UNREADABLE_RE = re.compile(r"^index-unreadable-[0-9a-f]{12,64}\.sqlite3$", re.I)
-
-
 _STAGING_DIR_NAME = ".reindex-staging"
-
-
 _PUBLISH_INTENT_NAME = ".index-publish.json"
-
-
 _INDEX_STATE_NAME = "index_state.json"
-
-
 _INDEX_STATE_MAX_BYTES = 64 * 1024
 
 
-# 本地至少保留四份最大正文的容量，宿主卷另考虑虚拟磁盘分配和其他应用的并发写入。
+# 本机至少预留四份最大文档体积，宿主卷额外预留并发写入余量。
 MIN_LOCAL_FREE_RESERVE = 4 * MAX_DOCUMENT
-
-
 MIN_WSL_HOST_FREE_RESERVE = 4 * MIN_LOCAL_FREE_RESERVE
-
-
 _WSL_SMALL_WRITE_BYTES = 64 * 1024 * 1024
-
-
 READONLY_LOCK_TIMEOUT_MS = 2000
-
-
 WRITER_LOCK_TIMEOUT_MS = 3000
-
-
 _WIN_GUARD_OFFSET_HIGH = 0x7FFF0000
 
 
 class StorageBudgetError(OSError):
-    """本地状态卷或 WSL 宿主物理卷空间不足或无法核实承载卷余量时抛出的受控存储预算异常。"""
+    """存储空间预算异常。"""
 
     def __init__(self, reason: str, detail: str = "") -> None:
-        super().__init__(errno.ENOSPC, detail or reason)
+        super().__init__(errno.ENOSPC, f"{reason}: {detail}" if detail else reason)
         self.reason = reason
 
 
 def _scan_legacy_artifacts(state: Path) -> dict:
-    """纯只读扫描状态目录直接子项中的旧版无归属临时索引残留与隔离状态，绝不进入未知子树或删除文件。"""
     fs_state = core.win_fs_path(state)
     orphan_dirs = 0
     unreadable_files = 0
@@ -1046,21 +952,15 @@ def _scan_legacy_artifacts(state: Path) -> dict:
     staging_state = "absent"
     if not os.path.lexists(fs_state) or not fs_state.is_dir():
         return {
-            "legacy_orphan_temp_dirs": 0,
-            "legacy_unreadable_indexes": 0,
-            "legacy_temp_bytes": 0,
-            "legacy_scan_complete": True,
-            "staging_state": "absent",
+            "legacy_orphan_temp_dirs": 0, "legacy_unreadable_indexes": 0, "legacy_temp_bytes": 0,
+            "legacy_scan_complete": True, "staging_state": "absent",
         }
     try:
         entries = sorted(fs_state.iterdir(), key=lambda p: p.name)
     except OSError:
         return {
-            "legacy_orphan_temp_dirs": 0,
-            "legacy_unreadable_indexes": 0,
-            "legacy_temp_bytes": 0,
-            "legacy_scan_complete": False,
-            "staging_state": "unknown",
+            "legacy_orphan_temp_dirs": 0, "legacy_unreadable_indexes": 0, "legacy_temp_bytes": 0,
+            "legacy_scan_complete": False, "staging_state": "unknown",
         }
     for entry in entries:
         name = entry.name
@@ -1098,16 +998,13 @@ def _scan_legacy_artifacts(state: Path) -> dict:
             if matched_member:
                 orphan_dirs += 1
     return {
-        "legacy_orphan_temp_dirs": orphan_dirs,
-        "legacy_unreadable_indexes": unreadable_files,
-        "legacy_temp_bytes": orphan_bytes,
-        "legacy_scan_complete": scan_complete,
+        "legacy_orphan_temp_dirs": orphan_dirs, "legacy_unreadable_indexes": unreadable_files,
+        "legacy_temp_bytes": orphan_bytes, "legacy_scan_complete": scan_complete,
         "staging_state": staging_state,
     }
 
 
 def _last_index_progress(state: Path) -> tuple[dict[str, str], dict[str, int], dict[str, int], bool]:
-    """正式库暂缺时保留各来源的代次、记录数和正文字节下界。旧进度可能没有统计量。"""
     path = safe_path(state / _INDEX_STATE_NAME)
     if not os.path.lexists(core.win_fs_path(path)):
         return {}, {}, {}, False
@@ -1125,7 +1022,6 @@ def _last_index_progress(state: Path) -> tuple[dict[str, str], dict[str, int], d
 
 
 def _inspect_local_index_health_readonly(state: Path) -> tuple[bool, str | None, dict]:
-    """纯只读核验本机代数水位（index_gen >= capture_gen 且 dirty_doc_ids 为空）与 SQLite 索引健康度。"""
     try:
         wm = load_watermarks(state)
     except (OSError, ValueError, TypeError):
@@ -1162,35 +1058,26 @@ def _inspect_local_index_health_readonly(state: Path) -> tuple[bool, str | None,
 
 
 def compute_cloud_sync_status(
-    cfg: dict | None,
-    *,
-    online: bool,
-    pending_cnt: int,
-    cloud_issues: list[str] | set[str] = (),
+    cfg: dict | None, *, online: bool, pending_cnt: int, cloud_issues: list[str] | set[str] = (),
     remote_generations_behind: bool = False,
 ) -> str:
-    """正交云盘同步状态判定：'ok' | 'unconfigured' | 'pending' | 'error'。"""
+    """判定云盘同步状态：`ok`、`unconfigured`、`pending`、`error`。"""
     raw_dest = (cfg or {}).get("dest") if isinstance(cfg, dict) else ""
     if not isinstance(raw_dest, str) or not raw_dest.strip():
         return "unconfigured"
     error_codes = {
-        "invalid_manifest",
-        "owner_manifest_regressed",
-        "pending_excluded_delete_failed",
-        "remote_manifest_regressed",
-        "owner_manifest_incomplete",
-        "owner_manifest_unconfirmed",
-        "owner_manifest_changed",
-        "owner_manifest_oversize",
-        "pending_or_destination_invalid",
-        "missing_previous_document",
-        "destination_disk_low",
-        "sync_incomplete",
-        "unverified_cloud_document",
+        "invalid_manifest", "owner_manifest_regressed", "pending_excluded_delete_failed",
+        "remote_manifest_regressed", "owner_manifest_incomplete", "owner_manifest_unconfirmed",
+        "owner_manifest_changed", "owner_manifest_oversize", "pending_or_destination_invalid",
+        "missing_previous_document", "destination_disk_low", "sync_incomplete", "unverified_cloud_document",
     }
     if any(code in error_codes for code in cloud_issues):
         return "error"
-    if not online or pending_cnt > 0 or any(c in cloud_issues for c in ("readback_pending", "readback_publish_failed")) or remote_generations_behind:
+    pending_codes = {
+        "readback_pending", "readback_publish_failed", "readback_deferred", "unavailable_manifest",
+        "partial_manifest", "missing_cloud_document", "pending_unreadable",
+    }
+    if not online or pending_cnt > 0 or any(c in pending_codes for c in cloud_issues) or remote_generations_behind:
         return "pending"
     return "ok"
 
@@ -1232,13 +1119,15 @@ def status(state, cfg):
                 cloud_issues.append("readback_pending")
             verified += 1
             entry = next(iter(ledger["docs"].values()), None)
-            device = entry["device"] if entry else source.rpartition("-")[0]
-            name, _, token = device.rpartition("-")
+            device = (entry.get("device") if isinstance(entry, dict) else None) or source.rpartition("-")[0]
+            name, _, token = str(device).rpartition("-")
             if name and name != alias and re.fullmatch("[0-9a-f]{16}", token):
                 others.add(name)
             if generation is not None and ledger["readback"].get(own) == generation:
                 ack_count += 1
                 mutual += local_ack.get(source) == generations[source]
+        if set(local_ack) - set(sources) and "unavailable_manifest" not in cloud_issues:
+            cloud_issues.append("unavailable_manifest")
     issues.extend(cloud_issues)
     local_index_ok, index_issue, watermarks = _inspect_local_index_health_readonly(state)
     if index_issue and index_issue not in issues:
@@ -1249,6 +1138,15 @@ def status(state, cfg):
         try:
             saved_gens, _, _, saved_cur = _last_index_progress(state)
             own_key = owner(cfg)
+            expected_sources = set(saved_gens)
+            if own_key not in sources and os.path.lexists(core.win_fs_path(_checkpoint(state, cfg))):
+                expected_sources.add(own_key)
+            if expected_sources - set(sources):
+                remote_behind = True
+                if "unavailable_manifest" not in cloud_issues:
+                    cloud_issues.append("unavailable_manifest")
+                if "unavailable_manifest" not in issues:
+                    issues.append("unavailable_manifest")
             remote_gens = {k: v for k, v in generations.items() if k != own_key}
             saved_remote = {k: v for k, v in saved_gens.items() if k != own_key}
             if saved_remote != remote_gens or (remote_gens and not saved_cur):
@@ -1266,10 +1164,7 @@ def status(state, cfg):
         issues.append("pending_documents")
 
     cloud_sync_status = compute_cloud_sync_status(
-        cfg,
-        online=online,
-        pending_cnt=pending_cnt,
-        cloud_issues=cloud_issues,
+        cfg, online=online, pending_cnt=pending_cnt, cloud_issues=[*cloud_issues, *capture_issues],
         remote_generations_behind=remote_behind,
     )
     legacy = _scan_legacy_artifacts(state)
@@ -1290,29 +1185,18 @@ def status(state, cfg):
         top_status = "ok"
 
     result = {
-        "status": top_status,
-        "local_capture_ok": local_capture_ok,
-        "local_index_ok": local_index_ok,
+        "status": top_status, "local_capture_ok": local_capture_ok, "local_index_ok": local_index_ok,
         "cloud_sync_status": cloud_sync_status,
         "watermarks": {
-            "capture_gen": watermarks["capture_gen"],
-            "index_gen": watermarks["index_gen"],
+            "capture_gen": watermarks["capture_gen"], "index_gen": watermarks["index_gen"],
             "dirty_doc_ids": list(watermarks["dirty_doc_ids"]),
         },
-        "issues": dict.fromkeys(issues, 1),
-        "enabled": cfg.get("enabled", False),
-        "device": cfg["device"],
-        "side": cfg["side"],
-        "devices": len(sources),
-        "readback": ack_count,
-        "verified_sources": verified,
-        "mutual_readback": mutual,
-        "other_device_aliases": len(others),
-        "cloud_visible": online,
+        "issues": dict.fromkeys(issues, 1), "enabled": cfg.get("enabled", False), "device": cfg["device"],
+        "side": cfg["side"], "devices": len(sources), "readback": ack_count, "verified_sources": verified,
+        "mutual_readback": mutual, "other_device_aliases": len(others), "cloud_visible": online,
         "pending": pending_cnt,
         "index_current": local_index_ok and not remote_behind and cloud_sync_status != "error",
-        "warnings": warnings,
-        "storage": legacy,
+        "warnings": warnings, "storage": legacy,
         "last_sync": read_json(previous) if core.win_fs_path(previous).exists() else {},
     }
     if cloud_configured and not online:
@@ -1321,8 +1205,6 @@ def status(state, cfg):
 
 
 _INDEX_SCHEMA = 1
-
-
 SQL_MAX_SNAPSHOT = 1024 * 1024 * 1024
 
 
@@ -1340,7 +1222,6 @@ def _unescape_mountinfo_field(raw: str) -> str:
 
 
 def _wsl_mount_table(mountinfo_text: str) -> dict[str, str | None]:
-    """保留各层挂载点。仅为可确认的本地 DrvFS 挂载点登记宿主盘符。"""
     found: dict[str, str | None] = {}
     for line in mountinfo_text.splitlines():
         lhs, sep, rhs = line.partition(" - ")
@@ -1392,16 +1273,10 @@ def _volume_capacity_and_free(target_path: str | Path, *, allow_parent_fallback:
 
 
 def check_storage_budget(
-    state: Path,
-    cfg: dict | None,
-    *,
-    side: str | None = None,
-    required_bytes: int,
-    is_rebuild: bool = False,
-    scheduled: bool = False,
-    warnings_out: list[str] | None = None,
+    state: Path, cfg: dict | None, *, side: str | None = None, required_bytes: int, is_rebuild: bool = False,
+    scheduled: bool = False, warnings_out: list[str] | None = None,
 ) -> bool:
-    """校验本机与宿主卷的空间预算。仅在未确认 WSL 承载卷而准许小额写入时返回 False。"""
+    """校验本机与宿主卷空间预算。"""
     req = max(0, int(required_bytes))
     probe_target = state if os.path.lexists(core.win_fs_path(state)) else state.parent
     try:
@@ -1410,14 +1285,13 @@ def check_storage_budget(
         raise StorageBudgetError("insufficient_disk_space", str(exc)) from exc
     if local_free < req + MIN_LOCAL_FREE_RESERVE:
         raise StorageBudgetError(
-            "insufficient_disk_space",
-            f"local_free={local_free} < required={req + MIN_LOCAL_FREE_RESERVE}",
+            "insufficient_disk_space", f"local_free={local_free} < required={req + MIN_LOCAL_FREE_RESERVE}",
         )
 
     eff_side = (side or (cfg or {}).get("side") or "").strip().lower()
     if eff_side != "wsl":
         return True
-    # 只有最内层挂载点是已确认的 DrvFS 时，来宾可用空间才直接反映该宿主卷的余量。
+    # 仅当最内层挂载点为已确认 DrvFS 时，来宾余量才直接反映宿主卷余量。
     state_posix = str(state).replace("\\", "/")
     table = _wsl_mount_table(_read_proc_mountinfo())
     inner = max((mp for mp in table if state_posix == mp or state_posix.startswith(mp.rstrip("/") + "/")),
@@ -1448,8 +1322,7 @@ def check_storage_budget(
             raise StorageBudgetError("host_disk_unknown", str(exc)) from exc
         if host_free < req + MIN_WSL_HOST_FREE_RESERVE:
             raise StorageBudgetError(
-                "host_disk_low",
-                f"host_free={host_free} < required={req + MIN_WSL_HOST_FREE_RESERVE}",
+                "host_disk_low", f"host_free={host_free} < required={req + MIN_WSL_HOST_FREE_RESERVE}",
             )
         return True
 
@@ -1472,10 +1345,9 @@ def check_storage_budget(
             continue
     if host_frees and min(host_frees) < req + MIN_WSL_HOST_FREE_RESERVE:
         raise StorageBudgetError(
-            "host_disk_low",
-            f"min_host_free={min(host_frees)} < required={req + MIN_WSL_HOST_FREE_RESERVE}",
+            "host_disk_low", f"min_host_free={min(host_frees)} < required={req + MIN_WSL_HOST_FREE_RESERVE}",
         )
-    # 已挂载卷集合可能不含 VHDX 所在卷。候选卷的最小值只能用于提前拒绝，不能据此确认空间充足。
+    # 已挂载卷未必含 VHDX 所在卷，候选卷最小值仅用于提前拒绝。
     if scheduled or req > _WSL_SMALL_WRITE_BYTES or (is_rebuild and (probe_failed or not host_frees)):
         raise StorageBudgetError("host_disk_unknown", "drvfs_stat_failed" if probe_failed else "host_mount_unconfirmed")
     if warnings_out is not None and "host_disk_unknown" not in warnings_out:
@@ -1508,20 +1380,12 @@ def classify_index_failure(exc: BaseException) -> str:
 
 @contextlib.contextmanager
 def open_external_sqlite(
-    db_path: Path,
-    *,
-    max_bytes: int | None = None,
-    workspace_dir: Path | None = None,
-    state: Path | None = None,
-    cfg: dict | None = None,
-    side: str | None = None,
-    scheduled: bool = False,
-    in_memory_if_clean: bool = False,
-    allow_oversize_readonly: bool = False,
-    meta_out: dict | None = None,
+    db_path: Path, *, max_bytes: int | None = None, workspace_dir: Path | None = None,
+    state: Path | None = None, cfg: dict | None = None, side: str | None = None, scheduled: bool = False,
+    in_memory_if_clean: bool = False, allow_oversize_readonly: bool = False, meta_out: dict | None = None,
     warnings_out: list[str] | None = None,
 ) -> Iterator[sqlite3.Connection]:
-    """经 L0 只读快照原语（或超阈值零写入只读 URI）打开外部客户端 SQLite 会话源，拒绝活动回滚日志。"""
+    """经只读快照或只读 URI 打开外部 SQLite 会话源。"""
     eff_max = SQL_MAX_SNAPSHOT if max_bytes is None else max_bytes
     target = safe_path(db_path)
     journal = safe_path(target.with_name(target.name + "-journal"))
@@ -1607,12 +1471,7 @@ def open_external_sqlite(
         return
     if state is not None:
         check_storage_budget(
-            state,
-            cfg,
-            side=side,
-            required_bytes=total_src,
-            is_rebuild=False,
-            scheduled=scheduled,
+            state, cfg, side=side, required_bytes=total_src, is_rebuild=False, scheduled=scheduled,
             warnings_out=warnings_out,
         )
     # 复制期间源文件变化的重试由 L0 统一处理，避免两层重试反复复制整个数据库。
@@ -1664,20 +1523,13 @@ def _try_lock_fd_once(fd: int, *, exclusive: bool) -> bool:
 
         class _OVERLAPPED(ctypes.Structure):
             _fields_ = [
-                ("Internal", ctypes.c_void_p),
-                ("InternalHigh", ctypes.c_void_p),
-                ("Offset", wintypes.DWORD),
-                ("OffsetHigh", wintypes.DWORD),
-                ("hEvent", wintypes.HANDLE),
+                ("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p), ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE),
             ]
 
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.LockFileEx.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.DWORD,
+            wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
             ctypes.POINTER(_OVERLAPPED),
         ]
         k32.LockFileEx.restype = wintypes.BOOL
@@ -1709,21 +1561,14 @@ def _unlock_fd(fd: int) -> None:
 
         class _OVERLAPPED(ctypes.Structure):
             _fields_ = [
-                ("Internal", ctypes.c_void_p),
-                ("InternalHigh", ctypes.c_void_p),
-                ("Offset", wintypes.DWORD),
-                ("OffsetHigh", wintypes.DWORD),
-                ("hEvent", wintypes.HANDLE),
+                ("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p), ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE),
             ]
 
         with contextlib.suppress(OSError, ValueError):
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.UnlockFileEx.argtypes = [
-                wintypes.HANDLE,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                ctypes.POINTER(_OVERLAPPED),
+                wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
             ]
             k32.UnlockFileEx.restype = wintypes.BOOL
             handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
@@ -1755,7 +1600,6 @@ def _unlock_and_close_fd(fd: int) -> None:
 
 
 def _lock_index(index: Path, *, exclusive: bool, timeout_ms: int) -> int:
-    """Windows 锁定索引高偏移区间。POSIX 锁定状态目录，避免 DrvFS 整文件锁与 SQLite 冲突。"""
     target = safe_path(index)
     st = regular(target)
     if os.name == "nt":
@@ -1785,7 +1629,7 @@ def _exclusive_index_lock(index: Path, *, timeout_ms: int = WRITER_LOCK_TIMEOUT_
 
 
 class _GuardedReadonlyConnection(sqlite3.Connection):
-    """绑定正式索引共享读锁全生命周期的只读 SQLite 连接，关闭连接后方释放操作系统共享锁。"""
+    """绑定共享读锁生命周期的只读 SQLite 连接。"""
 
     _guard_fd: int | None = None
 
@@ -1805,7 +1649,6 @@ class _GuardedReadonlyConnection(sqlite3.Connection):
 
 
 def _open_index_writer(index: Path) -> sqlite3.Connection:
-    """在已持有排他协调锁前提下打开 DELETE 回滚日志模式的正式索引写连接。"""
     target = safe_path(index)
     fs_index = core.win_fs_path(target)
     before = regular(target)
@@ -1848,15 +1691,9 @@ class _VerifiedSlot(NamedTuple):
 
 
 def _validate_managed_slot_dir(
-    state: Path,
-    slot_name: str,
-    allowed_members: frozenset[str],
-    purpose: str,
-    error_code: str,
-    *,
+    state: Path, slot_name: str, allowed_members: frozenset[str], purpose: str, error_code: str, *,
     expected_library: str = "",
 ) -> tuple[Path, _VerifiedSlot | None]:
-    """核验受管目录的归属，记录目录和成员的文件身份，拒绝链接及未登记成员。"""
     safe_state = safe_path(state)
     slot = core.strip_win_extended_drive(safe_state / slot_name)
     fs_slot = core.win_fs_path(slot)
@@ -1891,17 +1728,14 @@ def _validate_managed_slot_dir(
         raise ValueError(error_code) from None
     rec_lib = str(owner_meta.get("library") or "")
     if (
-        owner_meta.get("schema") != 1
-        or owner_meta.get("purpose") != purpose
-        or owner_meta.get("state_id") != _state_owner_digest(safe_state)
-        or rec_lib != expected_library
+        owner_meta.get("schema") != 1 or owner_meta.get("purpose") != purpose
+        or owner_meta.get("state_id") != _state_owner_digest(safe_state) or rec_lib != expected_library
     ):
         raise ValueError(error_code)
     return slot, _VerifiedSlot(st, identities)
 
 
 def _require_slot_member(slot: Path, verified: _VerifiedSlot, name: str, error_code: str) -> None:
-    """再次核对目录和指定成员，原先不存在的文件也不能被同名文件替换。"""
     try:
         if not os.path.samestat(verified.directory, core.win_fs_path(slot).lstat()) or core.is_reparse_or_link(slot):
             raise ValueError(error_code)
@@ -1916,14 +1750,83 @@ def _require_slot_member(slot: Path, verified: _VerifiedSlot, name: str, error_c
         raise ValueError(error_code) from None
 
 
+_INIT_TMP_DB_RE = re.compile(r"^\.init-[0-9a-f]{12}\.db(?:-journal)?$")
+
+
+def _heal_index_hardlink_partners(
+    state: Path, *, expected_library: str = "", clean_orphan_init: bool = False,
+) -> None:
+    safe_state = safe_path(state)
+    db_path = index_db_path(safe_state)
+    fs_db = core.win_fs_path(db_path)
+    fs_idx_dir = core.win_fs_path(db_path.parent)
+    st_db: os.stat_result | None = None
+    if os.path.lexists(fs_db):
+        cand_st = fs_db.lstat()
+        if (
+            stat.S_ISREG(cand_st.st_mode) and not stat.S_ISLNK(cand_st.st_mode)
+            and not core.is_reparse_or_link(db_path)
+            and (os.name == "nt" or not hasattr(os, "getuid") or cand_st.st_uid == os.getuid())
+        ):
+            st_db = cand_st
+    if os.path.lexists(fs_idx_dir) and fs_idx_dir.is_dir() and not core.is_reparse_or_link(db_path.parent):
+        with contextlib.suppress(OSError):
+            for entry in list(fs_idx_dir.iterdir()):
+                if not _INIT_TMP_DB_RE.fullmatch(entry.name):
+                    continue
+                clean_e = core.strip_win_extended_drive(entry)
+                if core.is_reparse_or_link(clean_e):
+                    continue
+                est = entry.lstat()
+                if not stat.S_ISREG(est.st_mode) or stat.S_ISLNK(est.st_mode):
+                    continue
+                if os.name != "nt" and hasattr(os, "getuid") and est.st_uid != os.getuid():
+                    continue
+                if st_db is not None and st_db.st_nlink == 2 and os.path.samestat(st_db, est):
+                    entry.unlink()
+                    st_db = fs_db.lstat()
+                elif clean_orphan_init and est.st_nlink == 1:
+                    entry.unlink()
+    if st_db is not None and st_db.st_nlink == 2:
+        slot = core.strip_win_extended_drive(safe_state / _STAGING_DIR_NAME)
+        fs_slot = core.win_fs_path(slot)
+        if os.path.lexists(fs_slot) and not core.is_reparse_or_link(slot):
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                sst = fs_slot.lstat()
+                if (
+                    stat.S_ISDIR(sst.st_mode) and not stat.S_ISLNK(sst.st_mode)
+                    and (os.name == "nt" or not hasattr(os, "getuid") or sst.st_uid == os.getuid())
+                ):
+                    names = {m.name for m in fs_slot.iterdir()}
+                    allowed = {"owner.json", "index.sqlite3", "index.sqlite3-journal"}
+                    if "owner.json" in names and "index.sqlite3" in names and names <= allowed:
+                        owner_meta = read_json(slot / "owner.json", max_bytes=16384)
+                        rec_lib = str(owner_meta.get("library") or "")
+                        if (
+                            owner_meta.get("schema") == 1
+                            and owner_meta.get("purpose") == "cae-history-reindex"
+                            and owner_meta.get("state_id") == _state_owner_digest(safe_state)
+                            and rec_lib == expected_library
+                        ):
+                            staged_db = slot / "index.sqlite3"
+                            fs_staged = core.win_fs_path(staged_db)
+                            if not core.is_reparse_or_link(staged_db):
+                                mst = fs_staged.lstat()
+                                if stat.S_ISREG(mst.st_mode) and not stat.S_ISLNK(mst.st_mode) and os.path.samestat(st_db, mst):
+                                    fs_staged.unlink()
+
+
 def _publish_new_index(src: Path, dst: Path) -> None:
-    """发布时若正式库已出现则失败，不能覆盖并发创建的文件。"""
     core._ensure_safe_parent(dst, dir_mode=0o700)
+    fs_src = core.win_fs_path(src)
+    fs_dst = core.win_fs_path(dst)
+    if os.path.lexists(fs_dst):
+        raise FileExistsError(errno.EEXIST, "index_already_exists", str(dst))
     if os.name == "nt":
-        os.rename(core.win_fs_path(src), core.win_fs_path(dst))
+        os.rename(fs_src, fs_dst)
     else:
-        os.link(src, dst, follow_symlinks=False)
-        src.unlink()
+        os.link(fs_src, fs_dst)
+        os.unlink(fs_src)
 
 
 def _replace_with_bounded_retry(src: Path, dst: Path, *, verify=None) -> None:
@@ -1938,11 +1841,7 @@ def _replace_with_bounded_retry(src: Path, dst: Path, *, verify=None) -> None:
             os.replace(fs_src, fs_dst)
             return
         except PermissionError as exc:
-            if (
-                os.name == "nt"
-                and getattr(exc, "winerror", None) in (5, 32)
-                and idx_d + 1 < len(delays)
-            ):
+            if (os.name == "nt" and getattr(exc, "winerror", None) in (5, 32) and idx_d + 1 < len(delays)):
                 time.sleep(delay)
                 continue
             raise
@@ -1954,7 +1853,6 @@ def _has_index_sidecar(index: Path) -> bool:
 
 
 def _reject_if_wal_state(index: Path) -> None:
-    """若正式索引路径存在 -wal/-shm 旁文件或自身处于 WAL 文件头模式，封闭拒绝以防遗留 WAL 污染新库。"""
     target = safe_path(index)
     fs_index = core.win_fs_path(target)
     for ext in ("-wal", "-shm"):
@@ -2003,8 +1901,13 @@ def load_local_docs(state: Path) -> dict[str, dict]:
     return docs
 
 
+_PRUNE_ORPHANS_SENTINEL = "__prune_local_orphans__"
+
+
 def _require_local_coverage(docs, wm):
-    if (wm["capture_gen"] and not docs) or set(wm["dirty_doc_ids"]).difference(docs):
+    has_sentinel = _PRUNE_ORPHANS_SENTINEL in wm["dirty_doc_ids"]
+    real_dirty = set(wm["dirty_doc_ids"]) - {_PRUNE_ORPHANS_SENTINEL}
+    if (wm["index_gen"] < wm["capture_gen"] and not docs and not has_sentinel) or real_dirty.difference(docs):
         raise ValueError("missing_local_archive_doc")
 
 
@@ -2013,15 +1916,178 @@ def save_local_docs(state: Path, docs: dict[str, dict]) -> None:
     core.atomic_write_json(target, {"schema": 1, "docs": docs}, reject_hardlink=True, dir_mode=0o700)
 
 
+def _parse_revision_rel_path(did: object) -> dict | None:
+    if not isinstance(did, str) or not did or "\x00" in did:
+        return None
+    if "\\" in did or ":" in did or did.startswith("/") or not did.endswith(".md"):
+        return None
+    parts = did.split("/")
+    for seg in parts:
+        if (
+            not seg or seg in (".", "..") or seg.endswith((".", " ")) or any(ord(ch) < 32 for ch in seg)
+            or sanitize._is_win_reserved_segment(seg)
+        ):
+            return None
+    kind = parts[0]
+    if kind not in ("项目", "独立对话", "待确认项目"):
+        return None
+    exp_len = 7 if kind == "独立对话" else 8
+    if len(parts) != exp_len or parts[-2] != "历史修订":
+        return None
+    if kind == "独立对话":
+        project = "unassigned"
+        device, side, client, month, _, fname = parts[1:]
+    else:
+        project, device, side, client, month, _, fname = parts[1:]
+    if not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])|未知时间", month):
+        return None
+    m = re.fullmatch(r"(.+)-([0-9a-f]{16})\.md", fname)
+    if m is None:
+        return None
+    key, sha16 = m.group(1), m.group(2)
+    try:
+        checks = [label(device) == device, label(side) == side, label(client) == client, label(key) == key]
+        if kind != "独立对话":
+            checks.append(label(project) == project)
+    except ValueError:
+        return None
+    if not all(checks):
+        return None
+    return {
+        "kind": kind, "project": project, "device": device, "side": side, "client": client, "month": month,
+        "key": key, "sha16": sha16,
+    }
+
+
+def _recover_revision_doc_record(state: Path, did: str, docs_map: dict[str, dict]) -> dict | str | None:
+    parsed = _parse_revision_rel_path(did)
+    if parsed is None:
+        return None
+    archive_root = safe_path(state / "archive")
+    rev_raw = archive_root / did
+    try:
+        core.win_fs_path(rev_raw).lstat()
+    except FileNotFoundError as exc:
+        if exc.errno != errno.ENOENT:
+            raise
+        cur = rev_raw.parent
+        while True:
+            try:
+                pst = core.win_fs_path(cur).lstat()
+            except FileNotFoundError as pexc:
+                if pexc.errno != errno.ENOENT or cur.parent == cur:
+                    raise
+                cur = cur.parent
+                continue
+            if not stat.S_ISDIR(pst.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "parent_not_directory", str(cur)) from exc
+            break
+        return "unwritten"
+    rev_target = safe_path(rev_raw)
+    if not rev_target.is_relative_to(archive_root):
+        raise ValueError("outside_local_archive")
+    raw_rev = read_bytes(rev_target)
+    if len(raw_rev) > MAX_DOCUMENT:
+        raise ValueError("document_oversize")
+    rev_sha = fingerprint(raw_rev)
+    if rev_sha[:16] != parsed["sha16"]:
+        raise ValueError("local_archive_mismatch")
+    try:
+        rev_body = raw_rev.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("local_archive_mismatch") from exc
+    main_did = make_path({**parsed, "revision": False})
+    norm_lines = rev_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    first_line = norm_lines[0].strip() if norm_lines else ""
+    m_h1 = _H1_SESSION_KEY_RE.match(first_line)
+    if m_h1 is not None and m_h1.group(1) != _path_session_key(main_did):
+        raise ValueError("local_archive_mismatch")
+    for ln in norm_lines[1:5]:
+        m_meta = re.match(r"^项目 `([^`]+)`\u3000设备 `([^`]+)`\u3000环境 `([^`]+)`$", ln.strip())
+        if m_meta is not None:
+            if (m_meta.group(1), m_meta.group(2), m_meta.group(3)) != (
+                parsed["project"], parsed["device"], parsed["side"],
+            ):
+                raise ValueError("local_archive_mismatch")
+            break
+    main_rec = docs_map.get(main_did)
+    turns = _parse_session_turns(rev_body, include_text=False)
+    first_turn_stamp = next((t["raw_stamp"] for t in turns if t["dt"] is not None), "")
+    if isinstance(main_rec, dict) and main_rec.get("sha256") == rev_sha and isinstance(main_rec.get("stamp"), str):
+        stamp = main_rec["stamp"]
+    elif first_turn_stamp:
+        stamp = first_turn_stamp
+    elif isinstance(main_rec, dict) and isinstance(main_rec.get("stamp"), str):
+        stamp = main_rec["stamp"]
+    else:
+        m_day = re.match(r"^(\d{4}-\d{2}-\d{2})-", parsed["key"])
+        stamp = m_day.group(1) if m_day else ""
+    own_name = (
+        main_rec["owner"]
+        if (isinstance(main_rec, dict) and isinstance(main_rec.get("owner"), str) and main_rec["owner"])
+        else f"{parsed['device']}-{parsed['side']}"
+    )
+    cwd_pfxs = (
+        [p for p in main_rec.get("cwd_prefixes", ()) if isinstance(p, str) and _HEX.fullmatch(p)]
+        if isinstance(main_rec, dict)
+        else []
+    )
+    rev_rec = {
+        "path": did, "kind": parsed["kind"], "project": parsed["project"], "device": parsed["device"],
+        "side": parsed["side"], "client": parsed["client"], "stamp": stamp, "month": parsed["month"],
+        "key": parsed["key"], "revision": True, "sha256": rev_sha, "size": len(raw_rev), "owner": own_name,
+        "cwd_prefixes": cwd_pfxs,
+    }
+    if make_path(rev_rec) != did:
+        raise ValueError("local_archive_mismatch")
+    return rev_rec
+
+
+def _reconcile_dirty_docs(
+    state: Path, docs_map: dict[str, dict], dirty_ids: list[str], *, persist: bool = True,
+) -> tuple[list[str], bool, bool]:
+    out_dirty: list[str] = []
+    docs_added = False
+    dirty_removed = False
+    for did in dict.fromkeys(dirty_ids):
+        if did == _PRUNE_ORPHANS_SENTINEL or did in docs_map:
+            out_dirty.append(did)
+            continue
+        try:
+            recovered = _recover_revision_doc_record(state, did, docs_map)
+        except OSError:
+            out_dirty.append(did)
+            continue
+        if recovered == "unwritten":
+            dirty_removed = True
+        elif isinstance(recovered, dict):
+            docs_map[did] = recovered
+            docs_added = True
+            out_dirty.append(did)
+        else:
+            out_dirty.append(did)
+    if persist and docs_added:
+        save_local_docs(state, docs_map)
+    return out_dirty, docs_added, dirty_removed
+
+
 def ensure_local_index_db(state: Path) -> Path:
-    """确保本机 index/history.db 存在且初始化为 DELETE 回滚日志模式的 FTS5 索引库。"""
+    """确保本机 `index/history.db` 初始化为 DELETE 日志模式索引库。"""
+    _heal_index_hardlink_partners(state)
+    if os.path.lexists(core.win_fs_path(safe_path(state / _PUBLISH_INTENT_NAME))):
+        raise sqlite3.DatabaseError("index_recovery_required")
     db_path = index_db_path(state)
     fs_db = core.win_fs_path(db_path)
     if os.path.lexists(fs_db):
         _reject_if_wal_state(db_path)
         return db_path
     docs = load_local_docs(state)
-    _require_local_coverage(docs, load_watermarks(state))
+    wm = load_watermarks(state)
+    cleaned_dirty, _, dirty_removed = _reconcile_dirty_docs(state, docs, wm["dirty_doc_ids"], persist=True)
+    if dirty_removed:
+        eff_cap = wm["index_gen"] if (not cleaned_dirty and not docs) else wm["capture_gen"]
+        wm = save_watermarks(state, eff_cap, wm["index_gen"], cleaned_dirty)
+    _require_local_coverage(docs, wm)
     core._ensure_safe_parent(db_path, dir_mode=0o700)
     tmp_db = db_path.with_name(f".init-{secrets.token_hex(6)}.db")
     fs_tmp = core.win_fs_path(tmp_db)
@@ -2050,14 +2116,98 @@ def ensure_local_index_db(state: Path) -> Path:
     return db_path
 
 
-def store_local_archive_doc(
-    state: Path,
-    cfg: dict | None,
-    doc_id: str,
-    item: dict,
-    body: str,
-) -> tuple[dict, bool]:
-    """将已脱敏可见对话归档写入本机 archive/ 与 local_docs.json，返回 (元数据记录, 是否发生新增或内容更新)。"""
+def _load_local_docs_for_write(state: Path, target_archive_file: Path) -> dict[str, dict]:
+    try:
+        return load_local_docs(state)
+    except ValueError as exc:
+        if str(exc) != "missing_local_docs":
+            raise
+        if os.path.lexists(core.win_fs_path(safe_path(state / _LOCAL_DOCS_REL))):
+            raise
+        archive_root = safe_path(state / "archive")
+        fs_root = core.win_fs_path(archive_root)
+        if not os.path.lexists(fs_root):
+            return {}
+        found_files: list[Path] = []
+        stack = [fs_root]
+        while stack:
+            cur = stack.pop()
+            clean_cur = core.strip_win_extended_drive(cur)
+            if core.is_reparse_or_link(clean_cur):
+                raise
+            for entry in cur.iterdir():
+                clean_e = core.strip_win_extended_drive(entry)
+                if core.is_reparse_or_link(clean_e):
+                    raise
+                est = entry.lstat()
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(entry)
+                elif stat.S_ISREG(est.st_mode) and est.st_nlink == 1:
+                    found_files.append(clean_e)
+                else:
+                    raise
+        dirty_set = set(load_watermarks(state)["dirty_doc_ids"])
+        if all(
+            f == target_archive_file
+            or (
+                f.is_relative_to(archive_root)
+                and (rel := f.relative_to(archive_root).as_posix()) in dirty_set
+                and _parse_revision_rel_path(rel) is not None
+            )
+            for f in found_files
+        ):
+            return {}
+        raise
+
+
+def _check_local_capture_budget(state: Path, cfg: dict | None, required_bytes: int) -> None:
+    if not isinstance(cfg, dict):
+        return
+    bound = check_storage_budget(
+        state, cfg, side=cfg.get("_sync_side") or cfg.get("side"), required_bytes=required_bytes,
+        is_rebuild=False, scheduled=bool(cfg.get("_scheduled")), warnings_out=cfg.get("_storage_warnings"),
+    )
+    if not bound:
+        used = int(cfg.get("_unbound_local_bytes") or 0)
+        if used + required_bytes > _WSL_SMALL_WRITE_BYTES:
+            raise StorageBudgetError("host_disk_unknown", "local_write_limit")
+        cfg["_unbound_local_bytes"] = used + required_bytes
+
+
+def _resolve_interrupted_prev_bytes(
+    archive_root: Path, archive_file: Path, prev: dict, clean_info: dict,
+) -> bytes:
+    fs_arch = core.win_fs_path(archive_file)
+    disk_bytes = read_bytes(archive_file) if os.path.lexists(fs_arch) else None
+    if disk_bytes is not None and fingerprint(disk_bytes) == prev["sha256"]:
+        return disk_bytes
+    if not clean_info["revision"] and "kind" in prev:
+        cand_rev_item = {**prev, "revision": True}
+        cand_rev_rel = make_path(cand_rev_item)
+        cand_rev_target = safe_path(archive_root / cand_rev_rel)
+        if cand_rev_target.is_relative_to(archive_root) and os.path.lexists(core.win_fs_path(cand_rev_target)):
+            c_bytes = read_bytes(cand_rev_target)
+            if fingerprint(c_bytes) == prev["sha256"]:
+                return c_bytes
+    if disk_bytes is not None:
+        p_sz = prev.get("size")
+        if type(p_sz) is int and 0 <= p_sz <= len(disk_bytes) and fingerprint(disk_bytes[:p_sz]) == prev["sha256"]:
+            return disk_bytes[:p_sz]
+        pos = 0
+        while True:
+            nl = disk_bytes.find(b"\n", pos)
+            cand_end = len(disk_bytes) if nl < 0 else nl + 1
+            if fingerprint(disk_bytes[:cand_end]) == prev["sha256"]:
+                return disk_bytes[:cand_end]
+            if nl < 0:
+                break
+            pos = nl + 1
+    raise ValueError("local_archive_mismatch")
+
+
+def _store_local_archive_doc_impl(
+    state: Path, cfg: dict | None, doc_id: str, item: dict, body: str, *, force_capture_advance: bool = False,
+) -> tuple[dict, bool, list[str]]:
     raw = body.encode("utf-8")
     if len(raw) > MAX_DOCUMENT:
         raise ValueError("document_oversize")
@@ -2066,120 +2216,174 @@ def store_local_archive_doc(
     archive_root = safe_path(state / "archive")
     if not archive_file.is_relative_to(archive_root):
         raise ValueError("outside_local_archive")
+    _check_local_capture_budget(state, cfg, 2 * len(raw) + 4 * 1024 * 1024)
     cwd_cands = item.get("_cwd_candidates") or ()
     prefix_tokens = compute_cwd_prefix_tokens(cwd_cands)
     own_name = owner(cfg) if (isinstance(cfg, dict) and cfg.get("device") and cfg.get("side")) else "local-host"
     clean_info = {
-        "path": doc_id,
-        "project": str(item.get("project") or "unassigned"),
+        "path": doc_id, "project": str(item.get("project") or "unassigned"),
         "device": str(item.get("device") or (cfg or {}).get("device") or "local"),
         "side": str(item.get("side") or (cfg or {}).get("side") or "win"),
-        "client": str(item.get("client") or "codex"),
-        "stamp": str(item.get("stamp") or ""),
+        "client": str(item.get("client") or "codex"), "stamp": str(item.get("stamp") or ""),
         "month": str(item.get("month") or "未知时间"),
         "key": str(item.get("key") or _path_session_key(doc_id) or doc_id),
-        "revision": bool(item.get("revision", False)),
-        "sha256": sha,
-        "owner": own_name,
+        "revision": bool(item.get("revision", False)), "sha256": sha, "size": len(raw), "owner": own_name,
         "cwd_prefixes": prefix_tokens,
     }
     if item.get("kind"):
         clean_info["kind"] = item["kind"]
 
-    docs_map = load_local_docs(state)
+    docs_map = _load_local_docs_for_write(state, archive_file)
+    wm_init = load_watermarks(state)
+    if wm_init["dirty_doc_ids"]:
+        cleaned_dirty, _, dirty_removed = _reconcile_dirty_docs(
+            state, docs_map, wm_init["dirty_doc_ids"], persist=True
+        )
+        if dirty_removed:
+            eff_cap = wm_init["index_gen"] if (not cleaned_dirty and not docs_map) else wm_init["capture_gen"]
+            save_watermarks(state, eff_cap, wm_init["index_gen"], cleaned_dirty)
     prev = docs_map.get(doc_id)
     fs_arch = core.win_fs_path(archive_file)
-    if prev is not None and prev["sha256"] == sha:
-        if (prev.get("cwd_prefixes") == prefix_tokens and os.path.lexists(fs_arch)
-                and read_bytes(archive_file) == raw):
-            return clean_info, False
-    elif prev is not None:
-        prev_bytes = _local_body(state, doc_id, prev).encode("utf-8")
+    if (
+        prev is not None and prev["sha256"] == sha and prev.get("cwd_prefixes") == prefix_tokens
+        and os.path.lexists(fs_arch) and read_bytes(archive_file) == raw
+    ):
+        if force_capture_advance:
+            wm = load_watermarks(state)
+            prior_dirty = (
+                list(docs_map)
+                if (not wm["dirty_doc_ids"] and wm["index_gen"] < wm["capture_gen"])
+                else list(wm["dirty_doc_ids"])
+            )
+            save_watermarks(state, wm["capture_gen"] + 1, wm["index_gen"], [*prior_dirty, doc_id])
+        return clean_info, False, []
+
+    rev_to_write: tuple[str, Path, bytes, dict] | None = None
+    already_on_disk = False
+    if prev is not None and prev["sha256"] != sha:
+        if os.path.lexists(fs_arch) and read_bytes(archive_file) == raw:
+            already_on_disk = True
+        prev_bytes = _resolve_interrupted_prev_bytes(archive_root, archive_file, prev, clean_info)
         if not raw.startswith(prev_bytes):
             if clean_info["revision"] or "kind" not in prev:
                 raise ValueError("invalid_local_revision")
-            rev_item = {**prev, "revision": True}
+            rev_item = {**prev, "revision": True, "size": len(prev_bytes)}
             rev_rel = make_path(rev_item)
             rev_target = safe_path(archive_root / rev_rel)
             if not rev_target.is_relative_to(archive_root):
                 raise ValueError("outside_local_archive")
-            if not os.path.lexists(core.win_fs_path(rev_target)):
-                core.atomic_write_bytes(rev_target, prev_bytes, reject_hardlink=True, dir_mode=0o700)
-            if read_bytes(rev_target) != prev_bytes:
-                raise ValueError("revision_changed")
-            docs_map[rev_rel] = {**rev_item, "path": rev_rel}
+            rev_to_write = (rev_rel, rev_target, prev_bytes, {**rev_item, "path": rev_rel})
+    elif prev is None and os.path.lexists(fs_arch):
+        disk_bytes = read_bytes(archive_file)
+        if disk_bytes == raw:
+            already_on_disk = True
+        elif not raw.startswith(disk_bytes) and not clean_info["revision"] and "kind" in clean_info:
+            rev_item = {**clean_info, "sha256": fingerprint(disk_bytes), "revision": True, "size": len(disk_bytes)}
+            rev_rel = make_path(rev_item)
+            rev_target = safe_path(archive_root / rev_rel)
+            if not rev_target.is_relative_to(archive_root):
+                raise ValueError("outside_local_archive")
+            rev_to_write = (rev_rel, rev_target, disk_bytes, {**rev_item, "path": rev_rel})
 
-    core.atomic_write_bytes(archive_file, raw, reject_hardlink=True, dir_mode=0o700)
-    docs_map[doc_id] = clean_info
-    save_local_docs(state, docs_map)
-    return clean_info, True
+    touched_ids = [rev_to_write[0], doc_id] if rev_to_write is not None else [doc_id]
+    wm_before = load_watermarks(state)
+    prior_dirty = (
+        list(docs_map)
+        if (not wm_before["dirty_doc_ids"] and wm_before["index_gen"] < wm_before["capture_gen"])
+        else list(wm_before["dirty_doc_ids"])
+    )
+    target_dirty = list(dict.fromkeys([*prior_dirty, *touched_ids]))
+    if already_on_disk and wm_before["capture_gen"] > wm_before["index_gen"] and all(
+        tid in wm_before["dirty_doc_ids"] for tid in touched_ids
+    ):
+        new_capture_gen = wm_before["capture_gen"]
+    else:
+        new_capture_gen = wm_before["capture_gen"] + 1
+    save_watermarks(state, new_capture_gen, wm_before["index_gen"], target_dirty)
+
+    disk_mutated = already_on_disk
+    try:
+        if rev_to_write is not None:
+            rev_rel, rev_target, p_bytes, rev_rec = rev_to_write
+            if not os.path.lexists(core.win_fs_path(rev_target)):
+                core.atomic_write_bytes(rev_target, p_bytes, reject_hardlink=True, dir_mode=0o700)
+                disk_mutated = True
+            if read_bytes(rev_target) != p_bytes:
+                raise ValueError("revision_changed")
+            docs_map[rev_rel] = rev_rec
+        if not already_on_disk:
+            core.atomic_write_bytes(archive_file, raw, reject_hardlink=True, dir_mode=0o700)
+            disk_mutated = True
+        docs_map[doc_id] = clean_info
+        save_local_docs(state, docs_map)
+    except BaseException:
+        if not disk_mutated:
+            with contextlib.suppress(OSError, ValueError):
+                save_watermarks(
+                    state, wm_before["capture_gen"], wm_before["index_gen"], wm_before["dirty_doc_ids"],
+                )
+        raise
+    return clean_info, True, touched_ids
+
+
+def store_local_archive_doc(
+    state: Path, cfg: dict | None, doc_id: str, item: dict, body: str,
+) -> tuple[dict, bool]:
+    """写入本机 `archive/` 与 `local_docs.json`，写入前推进批次序号。"""
+    clean_info, changed, _ = _store_local_archive_doc_impl(state, cfg, doc_id, item, body)
+    return clean_info, changed
+
+
+def _norm_cwd_pfxs(vals) -> list[str]:
+    return [p for p in dict.fromkeys(vals or ()) if isinstance(p, str) and _HEX.fullmatch(p)]
 
 
 def _upsert_doc_into_conn(con: sqlite3.Connection, doc_id: str, rec: dict, body: str, *, have_fts: bool) -> None:
     rev_int = int(bool(rec.get("revision")))
+    proj = str(rec.get("project") or "unassigned")
+    dev = str(rec.get("device") or "local")
+    cli = str(rec.get("client") or "codex")
+    st = str(rec.get("stamp") or "")
     sig = digest(doc_id, rec.get("sha256", ""), rec.get("stamp", ""), rev_int)
     own_name = str(rec.get("owner") or "local-host")
-    cwd_prefixes = rec.get("cwd_prefixes") or ()
-    meta_row = _extract_doc_meta_row(
-        doc_id,
-        str(rec.get("project") or "unassigned"),
-        str(rec.get("device") or "local"),
-        str(rec.get("client") or "codex"),
-        str(rec.get("stamp") or ""),
-        rev_int,
-        body,
-        cwd_prefixes=cwd_prefixes,
-    )
-    old = con.execute("SELECT rowid, body FROM docs WHERE path=?", (doc_id,)).fetchone()
+    meta_row = _extract_doc_meta_row(doc_id, proj, dev, cli, st, rev_int, body, cwd_prefixes=_norm_cwd_pfxs(rec.get("cwd_prefixes")))
+    old = con.execute("SELECT rowid FROM docs WHERE path=?", (doc_id,)).fetchone()
     if old is not None:
-        old_rowid, old_body = old
-        body_changed = old_body != body
-        con.execute(
-            "UPDATE docs SET project=?,device=?,client=?,stamp=?,revision=?,signature=?,owner=?,body=? WHERE rowid=?",
-            (
-                str(rec.get("project") or "unassigned"),
-                str(rec.get("device") or "local"),
-                str(rec.get("client") or "codex"),
-                str(rec.get("stamp") or ""),
-                rev_int,
-                sig,
-                own_name,
-                body,
-                old_rowid,
-            ),
-        )
-        con.execute("INSERT OR REPLACE INTO doc_meta VALUES(?,?,?,?,?,?,?,?,?)", meta_row)
-        if have_fts and body_changed:
-            con.execute("DELETE FROM words WHERE rowid=?", (old_rowid,))
-            con.execute("INSERT INTO words(rowid,body) VALUES(?,?)", (old_rowid, body))
+        (rid,) = old
+        con.execute("UPDATE docs SET project=?,device=?,client=?,stamp=?,revision=?,signature=?,owner=?,body=? WHERE rowid=?",
+                    (proj, dev, cli, st, rev_int, sig, own_name, body, rid))
     else:
-        cur = con.execute(
-            "INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                doc_id,
-                str(rec.get("project") or "unassigned"),
-                str(rec.get("device") or "local"),
-                str(rec.get("client") or "codex"),
-                str(rec.get("stamp") or ""),
-                rev_int,
-                sig,
-                own_name,
-                body,
-            ),
-        )
-        con.execute("INSERT OR REPLACE INTO doc_meta VALUES(?,?,?,?,?,?,?,?,?)", meta_row)
-        if have_fts:
-            con.execute("INSERT INTO words(rowid,body) VALUES(?,?)", (cur.lastrowid, body))
+        rid = con.execute("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)",
+                          (doc_id, proj, dev, cli, st, rev_int, sig, own_name, body)).lastrowid
+    con.execute("INSERT OR REPLACE INTO doc_meta VALUES(?,?,?,?,?,?,?,?,?)", meta_row)
+    if have_fts:
+        con.execute("DELETE FROM words WHERE rowid=?", (rid,))
+        con.execute("INSERT INTO words(rowid,body) VALUES(?,?)", (rid, body))
+
+
+def _local_index_owners(state: Path, cfg: dict | None, docs_map: dict[str, dict]) -> set[str]:
+    owners = {"", "local", "local-host", *(r["owner"] for r in docs_map.values() if isinstance(r, dict) and isinstance(r.get("owner"), str) and r["owner"])}
+    eff = cfg
+    if not (isinstance(eff, dict) and eff.get("device") and eff.get("side")):
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+            cp = safe_path(state / "config.json")
+            eff = read_json(cp, max_bytes=1024 * 1024) if os.path.lexists(core.win_fs_path(cp)) else None
+    if isinstance(eff, dict) and eff.get("device") and eff.get("side"):
+        with contextlib.suppress(ValueError, TypeError, KeyError):
+            owners.add(owner(eff))
+    return owners
+
+
+_ORPHAN_META_SQL = " FROM doc_meta WHERE path IS NULL OR typeof(path)!='text' OR path NOT IN (SELECT path FROM docs WHERE typeof(path)='text')"
 
 
 def upsert_index_single_or_batch(
-    state: Path,
-    records: list[tuple[str, dict, str]],
-    *,
-    lock_timeout_ms: int = 400,
+    state: Path, records: list[tuple[str, dict, str]], *, lock_timeout_ms: int = 400,
+    prune_local_owners: set[str] | frozenset[str] | None = None, valid_local_paths: set[str] | frozenset[str] | None = None,
 ) -> None:
-    """对本机 index/history.db 执行受排他锁保护的单文档或批量 UPSERT（含 FTS5 词表同步）。"""
-    if not records:
+    """排他锁保护下更新本机索引。"""
+    do_prune = prune_local_owners is not None and valid_local_paths is not None
+    if not records and not do_prune:
         ensure_local_index_db(state)
         return
     db_path = ensure_local_index_db(state)
@@ -2188,9 +2392,21 @@ def upsert_index_single_or_batch(
         try:
             con.execute("BEGIN IMMEDIATE")
             _ensure_doc_meta_schema(con)
+            dcols_w = {r[1] for r in con.execute('PRAGMA table_info("docs")')}
             have_fts = bool(con.execute("SELECT 1 FROM sqlite_master WHERE name='words'").fetchone())
+            if do_prune and {"path", "owner"} <= dcols_w:
+                seen_loc, orphans = set(), []
+                for rid, rp, ro in con.execute("SELECT rowid, path, owner FROM docs"):
+                    if ro is None or not isinstance(ro, str) or ro in prune_local_owners:
+                        orphans.append((rid,)) if (not isinstance(rp, str) or rp not in valid_local_paths or rp in seen_loc) else seen_loc.add(rp)
+                if orphans:
+                    con.executemany("DELETE FROM docs WHERE rowid=?", orphans)
             for doc_id, rec, body in records:
                 _upsert_doc_into_conn(con, doc_id, rec, body, have_fts=have_fts)
+            if do_prune and "path" in dcols_w:
+                con.execute("DELETE" + _ORPHAN_META_SQL)
+            if do_prune and have_fts and dcols_w:
+                con.execute("DELETE FROM words WHERE rowid NOT IN (SELECT rowid FROM docs)")
             con.execute("COMMIT")
         except BaseException:
             if con.in_transaction:
@@ -2213,111 +2429,177 @@ def _local_body(state: Path, did: str, rec: dict) -> str:
 
 
 def _load_records_for_doc_ids(state: Path, doc_ids: list[str]) -> list[tuple[str, dict, str]]:
+    real_ids = [did for did in doc_ids if did != _PRUNE_ORPHANS_SENTINEL]
+    if not real_ids:
+        return []
     docs = load_local_docs(state)
-    if set(doc_ids).difference(docs):
+    if set(real_ids).difference(docs):
+        doc_ids, _, dirty_removed = _reconcile_dirty_docs(state, docs, real_ids, persist=True)
+        real_ids = [did for did in doc_ids if did != _PRUNE_ORPHANS_SENTINEL]
+        if dirty_removed:
+            wm_cur = load_watermarks(state)
+            rem_dirty, _, wm_removed = _reconcile_dirty_docs(state, docs, wm_cur["dirty_doc_ids"], persist=False)
+            if wm_removed:
+                eff_cap = wm_cur["index_gen"] if (not rem_dirty and not docs) else wm_cur["capture_gen"]
+                save_watermarks(state, eff_cap, wm_cur["index_gen"], rem_dirty)
+    if set(real_ids).difference(docs):
         raise ValueError("missing_local_archive_doc")
-    return [(did, docs[did], _local_body(state, did, docs[did])) for did in doc_ids]
+    return [(did, docs[did], _local_body(state, did, docs[did])) for did in real_ids]
 
 
 def record_capture_and_upsert(
-    state: Path,
-    cfg: dict | None,
-    doc_id: str,
-    item: dict,
-    body: str,
-    *,
-    force_capture_advance: bool = False,
+    state: Path, cfg: dict | None, doc_id: str, item: dict, body: str, *, force_capture_advance: bool = False,
     lock_timeout_ms: int = 400,
 ) -> dict:
-    """采集文档写入本机 archive/ 后立即对 index/history.db 执行单文档 UPSERT；遇 SQLITE_BUSY 如实标记 dirty_doc_ids。"""
-    _, changed = store_local_archive_doc(state, cfg, doc_id, item, body)
+    """写入本机归档并更新索引，冲突时登记 `dirty_doc_ids`。"""
+    _, changed, _ = _store_local_archive_doc_impl(state, cfg, doc_id, item, body, force_capture_advance=force_capture_advance)
     wm = load_watermarks(state)
-    if changed or force_capture_advance:
-        new_capture_gen = wm["capture_gen"] + 1
-        target_ids = list(dict.fromkeys([*wm["dirty_doc_ids"], doc_id]))
-    else:
-        new_capture_gen = wm["capture_gen"]
-        target_ids = list(dict.fromkeys(wm["dirty_doc_ids"]))
-
+    new_capture_gen = wm["capture_gen"]
+    target_ids = list(dict.fromkeys(wm["dirty_doc_ids"]))
+    need_prune = _PRUNE_ORPHANS_SENTINEL in target_ids
+    real_ids = [did for did in target_ids if did != _PRUNE_ORPHANS_SENTINEL]
     try:
-        if not target_ids and wm["index_gen"] < new_capture_gen:
-            target_ids = list(load_local_docs(state))
-            if not target_ids:
+        if not real_ids and not need_prune and wm["index_gen"] < new_capture_gen:
+            real_ids = list(load_local_docs(state))
+            if not real_ids:
                 raise ValueError("missing_local_archive_doc")
-        batch = _load_records_for_doc_ids(state, target_ids) if target_ids else []
-        upsert_index_single_or_batch(state, batch, lock_timeout_ms=lock_timeout_ms)
+            target_ids = list(real_ids)
+        batch = _load_records_for_doc_ids(state, real_ids) if real_ids else []
+        do_prune = bool(need_prune or batch or target_ids or wm["index_gen"] < new_capture_gen)
+        docs_map = load_local_docs(state) if do_prune else None
+        local_owners = _local_index_owners(state, cfg, docs_map) if docs_map is not None else None
+        upsert_index_single_or_batch(
+            state, batch, lock_timeout_ms=lock_timeout_ms,
+            prune_local_owners=local_owners, valid_local_paths=set(docs_map) if docs_map is not None else None,
+        )
+        if _has_index_sidecar(index_db_path(state)):
+            raise sqlite3.DatabaseError("index_sidecar_remaining")
         saved_wm = save_watermarks(state, new_capture_gen, new_capture_gen, [])
-        return {
-            "capture_gen": saved_wm["capture_gen"],
-            "index_gen": saved_wm["index_gen"],
-            "dirty_doc_ids": list(saved_wm["dirty_doc_ids"]),
-            "local_capture_ok": True,
-            "local_index_ok": is_local_index_ok(saved_wm),
-            "changed": changed,
-        }
+        return {"capture_gen": saved_wm["capture_gen"], "index_gen": saved_wm["index_gen"], "dirty_doc_ids": list(saved_wm["dirty_doc_ids"]),
+                "local_capture_ok": True, "local_index_ok": is_local_index_ok(saved_wm), "changed": changed}
     except (sqlite3.Error, OSError, ValueError) as exc:
-        err_reason = classify_index_failure(exc)
         saved_wm = save_watermarks(state, new_capture_gen, wm["index_gen"], target_ids)
-        return {
-            "capture_gen": saved_wm["capture_gen"],
-            "index_gen": saved_wm["index_gen"],
-            "dirty_doc_ids": list(saved_wm["dirty_doc_ids"]),
-            "local_capture_ok": True,
-            "local_index_ok": False,
-            "changed": changed,
-            "index_error": err_reason,
-        }
+        return {"capture_gen": saved_wm["capture_gen"], "index_gen": saved_wm["index_gen"], "dirty_doc_ids": list(saved_wm["dirty_doc_ids"]),
+                "local_capture_ok": True, "local_index_ok": False, "changed": changed, "index_error": classify_index_failure(exc)}
 
 
 def drain_dirty_index_docs(
-    state: Path,
-    cfg: dict | None = None,
-    *,
-    lock_timeout_ms: int = WRITER_LOCK_TIMEOUT_MS,
+    state: Path, cfg: dict | None = None, *, lock_timeout_ms: int = WRITER_LOCK_TIMEOUT_MS,
+    backfill_missing: bool = False,
 ) -> dict:
-    """重放排空 state/watermarks.json 中的 dirty_doc_ids 并将 index_gen 追平 capture_gen。"""
+    """补建待更新索引并同步批次序号。"""
     wm = load_watermarks(state)
     dirty = list(wm["dirty_doc_ids"])
+    had_dirty = bool(dirty)
     try:
+        docs_map: dict[str, dict] | None = None
+        need_prune = _PRUNE_ORPHANS_SENTINEL in dirty
+        local_owners: set[str] | None = None
+        if dirty:
+            docs_map = load_local_docs(state)
+            dirty, _, dirty_removed = _reconcile_dirty_docs(state, docs_map, dirty, persist=True)
+            need_prune = need_prune or (_PRUNE_ORPHANS_SENTINEL in dirty)
+            if dirty_removed:
+                eff_cap = wm["index_gen"] if (not dirty and not docs_map) else wm["capture_gen"]
+                wm = save_watermarks(state, eff_cap, wm["index_gen"], dirty)
         if not dirty and wm["index_gen"] < wm["capture_gen"]:
-            dirty = list(load_local_docs(state))
+            if docs_map is None:
+                docs_map = load_local_docs(state)
+            dirty = list(docs_map)
             if not dirty:
                 raise ValueError("missing_local_archive_doc")
-        batch = _load_records_for_doc_ids(state, dirty) if dirty else []
-        upsert_index_single_or_batch(state, batch, lock_timeout_ms=lock_timeout_ms)
+            local_owners = _local_index_owners(state, cfg, docs_map)
+            need_prune = True
+        if backfill_missing:
+            if docs_map is None:
+                docs_map = load_local_docs(state)
+            local_owners = _local_index_owners(state, cfg, docs_map)
+            db_path = ensure_local_index_db(state)
+            indexed_meta: dict[str, tuple[tuple, tuple, str]] = {}
+            dup_paths: set[str] = set()
+            with contextlib.closing(_open_readonly(db_path)) as ro_con:
+                dcols = {r[1] for r in ro_con.execute('PRAGMA table_info("docs")')}
+                mcols = {r[1] for r in ro_con.execute('PRAGMA table_info("doc_meta")')}
+                have_fts = bool(ro_con.execute("SELECT 1 FROM sqlite_master WHERE name='words'").fetchone())
+                if {"path", "owner"} <= dcols:
+                    seen_ro = set()
+                    for rp, ro in ro_con.execute("SELECT path, owner FROM docs"):
+                        if ro is None or not isinstance(ro, str) or ro in local_owners:
+                            if not isinstance(rp, str) or rp not in docs_map or rp in seen_ro:
+                                need_prune = True
+                                break
+                            seen_ro.add(rp)
+                if not need_prune and "path" in mcols and "path" in dcols:
+                    need_prune = bool(ro_con.execute("SELECT 1" + _ORPHAN_META_SQL + " LIMIT 1").fetchone())
+                if not need_prune and have_fts and dcols:
+                    need_prune = bool(ro_con.execute("SELECT 1 FROM words WHERE rowid NOT IN (SELECT rowid FROM docs) LIMIT 1").fetchone())
+                if ({"path", "project", "device", "client", "stamp", "revision", "signature", "owner", "body"} <= dcols
+                        and {"path", "logical_key", "first_ts", "last_ts", "user_turns", "is_subagent_no_user", "turn_stamps", "cwd_prefixes", "parent_key"} <= mcols):
+                    sql = ("SELECT d.path,d.project,d.device,d.client,d.stamp,d.revision,d.signature,d.owner,m.logical_key,m.first_ts,m.last_ts,m.user_turns,"
+                           "m.is_subagent_no_user,m.turn_stamps,m.cwd_prefixes,m.parent_key,d.body"
+                           + (",w.body FROM docs d INNER JOIN doc_meta m ON d.path=m.path LEFT JOIN words w ON w.rowid=d.rowid" if have_fts else " FROM docs d INNER JOIN doc_meta m ON d.path=m.path"))
+                    for row in ro_con.execute(sql):
+                        if row[0] in indexed_meta or row[0] in dup_paths:
+                            indexed_meta.pop(row[0], None)
+                            if isinstance(row[0], str):
+                                dup_paths.add(row[0])
+                            continue
+                        if all(type(x) is (int if i in (5, 11, 12) else str) for i, x in enumerate(row)) and (not have_fts or row[16] == row[17]):
+                            b_sha = hashlib.sha256(row[16].encode("utf-8", errors="surrogatepass")).hexdigest()
+                            indexed_meta[row[0]] = (row[1:8], row[8:16], b_sha)
+            before_bf_len = len(dirty)
+            dirty_set = set(dirty)
+            for did, rec in docs_map.items():
+                if did in dirty_set:
+                    continue
+                rev_int = int(bool(rec.get("revision")))
+                proj, dev = str(rec.get("project") or "unassigned"), str(rec.get("device") or "local")
+                cli, st_s = str(rec.get("client") or "codex"), str(rec.get("stamp") or "")
+                exp_doc = (proj, dev, cli, st_s, rev_int, digest(did, rec.get("sha256", ""), rec.get("stamp", ""), rev_int), str(rec.get("owner") or "local-host"))
+                exp_pfxs = _norm_cwd_pfxs(rec.get("cwd_prefixes"))
+                hit = indexed_meta.get(did)
+                if hit is None or hit[0] != exp_doc or hit[1][6] != json.dumps(exp_pfxs, ensure_ascii=False, separators=(",", ":")):
+                    dirty.append(did)
+                    dirty_set.add(did)
+                    continue
+                arch_body = _local_body(state, did, rec)
+                if hit[2] != fingerprint(arch_body.encode("utf-8")) or hit[1] != _extract_doc_meta_row(did, proj, dev, cli, st_s, rev_int, arch_body, cwd_prefixes=exp_pfxs)[1:]:
+                    dirty.append(did)
+                    dirty_set.add(did)
+            if need_prune and not dirty:
+                dirty.append(_PRUNE_ORPHANS_SENTINEL)
+            if len(dirty) > before_bf_len or (need_prune and docs_map):
+                wm = save_watermarks(state, max(wm["capture_gen"], wm["index_gen"] + 1), wm["index_gen"], dirty)
+        real_dirty = [did for did in dirty if did != _PRUNE_ORPHANS_SENTINEL]
+        batch = _load_records_for_doc_ids(state, real_dirty) if real_dirty else []
+        do_prune = bool(need_prune or batch or had_dirty or wm["index_gen"] < wm["capture_gen"])
+        if do_prune:
+            if docs_map is None:
+                docs_map = load_local_docs(state)
+            if local_owners is None:
+                local_owners = _local_index_owners(state, cfg, docs_map)
+        upsert_index_single_or_batch(
+            state, batch, lock_timeout_ms=lock_timeout_ms,
+            prune_local_owners=local_owners if do_prune else None,
+            valid_local_paths=set(docs_map) if (do_prune and docs_map is not None) else None,
+        )
+        if _has_index_sidecar(index_db_path(state)):
+            raise sqlite3.DatabaseError("index_sidecar_remaining")
         saved_wm = save_watermarks(state, wm["capture_gen"], wm["capture_gen"], [])
-        return {
-            "capture_gen": saved_wm["capture_gen"],
-            "index_gen": saved_wm["index_gen"],
-            "dirty_doc_ids": [],
-            "local_capture_ok": True,
-            "local_index_ok": is_local_index_ok(saved_wm),
-        }
+        return {"capture_gen": saved_wm["capture_gen"], "index_gen": saved_wm["index_gen"], "dirty_doc_ids": [],
+                "local_capture_ok": True, "local_index_ok": is_local_index_ok(saved_wm)}
     except (sqlite3.Error, OSError, ValueError) as exc:
-        return {
-            "capture_gen": wm["capture_gen"],
-            "index_gen": wm["index_gen"],
-            "dirty_doc_ids": dirty,
-            "local_capture_ok": True,
-            "local_index_ok": False,
-            "index_error": classify_index_failure(exc),
-        }
+        return {"capture_gen": wm["capture_gen"], "index_gen": wm["index_gen"], "dirty_doc_ids": list(wm["dirty_doc_ids"]),
+                "local_capture_ok": True, "local_index_ok": False, "index_error": classify_index_failure(exc)}
 
 
 SINCE_TOTAL_EXCERPT_BUDGET = 24000
-
-
 _CHAT_CLIENTS = ("codex", "claude", "antigravity", "dsh", "opencode")
-
-
 _CLIENT_ALIASES = {"oc": "opencode"}
-
-
 _H1_SESSION_KEY_RE = re.compile(r"^#[ \t]+\S+[ \t]+(?:子代理)?会话[ \t]+([A-Za-z0-9_-]+)[ \t]*$")
 
 
 def _verify_clean_readonly_sqlite(index: Path) -> os.stat_result:
-    """核验索引为无活动 WAL 或日志旁文件且非 WAL 文件头的独立快照，防止只读查询触发旁文件创建。"""
     target = safe_path(index)
     fs_index = core.win_fs_path(target)
     before = regular(target)
@@ -2341,7 +2623,6 @@ def _verify_clean_readonly_sqlite(index: Path) -> os.stat_result:
 
 
 def _open_readonly(index: Path, *, busy_timeout_ms: int = 2000) -> sqlite3.Connection:
-    """先施加共享读锁并验证独立非 WAL 快照，再以不可变只读 URI 打开本机检索库，严格零写入、零旁文件创建。"""
     target = safe_path(index)
     eff_timeout = min(max(0, int(busy_timeout_ms)), max(0, int(READONLY_LOCK_TIMEOUT_MS)))
     rfd = _lock_index(target, exclusive=False, timeout_ms=eff_timeout)
@@ -2349,9 +2630,7 @@ def _open_readonly(index: Path, *, busy_timeout_ms: int = 2000) -> sqlite3.Conne
     try:
         before = _verify_clean_readonly_sqlite(target)
         db = sqlite3.connect(
-            target.as_uri() + "?mode=ro&immutable=1",
-            uri=True,
-            timeout=max(0.05, eff_timeout / 1000.0),
+            target.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=max(0.05, eff_timeout / 1000.0),
             factory=_GuardedReadonlyConnection,
         )
         after = _verify_clean_readonly_sqlite(target)
@@ -2394,7 +2673,6 @@ def _path_session_key(rel_path: str) -> str:
 
 
 def _logical_session_key(rel_path: str, proj_id: str, device: str, client: str, revision: int, first_line: str) -> tuple:
-    """按受控文件名与 H1 会话摘要交叉核对后聚合跨日分卷；历史修订保持独立条目。"""
     if revision:
         return ("rev", rel_path)
     path_key = _path_session_key(rel_path)
@@ -2407,25 +2685,14 @@ def _logical_session_key(rel_path: str, proj_id: str, device: str, client: str, 
 
 
 def _parent_key(body: str) -> str:
-    """仅识别归档器写入的卷首父链，正文中的引用不构成父链证据。"""
-    match = re.match(
-        r"^# \S+ 子代理会话 [0-9a-f]{24}\r?\n\r?\n项目 [^\r\n]*\r?\n父会话 `([0-9a-f]{24})`\r?\n",
-        body,
-    )
+    match = re.match(r"^# \S+ 子代理会话 [0-9a-f]{24}\r?\n\r?\n项目 [^\r\n]*\r?\n父会话 `([0-9a-f]{24})`\r?\n", body)
     return match[1] if match else ""
 
 
 def _extract_doc_meta_row(
-    rel_path: str,
-    proj_id: str,
-    device: str,
-    client: str,
-    stamp: str,
-    revision: int,
-    body: str,
+    rel_path: str, proj_id: str, device: str, client: str, stamp: str, revision: int, body: str,
     cwd_prefixes: list[str] | tuple[str, ...] = (),
 ) -> tuple[str, str, str, str, int, int, str, str, str]:
-    """在索引建库期提取轻量元数据行（含规范化工作目录前缀摘要），供 since 第一遍零正文扫描直接聚合。"""
     doc_dt, _ = _parse_record_timestamp(stamp)
     parsed_turns = _parse_session_turns(body, include_text=False)
     user_turn_count = sum(1 for t in parsed_turns if t["role"] == "用户")
@@ -2437,21 +2704,15 @@ def _extract_doc_meta_row(
     lkey = _logical_session_key(rel_path, proj_id, device, client, revision, first_line)
     turn_stamps = [
         [
-            t["dt"].isoformat() if t["dt"] is not None else "",
-            1 if t["role"] == "用户" else 0,
+            t["dt"].isoformat() if t["dt"] is not None else "", 1 if t["role"] == "用户" else 0,
             1 if t["assumed_utc"] else 0,
         ]
         for t in parsed_turns
     ]
-    clean_prefixes = [p for p in dict.fromkeys(cwd_prefixes) if isinstance(p, str) and _HEX.fullmatch(p)]
+    clean_prefixes = _norm_cwd_pfxs(cwd_prefixes)
     return (
-        rel_path,
-        json.dumps(list(lkey), ensure_ascii=False, separators=(",", ":")),
-        first_ts,
-        last_ts,
-        user_turn_count,
-        is_subagent_no_user,
+        rel_path, json.dumps(list(lkey), ensure_ascii=False, separators=(",", ":")), first_ts, last_ts,
+        user_turn_count, is_subagent_no_user,
         json.dumps(turn_stamps, ensure_ascii=False, separators=(",", ":")),
-        json.dumps(clean_prefixes, ensure_ascii=False, separators=(",", ":")),
-        _parent_key(body),
+        json.dumps(clean_prefixes, ensure_ascii=False, separators=(",", ":")), _parent_key(body),
     )

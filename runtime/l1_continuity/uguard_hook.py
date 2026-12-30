@@ -39,6 +39,7 @@ core.ensure_utf8_stdio()
 
 _MAX_HOOK_STDIN_BYTES = 4 * 1024 * 1024
 _MAX_STOP_STDIN_BYTES = 32 * 1024 * 1024
+# on-stop 后台子进程采用 30 秒存活进程互斥与 2 秒同摘要重复启动抑制
 _ON_STOP_DUPLICATE_THROTTLE_SEC = 2.0
 _ON_STOP_ALIVE_GUARD_SEC = 30.0
 
@@ -75,15 +76,38 @@ def _default_state_dir(client: str, explicit: str) -> Path:
     return home / "hooks" / "state"
 
 
+def _resolve_history_state_dir() -> Path | None:
+    """按 history_store.state_path 相同优先级（UGUARD_HISTORY_STATE_DIR > CAE_HISTORY_HOME > 平台默认）解析历史状态目录。"""
+    raw_cand: str | Path | None = None
+    for env_key in ("UGUARD_HISTORY_STATE_DIR", "CAE_HISTORY_HOME"):
+        override = os.environ.get(env_key, "")
+        if override.strip():
+            raw_cand = override.strip()
+            break
+    if raw_cand is None:
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            base_root = Path(local_app) if local_app else (Path.home() / "AppData/Local")
+        else:
+            base_root = Path.home() / ".local/state"
+        raw_cand = base_root / "cae-harness/history"
+    if not core.is_safe_path_string(raw_cand):
+        return None
+    try:
+        clean = core.strip_win_extended_drive(Path(raw_cand))
+        if ".." in clean.parts or not core.is_safe_path_string(clean):
+            return None
+        resolved = Path(os.path.normpath(clean.expanduser().absolute()))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if core.is_safe_local_path(resolved) else None
+
+
 def _history_config_enabled() -> bool:
-    override = os.environ.get("UGUARD_HISTORY_STATE_DIR", "").strip()
-    if override:
-        base = Path(override).expanduser()
-    elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
-        base = Path(os.environ["LOCALAPPDATA"]) / "cae-harness" / "history"
-    else:
-        base = Path.home() / ".local" / "state" / "cae-harness" / "history"
-    cfg_path = core.strip_win_extended_drive(base / "config.json").expanduser().absolute()
+    base = _resolve_history_state_dir()
+    if base is None:
+        return False
+    cfg_path = base / "config.json"
     if not (core.is_safe_local_path(cfg_path) and core.win_fs_path(cfg_path).is_file()):
         return False
     try:
@@ -165,8 +189,13 @@ def _is_injected_response_stop(payload: dict[str, Any]) -> bool:
         return True
     for nested_key in ("payload", "terminalStep", "stopInfo", "metadata"):
         nested = payload.get(nested_key)
-        if isinstance(nested, dict) and _has_direct_injected_stop(nested):
-            return True
+        if isinstance(nested, dict):
+            if _has_direct_injected_stop(nested):
+                return True
+            for sub_key in ("terminalStep", "stopInfo", "metadata"):
+                sub = nested.get(sub_key)
+                if isinstance(sub, dict) and _has_direct_injected_stop(sub):
+                    return True
     return False
 
 
@@ -201,9 +230,9 @@ def _spawn_detached_on_stop(cmd: list[str]) -> subprocess.Popen[Any] | None:
 def _resolve_on_stop_lock_dir(state_dir: Path | None) -> Path:
     if state_dir is not None:
         return state_dir / "on_stop"
-    hist_override = os.environ.get("UGUARD_HISTORY_STATE_DIR", "").strip()
-    if hist_override and core.is_safe_path_string(hist_override):
-        return Path(hist_override).expanduser() / "on_stop"
+    hist_dir = _resolve_history_state_dir()
+    if hist_dir is not None:
+        return hist_dir / "on_stop"
     data_root = os.environ.get("ANTIGRAVITY_PLUGIN_DATA") or os.environ.get("PLUGIN_DATA")
     if data_root and core.is_safe_path_string(data_root):
         return Path(data_root).expanduser() / "state" / "on_stop"
@@ -216,11 +245,22 @@ def _trigger_history_stop(
     *,
     state_dir: Path | None = None,
 ) -> bool:
-    """以非阻塞单实例脱离作业子进程异步触发 cae_history.py on-stop，仅跳过子代理与 INJECTED_RESPONSE。"""
+    """核查子代理与转录、隐藏标记、INJECTED_RESPONSE、历史配置、归档脚本与会话标识等前置条件后，以非阻塞 30 秒存活进程互斥与 2 秒同摘要重复启动抑制脱离作业子进程异步触发 cae_history.py on-stop。"""
+    plugin_root = HOOKS_DIR.parent if client == "antigravity" else None
+    sub_st: dict[str, Any] = {}
+    sub_tp: list[tuple[Path, os.stat_result]] = []
+    ws_cwd = transcript.resolve_workspace_cwd(payload, plugin_root=plugin_root, _status=sub_st)
+    hist_state_dir = _resolve_history_state_dir()
     if (
         _in_peer_subagent()
-        or transcript.is_subagent_payload(payload)
+        or sub_st.get("read_failed")
+        or transcript.is_subagent_payload(
+            payload, client=client, workspace=ws_cwd, _status=sub_st, _resolved_tp=sub_tp
+        )
+        or sub_st.get("read_failed")
+        or any(transcript._hidden_or_delegated(obj) for obj in transcript._session_records(payload))
         or _is_injected_response_stop(payload)
+        or hist_state_dir is None
         or not _history_config_enabled()
     ):
         return False
@@ -228,14 +268,8 @@ def _trigger_history_stop(
     if cli is None:
         return False
 
-    plugin_root = HOOKS_DIR.parent if client == "antigravity" else None
-    ws_cwd = transcript.resolve_workspace_cwd(payload, plugin_root=plugin_root)
-    tp_explicit = str(payload.get("transcriptPath") or payload.get("transcript_path") or payload.get("transcript") or "").strip()
-    if tp_explicit:
-        tp = tp_explicit
-    else:
-        discovered_tp = transcript.resolve_payload_transcript_path(payload, client=client, workspace=ws_cwd)
-        tp = str(discovered_tp) if discovered_tp is not None else ""
+    tp_explicit = transcript._explicit_transcript_str(payload)
+    tp = tp_explicit or (str(sub_tp[0][0]) if sub_tp else "")
 
     if ws_cwd is not None:
         cwd_str = str(ws_cwd)
@@ -244,7 +278,9 @@ def _trigger_history_stop(
             return False
         cwd_str = ""
 
-    sid = transcript._declared_session(payload) or ""
+    sid = transcript._declared_session(payload)
+    if sid is None or (not sid and not tp):
+        return False
     try:
         cmd = core.build_on_stop_argv(
             sys.executable,
@@ -256,6 +292,10 @@ def _trigger_history_stop(
         )
     except ValueError:
         return False
+    hist_dir_s = str(hist_state_dir)
+    if "\x00" in hist_dir_s:
+        return False
+    cmd.extend(("--state-dir", hist_dir_s))
 
     skey = transcript.safe_session_key(sid, tp)
     if os.name == "nt" and skey != skey.lower():
@@ -329,8 +369,59 @@ def _emit_json(response: dict[str, Any] | None = None) -> None:
         sys.stdout.flush()
 
 
+_STOP_JSON_TOOL_CONTAINERS = frozenset({
+    "askQuestion", "toolCall", "toolOutput", "tool_output",
+    "toolResult", "tool_result", "tool_response", "toolResponse", "output", "result",
+})
+_STOP_NESTED_CONTAINERS = _STOP_JSON_TOOL_CONTAINERS | {
+    "payload", "terminalStep", "stopInfo", "metadata", "message", "userInput", "plannerResponse",
+    "internal_chat_message_metadata_passthrough", "toolCalls", "tool_calls",
+}
+_STOP_NESTED_SCALARS = frozenset({
+    *transcript._SESSION_FIELDS, "id", "trajectoryId", *_INJECTED_STOP_KEYS,
+    "agent_id", "agentId", "parentConversationId", "workflowId", "swarmId", "isSidechain",
+    "isMeta", "isCompactSummary", "hidden", "isHidden", "source", "visible", "visibility", "channel", "thought",
+})
+
+
+def _prune_stop_nested(val: Any, depth: int = 0, *, allow_json_str: bool = False) -> Any:
+    if depth > 6:
+        return {}
+    if (
+        allow_json_str
+        and isinstance(val, str)
+        and depth <= 3
+        and len(val) <= core.CODEX_META_MAX_LINE_BYTES
+        and val.lstrip().startswith(("{", "["))
+    ):
+        with contextlib.suppress(ValueError, RecursionError):
+            val = json.loads(val)
+    if isinstance(val, dict):
+        pruned: dict[str, Any] = {}
+        for k, v in val.items():
+            if k in _STOP_NESTED_SCALARS:
+                pruned[k] = v
+            elif k in _STOP_NESTED_CONTAINERS:
+                sub = _prune_stop_nested(v, depth + 1, allow_json_str=(k in _STOP_JSON_TOOL_CONTAINERS))
+                if isinstance(sub, (dict, list)) and sub:
+                    pruned[k] = sub
+        return pruned
+    if isinstance(val, list):
+        items: list[dict[str, Any]] = []
+        for x in val:
+            if not isinstance(x, (dict, list)):
+                continue
+            sub = _prune_stop_nested(x, depth + 1)
+            if isinstance(sub, dict) and sub:
+                items.append(sub)
+            elif isinstance(sub, list):
+                items.extend(d for d in sub if isinstance(d, dict) and d)
+        return items
+    return {}
+
+
 def _stop_prefix(raw: bytes) -> dict[str, Any]:
-    """只接纳截断前完整的顶层字段。输出正文、嵌套字段和残缺字符串不能提供归档标识。"""
+    """扫描超 4 MiB Stop 完整顶层与嵌套会话元数据，拦截跨会话标识冲突与超长尾部 INJECTED_RESPONSE。"""
     text = raw.decode("utf-8-sig", errors="surrogateescape").lstrip()
     if not text.startswith("{"):
         return {}
@@ -341,7 +432,8 @@ def _stop_prefix(raw: bytes) -> dict[str, Any]:
         "executionNum", "terminationReason", "fullyIdle", "continuationActive", "stepCount",
         "stopReason", "stop_reason", "terminalStepType", "terminal_step_type", "stepType",
         "agent_id", "agentId", "rootConversationId", "parentConversationId", "workflowId", "swarmId",
-        "isSidechain", "source",
+        "isSidechain", "source", "hidden", "isHidden", "isMeta", "isCompactSummary",
+        "visible", "visibility", "channel", "thought",
     }
     decoder = json.JSONDecoder()
     result: dict[str, Any] = {}
@@ -365,16 +457,20 @@ def _stop_prefix(raw: bytes) -> dict[str, Any]:
             return {}
         if key in keep:
             result[key] = value
-        elif key in ("payload", "terminalStep", "stopInfo", "metadata") and isinstance(value, dict):
-            if _has_direct_injected_stop(value):
-                return {}
+        elif key in ("finalModelOutput", "last_assistant_message"):
+            if isinstance(value, str):
+                result[key] = value[:256]
+            elif isinstance(value, list) and (txt := transcript._blocks_to_text(value).strip()):
+                result[key] = txt[:256]
+        elif key in _STOP_NESTED_CONTAINERS:
+            sub = _prune_stop_nested(value, allow_json_str=(key in _STOP_JSON_TOOL_CONTAINERS))
+            if isinstance(sub, (dict, list)) and sub:
+                result[key] = sub
         if text[pos] == "}":
             closed = not text[pos + 1:].strip()
             break
         pos += 1
-    if not closed or not transcript.valid_session_id(transcript._declared_session(result)):
-        return {}
-    return result
+    return result if closed else {}
 
 
 def _read_stdin_payload(*, stop: bool = False) -> dict[str, Any]:
@@ -385,10 +481,12 @@ def _read_stdin_payload(*, stop: bool = False) -> dict[str, Any]:
         if stop:
             rem_cap = _MAX_STOP_STDIN_BYTES - len(raw)
             extra = sys.stdin.buffer.read(rem_cap + 1) if rem_cap >= 0 else b"x"
-            if len(raw) + len(extra) <= _MAX_STOP_STDIN_BYTES:
-                prefix = _stop_prefix(raw + extra)
-                if prefix:
-                    return prefix
+            if len(raw) + len(extra) > _MAX_STOP_STDIN_BYTES:
+                raise ValueError("钩子标准输入超出 32 MiB 上限")
+            prefix = _stop_prefix(raw + extra)
+            if prefix:
+                return prefix
+            raise ValueError("Stop 钩子超 4 MiB 标准输入未检出有效元数据")
         raise ValueError("钩子标准输入超出 4 MiB 上限")
     if not raw.strip():
         return {}
@@ -399,9 +497,17 @@ def _read_stdin_payload(*, stop: bool = False) -> dict[str, Any]:
 def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) -> dict[str, Any]:
     if event == "PostCompact":
         return {}
-    if _in_peer_subagent() or transcript.is_subagent_payload(payload) or transcript._declared_session(payload) is None:
-        return {}
     plugin_root = HOOKS_DIR.parent if client == "antigravity" else None
+    sub_st: dict[str, Any] = {}
+    ws_cwd = transcript.resolve_workspace_cwd(payload, plugin_root=plugin_root, _status=sub_st)
+    if (
+        _in_peer_subagent()
+        or sub_st.get("read_failed")
+        or transcript.is_subagent_payload(payload, client=client, workspace=ws_cwd, _status=sub_st)
+        or sub_st.get("read_failed")
+        or transcript._declared_session(payload) is None
+    ):
+        return {}
     if event == "SessionStart":
         return recovery.handle_session_start(
             payload,
@@ -427,7 +533,7 @@ def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) 
             plugin_root=plugin_root,
         )
     if event == "PostToolUse":
-        return recovery.handle_post_tool_use(payload, client=client, state_dir=state_dir)
+        return recovery.handle_post_tool_use(payload, client=client, state_dir=state_dir, plugin_root=plugin_root)
     if event == "Stop":
         _trigger_history_stop(client, payload, state_dir=state_dir)
         return {}
