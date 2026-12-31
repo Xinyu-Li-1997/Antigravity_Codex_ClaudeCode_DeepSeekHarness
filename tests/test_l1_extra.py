@@ -845,20 +845,21 @@ class TestL1ExtraRegressions(unittest.TestCase):
 
     def test_zzz_receipt_head_and_session(self) -> None:
         import datetime, subprocess, time
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, UGUARD_RECEIPT_STATE_DIR=tmp):
+        with tempfile.TemporaryDirectory() as tmp:
             root, now = Path(tmp).resolve(), int(time.time())
-            def git(*args, ts=now - 120):
-                subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgSign=false", *args], cwd=root, env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_COMMITTER_DATE": f"@{ts} +0000"}, capture_output=True, check=True)
-            git("init"); git("commit", "--allow-empty", "-m", "first")
-            def start(compact=False):
-                with mock.patch.object(time, "time", return_value=now + (30 if compact else 0)): return str(recovery.handle_session_start(dict(cwd=tmp, session_id="head"), client="claude", state_dir=root, force_recovery=compact))
-            for rid, ts in (("old-veto", now - 180), ("new-veto", now - 60), ("live-veto", now + 1)):
-                (core.local_state_receipt_dir(root, create=True) / f"{rid}.json").write_text(json.dumps(dict(receipt_id=rid, verdict="REJECT", timestamp=datetime.datetime.fromtimestamp(ts, datetime.UTC).isoformat().replace("+00:00", "Z"))), encoding="utf-8")
-            for ctx in (start(), start(True)):
-                self.assertNotIn("old-veto", ctx); self.assertIn("new-veto", ctx); self.assertIn("live-veto", ctx)
-            git("commit", "--allow-empty", "-m", "next", ts=now + 60)
-            self.assertEqual((session_store._receipt_timestamp({"timestamp": "1970-01-01T00:01:40Z"}, 100.8), uguard_hook._has_unbacked_pending_action_claim("-\n    ~~~\n    我已启动定时器。\n    ~~~")), (100.8, False))
-            self.assertIn("live-veto", start(True))
+            with mock.patch.dict(os.environ, UGUARD_RECEIPT_STATE_DIR=str(root)):
+                def git(*args, ts=now - 120):
+                    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgSign=false", *args], cwd=root, env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_COMMITTER_DATE": f"@{ts} +0000"}, capture_output=True, check=True)
+                git("init"); git("commit", "--allow-empty", "-m", "first")
+                def start(compact=False):
+                    with mock.patch.object(time, "time", return_value=now + (30 if compact else 0)): return str(recovery.handle_session_start(dict(cwd=str(root), session_id="head"), client="claude", state_dir=root, force_recovery=compact))
+                for rid, ts in (("old-veto", now - 180), ("new-veto", now - 60), ("live-veto", now + 1)):
+                    (core.local_state_receipt_dir(root, create=True) / f"{rid}.json").write_text(json.dumps(dict(receipt_id=rid, verdict="REJECT", timestamp=datetime.datetime.fromtimestamp(ts, datetime.UTC).isoformat().replace("+00:00", "Z"))), encoding="utf-8")
+                for ctx in (start(), start(True)):
+                    self.assertNotIn("old-veto", ctx); self.assertIn("new-veto", ctx); self.assertIn("live-veto", ctx)
+                git("commit", "--allow-empty", "-m", "next", ts=now + 60)
+                self.assertEqual((session_store._receipt_timestamp({"timestamp": "1970-01-01T00:01:40Z"}, 100.8), uguard_hook._has_unbacked_pending_action_claim("-\n    ~~~\n    我已启动定时器。\n    ~~~")), (100.8, False))
+                self.assertIn("live-veto", start(True))
 
 
 if __name__ == "__main__":
