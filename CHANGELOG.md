@@ -2,6 +2,12 @@
 
 版本号以仓库顶层 `VERSION` 文件为唯一基准（与 `template/user-guard/plugin.json`、`CITATION.cff` 保持一致）。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
 
+## [8.1.2] - 2026-12-31
+
+### Windows 8.3 短路径临时目录单测路径规范化
+
+- Windows 8.3 短路径运行器下的回执提交水位单测路径对齐（`tests/test_l1_extra.py`）：在 `test_zzz_receipt_head_and_session` 中统一使用解析后的长路径字符串 `str(root)` 作为会话工作目录 `cwd` 与 `UGUARD_RECEIPT_STATE_DIR` 覆盖目录，消除 Windows 持续集成运行器 `RUNNER~1` 等 8.3 短路径临时目录与 `Path.resolve()` 长路径计算出的本机回执状态子目录摘要偏差。
+
 ## [8.1.1] - 2026-12-31
 
 ### 公式渲染兼容、防空转钩子与跨会话回执卫生

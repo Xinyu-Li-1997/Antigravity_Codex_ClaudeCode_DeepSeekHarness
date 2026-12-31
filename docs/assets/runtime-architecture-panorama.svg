@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" role="img" aria-label="多客户端研发配置、三层加载与触发方式及防失真核验全景图（V8.1.1）">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" role="img" aria-label="多客户端研发配置、三层加载与触发方式及防失真核验全景图（V8.1.2）">
 <defs>
 <style type="text/css">
 text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
@@ -49,7 +49,7 @@ text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
 </defs>
 <rect class="bg" x="0" y="0" width="1200" height="740"/>
 <rect class="card" x="24" y="10" width="1152" height="46"/>
-<text class="hdr" x="38" y="30">多客户端研发配置、三层加载与触发方式及防失真核验全景图（V8.1.1）</text>
+<text class="hdr" x="38" y="30">多客户端研发配置、三层加载与触发方式及防失真核验全景图（V8.1.2）</text>
 <text class="muted" x="38" y="47">Python 3.14+ 纯标准库运行 · 形式化核验配套 Lean 4.36.0 Init · 常驻规则 &lt;= 2560 B · 替换现役受管文件前自动备份</text>
 <rect class="card-dist" x="24" y="64" width="1152" height="164"/>
 <text class="sec-green" x="38" y="80">一、五端两档对称配置分发（统一安装器适配 Windows、WSL 2 与 Linux，完整与精简两档按需部署，零独立 commands/*.md 命令文件）</text>
