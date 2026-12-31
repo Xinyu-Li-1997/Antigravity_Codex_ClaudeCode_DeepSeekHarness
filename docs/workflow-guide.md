@@ -6,8 +6,8 @@
 
 全局部署完成后，在任一已配置客户端中直接打开课题根目录即可开始工作，无需向业务仓库复制本配置仓库模板。全局规则与会话钩子、课题基准书签与专项技能按三层触发方式协同生效：
 
-1. **全局规则与会话钩子默认常驻生效**：完成完整模式或 `--runtime-only` 精简模式全局安装后（部署范围见[仓库首页安装章节](../README.md#一环境准备与安装)），6 条受管全局规则在五端默认生效，L1 用户原话记录与压缩恢复外部钩子在注册外部钩子的三款客户端（Antigravity `3` 事件、Codex `4` 事件、Claude Code `4` 事件）中默认自动生效（若用户已在客户端配置中显式关闭钩子开关如 Codex `config.toml` 的 `hooks = false`，安装器保留用户显式关闭配置），无需在课题内创建 `.cae/` 目录；DeepSeek Harness 与 OpenCode 为 `0` 外部钩子。`Stop` 事件在三端常驻注册并按第五章历史配置条件异步触发增量归档（见[第五章](#五形式化前提溯源构造性计算验证规范与课题基准更新)）。
-2. **可选的跨会话导航书签与两类静态检查阈值**：工作区无有效基准文件时静默跳过，绝不自动创建 `.cae/` 目录。运行期读取与静态检查阈值分别规定如下：（a）**运行期读取与恢复注入配额**：L1 钩子按 `.cae/project_anchors.md`、工作区根目录 `project_anchors.md` 顺序采用首个可读且去空白后非空的安全普通文件（单文件读取上限 `256 KiB`；当 `.cae/project_anchors.md` 缺失、仅含空白、不可读或未通过路径与硬链接安全校验时回退根目录 `project_anchors.md`），注入配额上限为 `2,048` 字符与 `2,048` UTF-8 字节（附加标题与分隔空行计入该配额，规范化正文 `<= 2,020` UTF-8 字节且 `<= 2,048` 字符时完整注入，超限时优先保留第 2、3、4 节；完整恢复默认预算、检查点保留与回执稳定键去重协议见[会话恢复、回执去重与外部状态清理协议](architecture-and-hooks.md#会话恢复回执去重与外部状态清理协议)）；（b）**两种静态核验告警阈值**：两类检查器统一要求 `256 KiB` 单文件读取上限、四节正文均非空、头部 `last_reorganized_at` 为含秒与显式时区的 ISO-8601 时间戳，并以书签文件自身所在目录为基准解析相对链接（如 `.cae/project_anchors.md` 中写 `../README.md`）——完整模式的 `cae_axioms.py audit-anchors --file .cae/project_anchors.md` 在规范化去首尾空白后的格式化长度严格大于 `2,048` 字符或原始文件严格大于 `8,192 B` 时发出告警并核验全文相对链接；`--runtime-only` 精简模式的 `skills/cae-history/scripts/core.py audit-anchors --file .cae/project_anchors.md` 在原始文件严格大于 `2,020 B` 时发出恢复截断告警，且仅核验第二节本地相对链接（其余章节链接需人工核对；四节标题兼容规则见下文[标准四节课题基准模板](#标准四节课题基准模板caeproject_anchorsmd)）。
+1. **全局规则与会话钩子默认常驻生效**：完成完整模式或 `--runtime-only` 精简模式全局安装后（部署范围见[仓库首页安装章节](../README.md#一环境准备与安装)），6 条受管全局规则在五端默认生效，L1 用户原话记录与压缩恢复外部钩子在注册外部钩子的三款客户端（Antigravity `3` 事件、Codex `4` 事件、Claude Code `4` 事件）中默认自动生效（若用户已在客户端配置中显式关闭钩子开关，如 Codex `config.toml` 中 `[features]` 表下的 `hooks = false`，即 `features.hooks`，安装器保留用户显式关闭配置），无需在课题内创建 `.cae/` 目录；DeepSeek Harness 与 OpenCode 为 `0` 外部钩子。`Stop` 事件在三端常驻注册并按第五章历史配置条件异步触发增量归档（见[第五章](#五形式化前提溯源构造性计算验证规范与课题基准更新)）。
+2. **可选的跨会话导航书签与两类静态检查阈值**：工作区无有效基准文件时静默跳过，绝不自动创建 `.cae/` 目录。运行期读取与静态检查阈值分别规定如下：（a）**运行期读取与恢复注入配额**：L1 钩子按 `.cae/project_anchors.md`、工作区根目录 `project_anchors.md` 顺序采用首个可读且去空白后非空的安全普通文件（单文件读取上限 `256 KiB`；当 `.cae/project_anchors.md` 缺失、仅含空白、不可读或未通过路径与硬链接安全校验时回退根目录 `project_anchors.md`），注入配额上限为 `2,048` 字符与 `2,048` UTF-8 字节（附加标题与分隔空行计入该配额，规范化正文 `<= 2,020` UTF-8 字节且 `<= 2,048` 字符时完整注入，超限时优先保留第 2、3、4 节；完整恢复默认预算、检查点保留与回执稳定键去重协议见[会话恢复、回执去重与外部状态清理协议](architecture-and-hooks.md#会话恢复回执去重与外部状态清理协议)）；（b）**两种静态核验告警阈值**：两类检查器统一要求 `256 KiB` 单文件读取上限、四节正文均非空、头部 `last_reorganized_at` 为含秒与显式时区的 ISO-8601 时间戳，并以书签文件自身所在目录为基准解析相对链接（如 `.cae/project_anchors.md` 中写 `../README.md`）——完整模式的 `cae_axioms.py audit-anchors --file .cae/project_anchors.md` 在规范化去首尾空白后的格式化长度严格大于 `2,048` 字符或原始文件严格大于 `8,192 B` 时发出告警，`--runtime-only` 精简模式的 `skills/cae-history/scripts/core.py audit-anchors --file .cae/project_anchors.md` 在原始文件严格大于 `2,020 B` 时发出恢复截断告警；两类检查器均自动校验第二节本地相对文件链接（其余章节若含链接需人工核对；四节标题兼容规则见下文[标准四节课题基准模板](#标准四节课题基准模板caeproject_anchorsmd)）。
 3. **受管技能与隔离只读角色按需加载**：按所选部署模式安装的 `cae-*` 受管技能与 `readonly-*` 隔离只读角色（DeepSeek Harness，简称 DSH，使用内置只读子代理）按任务场景或用户点名按需加载，不注册常驻钩子。
 
 对于已包含 `CHARTER.md`、`AGENTS.md`、`CLAUDE.md` 或专门总控文档目录的既有项目仓库，遵循以下不改写既有仓库文档的五步共存工作流：
@@ -57,7 +57,7 @@ last_reorganized_at: 2026-12-25T10:00:00Z
 
 ## 二、五客户端协作分工与原生入口
 
-用户未明确点名其他客户端时，全程使用当前客户端原生工具与本端隔离只读子代理即可独立完成课题规划、编码、验证与写作。本仓库不向任何客户端注入自定义斜杠命令；已部署的 `cae-*` 按需技能配合各端原生 `/plan` 与隔离只读角色提供统一操作入口。
+用户未明确点名其他客户端时，全程使用当前客户端原生工具与本端隔离只读子代理即可独立完成课题规划、编码、验证与写作。本仓库不生成独立的 `commands/*.md` 命令文件；受管技能名统一写为 `cae-*`，支持技能斜杠映射的客户端可经 `/cae-*` 唤起（经调度器 `peer_agent.py` 执行无头禁用技能调用时传入 `--no-skills` 或 `--preset clean`，由底层覆盖层向 Antigravity 与 Claude Code 注入客户端参数 `--disable-slash-commands`），配合各端原生 `/plan` 与隔离只读角色提供统一操作入口。
 
 ### 可用模型核对与数据保密边界
 
@@ -66,8 +66,8 @@ last_reorganized_at: 2026-12-25T10:00:00Z
 | 客户端 | 上下文净窗口与配置检查要点 |
 | --- | --- |
 | **Antigravity** | 按所选型号的有效净窗口核算分片，缺省为 `512K`；自动调用 `agy models` 核对现役可用型号，注意检查是否存在环境变量应用程序接口（Application Programming Interface，简称 API）密钥覆盖账号订阅配额。 |
-| **Codex** | 用 `codex debug models` 在本机核对型号、推理挡位与实时窗口。模型默认窗口与上限优先采用 `codex debug models` 实时探测值，缺省依次回退 `models_cache.json` 与 `fleet_profile.json` 配置表；未显式传入 `--context-window` 时，配置了用户正整数窗口且非无头禁用技能模式时取配置值与型号上限的较小值（无头禁用技能调用如默认 `clean` 预设或 `review --no-skills` 忽略用户窗口配置，显式启用技能如 `clean --skills` 读取用户配置），再按实时探测、本机模型缓存、配置表的顺序取有效 `effective_context_window_percent`（缺失时取 `95%`）向下取整。安装器仅在 `config.toml` 缺失 `hooks` 时补齐 `hooks = true`（保留用户显式自设的既有 `hooks` 值），四张 `readonly-*` 卡继承父会话模型。 |
-| **OpenCode** | 按本机已就绪供应商凭据选用 `provider/model` 模型并经 `opencode models` 实时核对；未显式传入 `--context-window` 时，按目标供应商作用域匹配 `opencode.json` 中的模型 `limit`（`<provider>/<model>`，兼容模型标识自身含斜杠如 `p/vendor/m`）：配置了正整数 `limit.input` 时取 `limit.input` 与正整数 `limit.context`（若同时配置）的较小值；仅配置正整数 `limit.context` 时，配置表含独立输入窗口的模型取配置表窗口与 `limit.context` 的较小值，其余模型直接采用 `limit.context`。`opencode.json` 通过 `-opencode.provider.openai-context-caps` 默认禁用内置上下文限制插件，仅在缺失 `compaction.buffer` 时填入默认自动压缩余量 `15%`（保留用户既有自定义 `buffer` 值），归属规则见[OpenCode 配置归属与恢复](architecture-and-hooks.md#opencode-配置归属与恢复)。 |
+| **Codex** | 用 `codex debug models` 在本机核对型号、推理挡位与实时窗口。模型默认窗口与上限优先采用 `codex debug models` 实时探测值，缺省依次回退 `models_cache.json` 与 `fleet_profile.json` 配置表；未显式传入 `--context-window` 时，配置了用户正整数窗口且非无头禁用技能模式时取配置值与型号上限的较小值（无头禁用技能调用如默认 `clean` 预设或 `review --no-skills` 忽略用户窗口配置，显式启用技能如 `clean --skills` 读取用户配置），再按实时探测、本机模型缓存、配置表的顺序取有效 `effective_context_window_percent`（缺失时取 `95%`）向下取整。安装器仅在 `config.toml` 的 `[features]` 表缺失 `hooks`（`features.hooks`）时补齐 `hooks = true`，保留用户显式自设的既有 `hooks` 值，四张 `readonly-*` 卡继承父会话模型。 |
+| **OpenCode** | 按本机已就绪供应商凭据选用 `provider/model` 模型并经 `opencode models` 实时核对；未显式传入 `--context-window` 时，按目标供应商作用域匹配 `opencode.json` 中的模型 `limit`（`<provider>/<model>`，兼容模型标识自身含斜杠如 `p/vendor/m`）：配置了正整数 `limit.input` 时，若同时配置正整数 `limit.context` 则取两者的较小值，未配置 `limit.context` 时仍受配置表 `context_window` 上限约束；仅配置正整数 `limit.context` 时，`opencode/` 供应商前缀或 `-free` 免费后缀型号直接采用客户端配置的 `limit.context`，其余型号中配置表含独立输入窗口的模型——即配置表声明了 `input_window`，或声明了小于总上下文上限（`context_window`、`expanded_net_window_tokens` 或 `max_context_window`）的 `opencode_net_window_tokens`——取配置表窗口与 `limit.context` 的较小值，未含独立输入窗口的型号直接采用 `limit.context`。`opencode.json` 通过 `-opencode.provider.openai-context-caps` 默认禁用内置上下文限制插件，仅在缺失 `compaction.buffer` 时填入默认自动压缩余量 `15%`（保留用户既有自定义 `buffer` 值），归属规则见[OpenCode 配置归属与恢复](architecture-and-hooks.md#opencode-配置归属与恢复)。 |
 | **Claude Code** | 未显式传入 `--context-window` 且模型配置未另行覆盖时，型号有效净窗口在拆除 `#variant` 后以 `[1m]`（不区分大小写）结尾按 `1M`（`1,048,576`）核算，否则默认按 `200K`（`200,000`）核算；使用自定义兼容端点时同步核对子代理槽位与 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`。 |
 | **DeepSeek Harness** | 默认有效净窗口 `1M`；核对 `cordis.patch.yml` 所选模型、推理挡位、双侧认证来源与原生文件沙箱。 |
 
@@ -91,7 +91,7 @@ Antigravity、Codex、Claude Code 与 OpenCode 四端均部署 `readonly-reader`
 
 ## 三、跨客户端选型预演与受控调度
 
-当用户明确点名调用其他客户端但尚未指定具体模型与挡位时，运行 `cae-interop` 离线选型卡命令（标准输出严格小于 `200` 字节），仅将生成的本机临时页面文件链接交给用户点选（页面按点选结果自动生成带 `--target`、`--model` 及支持推理挡位客户端 `--effort` 参数的可复制 `peer_agent.py` 命令）。超出最近 `16` 张（计入新卡）的受管旧卡仅在距上次修改严格超过 `60` 秒时按数量清理，选型卡、回执日志与核验缓存三处仓外清理均受非阻塞锁与保护窗口约束，按尽力方式执行：
+当用户明确点名调用其他客户端但尚未指定具体模型与挡位时，运行 `cae-interop` 离线选型卡命令（标准输出严格小于 `200` 字节），仅将生成的本机临时页面文件链接交给用户点选；页面按点选结果自动生成可复制的 `peer_agent.py` 命令行参数片段（含 `--target`、`--preset` 以及常规模式下的 `--model` 与支持推理挡位客户端的 `--effort`，其中 `claude` 与 `dsh` 的 `interactive` 桌面或网页启动模式不附带 `--model` 与 `--effort`）。超出最近 `16` 张（计入新卡）的受管旧卡仅在距上次修改严格超过 `60` 秒时按数量清理，选型卡、回执日志与核验缓存三处仓外清理均受非阻塞锁与保护窗口约束，按尽力方式执行：
 
 ```powershell
 <Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-interop/scripts/peer_agent.py" --card
@@ -104,7 +104,7 @@ $scripts = Join-Path $HOME ".codex/skills/cae-interop/scripts"
 python3.14 -B -X utf8 "$scripts/peer_agent.py" --target codex --cwd . --preset clean --audit --slice-file "src/verifier.py#L20-L80" --prompt-file review.txt --dry-run
 ```
 
-预演通过后执行后台无头调用，并在采纳子任务回执前运行 `r6_verify.py` 核验回执引用与审查提示词。`r6_verify.py` 采用统一的 CommonMark 行内链接扫描处理目标前导单次换行空白、尖括号 `<...>` 目标、反斜杠转义括号 `\)` 以及可含单次换行（非空行）的双引号、单引号与圆括号 `(title)` 链接标题：按 RFC 3986 协议头识别的外部协议 Markdown 链接（除 `file:` 与交由路径安全解析拦截的 Windows 单盘符路径 `X:\`、单斜杠 `X:/`）整段剥离，带行号片段的本地 Markdown 链接（含带链接标题的无扩展名文件链接如 `[VERSION](VERSION#L1-L1 "title")`）直接纳入行号存在性与越界核验。随后脚本再剥离裸外部协议 URI（含嵌套圆括号、外包单引号内含词内撇号及单字符协议名，如 `http://`、`https://`、`ftp://`、`mailto:`、`urn:`、`data:` 等），并提取核验带文件扩展名的裸相对路径引用 `path#L<start>-L<end>`（同时支持单行 `#L20` 及省略末端 `L` 的 `#L20-80`，仅裸相对路径要求后缀匹配 `\.[A-Za-z0-9_][A-Za-z0-9_-]*`）以及本地 `file:///`（含 `file://localhost/`）URI 行号引用。`--require-citations` 要求回执至少包含一处可解析行号引用；无先验审查提示词污染检查在显式传入 `--cleanroom-prompt` 时启用，按内置规则拦截预设结论暗示与用户主目录路径：
+预演通过后执行后台无头调用，并在采纳子任务回执前运行 `r6_verify.py` 核验回执引用与审查提示词。`r6_verify.py` 采用统一的 CommonMark 行内链接扫描处理目标前导单次换行空白、尖括号 `<...>` 目标、反斜杠转义括号 `\)` 以及可含单次换行（非空行）的双引号、单引号与圆括号 `(title)` 链接标题：按 RFC 3986 协议头识别的外部协议 Markdown 链接（除 `file:` 与交由路径安全解析拦截的 Windows 单盘符路径 `X:\`、单斜杠 `X:/`）整段剥离，带行号片段的本地 Markdown 链接（含带链接标题的无扩展名文件链接如 `[VERSION](VERSION#L1-L1 "title")`）直接纳入行号存在性与越界核验。随后脚本再剥离裸外部协议 URI（含嵌套圆括号、外包单引号内含词内撇号及单字符协议名，如 `http://`、`https://`、`ftp://`、`mailto:`、`urn:`、`data:` 等），并提取核验裸相对路径引用 `path#L<start>-L<end>`（同时支持单行 `#L20` 及省略末端 `L` 的 `#L20-80`，裸相对路径除匹配文件扩展名 `\.[A-Za-z0-9_][A-Za-z0-9_-]*` 外，还支持 `VERSION`、`LICENSE`、`NOTICE`、`Makefile`、`Dockerfile` 五项无扩展名白名单文件）以及本地 `file:///`（含 `file://localhost/`）URI 行号引用。`--require-citations` 要求回执至少包含一处可解析行号引用；无先验审查提示词污染检查在显式传入 `--cleanroom-prompt` 时启用，按内置规则拦截预设结论暗示与用户主目录路径：
 
 ```powershell
 python3.14 -B -X utf8 "$scripts/peer_agent.py" --target codex --cwd . --preset clean --audit --slice-file "src/verifier.py#L20-L80" --prompt-file review.txt
@@ -124,14 +124,14 @@ python3.14 -B -X utf8 "$scripts/r6_verify.py" --repo-root . --receipt-file "<回
 | **OpenCode** | 常驻启用 `run --standalone --format json --archived`；凡处于 `readonly` 或禁用技能（`not skills`）时均设置 `OPENCODE_DISABLE_PROJECT_CONFIG=1`；无头只读调用 `--agent readonly-auditor`（四张受管只读卡均设 `grep: deny`），并对合并自磁盘 `opencode.json` 与环境变量中未同时满足 `disabled: true` 与 `enabled: false` 的外部 `mcp.servers` 经 `OPENCODE_CONFIG_CONTENT` 注入双字段停用覆盖（`--dry-run` 预演仅报告 `provider_ready` 而不因凭据缺失中止，预演通过后正式调用前仍须核对目标供应商凭据就绪状态；正式调用启动前已有只读卡或外部 MCP 配置无法通过安全校验、或凭据未就绪返回退出码 `2`，运行期事件流识别出的 `missing_credential` 返回退出码 `1`）；默认启用技能的可写 `work` 调用 `--agent build --auto` 且不设上述屏蔽环境变量。 | 均设置 `OPENCODE_DISABLE_PROJECT_CONFIG=1` 并追加 `OPENCODE_DISABLE_CLAUDE_CODE=1`、`OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1` 与 `OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1` 屏蔽外部配置与技能来源；仅在无头只读模式下切换至 `--agent readonly-clean`（`skill: deny`，并停用未同时满足 `disabled: true` 与 `enabled: false` 的外部 MCP 服务），可写禁用技能模式 `work --no-skills` 仍设置上述四项屏蔽环境变量但保持 `--agent build --auto`（不调用只读角色卡，不注入只读卡的 `skill: deny` 或停用外部 MCP 服务）。 |
 
 - **分片预算、并发校验与受控写入规范**：按[可用模型目录核对与离线选型预演](../template/skills/cae-interop/SKILL.md#可用模型目录核对与离线选型预演)选定预设，按[输入分片体积与并发子任务上限](../template/skills/cae-interop/SKILL.md#输入分片体积与并发子任务上限)合计校验提示词与 `--slice-file` 预算及并发上限 `1 <= fanout <= 6`（`--fanout` 传入非整数返回退出码 `2`，传入 `<= 0` 或 `> 6` 的整数违反并发预算返回退出码 `4`）。单份回执 `<= 4,096 B` 为主会话与子代理协作回执规范（可用 `slice_budget.py --receipt-bytes` 校验）；`peer_agent.py` 终态 JSON 回执仅在配套 `.md` 完整答复成功写入磁盘后将 `answer_file` 置为该路径（未写出时为 `null`，不按 `4,096 B` 截断），`summary` 生成脱敏摘录并在运行异常或只读有损压缩降级时附加状态前缀；`work` 预设配合 `--allow-write` 白名单与 `--verify-cmd` 自动验证命令属于受控修改调用规范。
-- **越界处理与回滚状态复核**：非独占共享工作树下的可写跨端调用禁止多写进程共用同一工作树并发编辑（并发可写任务须分别使用独立工作树配合 `--isolated-candidate` 调用）。`peer_worktree.py` 快照比对配合 `peer_stream.py` 退出码映射将只读违规判为退出码 `1`、超出 `--allow-write` 写入范围判为退出码 `3`。非独占共享工作树若启动前已有未提交改动，或收尾复核时发现基线与已记录差异之外的未知并发变更，调度器停止破坏性删除并保留现场。`--isolated-candidate` 独占候选目录仅在满足 Git 头指针、索引与文件身份安全复核条件时按基线回滚清理；快照不可用或头指针变动等异常下 `rollback_status` 可能为 `unavailable` 或 `partial_failed`，须结合 `rollback_status` 与工作树差异复核。
-- **审查三态裁决边界、多轮分级收敛纪律、输入峰值统计与有损压缩降级**：只读审查结论单独写在最后一个非空行，取值为 `VERDICT: APPROVE`、`VERDICT: REJECT` 或 `VERDICT: NEEDS_EVIDENCE`——仅当检出已声明前提与工程适用范围内的实质逻辑推导或状态错误、安全与权限边界越界、源码与文档明确事实或改变语义的公式参数失配、关键机制实质遗漏、或自然语言禁用词及裸斜杠硬违规时输出 `VERDICT: REJECT`；显式简化前提下的合理适用边界、脱离常规运行前提的极端外部假设、非语义性表达偏好及静态未验证项列明于“适用边界与未验证范围”而不单独触发 `VERDICT: REJECT`（无实质缺陷输出 `VERDICT: APPROVE`，受检材料不足输出 `VERDICT: NEEDS_EVIDENCE`）。退出码 `5` 表示检出运行期有损压缩且没有其他错误，只读任务发生压缩时 `VERDICT: APPROVE` 降为 `needs_evidence`。主会话在多轮审查中执行**分级收敛纪律**：亲自逐行核对磁盘原文件后，对上述实质缺陷与事实失配执行最小定点修复；对已声明适用边界外的极端外部假设经核实后按文档适用边界说明收束（涉及设计取舍时交用户确认），严禁在多轮复审中对已收敛核心模块无差别反复大改以防引入反向回归。Codex 多步工具流优先采用 `token_count` 与 `response.completed` 单步实测峰值记录 `peak_input_tokens`，缺失单步实测值时回退采用 `turn.completed` 最大单轮累计输入值作为上界（`peak_is_upper_bound = true`）。按[退出码约定](../template/skills/cae-interop/SKILL.md#退出码约定事件流统计与越界回滚)核实执行状态，并在采纳前[复核原文件行号](../template/skills/cae-interop/SKILL.md#回执引用行号与无先验提示词核验)。
+- **越界处理与回滚状态复核**：非独占共享工作树下的可写跨端调用禁止多写进程共用同一工作树并发编辑（并发可写任务须分别使用独立工作树配合 `--isolated-candidate` 调用）。`peer_worktree.py` 快照比对配合 `peer_stream.py` 退出码映射将只读违规判为退出码 `1`、超出 `--allow-write` 写入范围判为退出码 `3`。回滚范围按工作树归属严格区分：非独占共享工作树若在启动前洁净且收尾复核时无未知并发变更、Git 头指针与索引身份均一致，仅对超出 `--allow-write` 的越界文件执行定向回滚并保留白名单内修改；若非独占共享工作树启动前已有未提交改动，或收尾复核时检出基线与已记录差异之外的未知并发变更，调度器停止破坏性删除并保留现场；`--isolated-candidate` 独占候选目录在满足 Git 头指针、索引与文件身份安全复核条件时按启动前基线执行全量回滚清理。快照不可用或头指针变动等异常下 `rollback_status` 可能为 `unavailable` 或 `partial_failed`，须结合 `rollback_status` 与工作树差异复核。
+- **审查三态裁决边界、多轮分级收敛纪律、输入峰值统计与有损压缩降级**：只读审查结论单独写在最后一个非空行，取值为 `VERDICT: APPROVE`、`VERDICT: REJECT` 或 `VERDICT: NEEDS_EVIDENCE`——仅当检出已声明前提与工程适用范围内的实质逻辑推导或状态错误、安全与权限边界越界、源码与文档明确事实或改变语义的公式参数失配、关键机制实质遗漏、或自然语言禁用词及裸斜杠硬违规时输出 `VERDICT: REJECT`；显式简化前提下的合理适用边界、脱离常规运行前提的极端外部假设、非语义性表达偏好及静态未验证项列明于“适用边界与未验证范围”而不单独触发 `VERDICT: REJECT`（无实质缺陷输出 `VERDICT: APPROVE`，受检材料不足输出 `VERDICT: NEEDS_EVIDENCE`）。退出码 `5` 表示检出运行期有损压缩且没有其他错误；只读任务发生有损压缩时，仅将通过结论 `VERDICT: APPROVE` 降为 `needs_evidence`，已检出的 `VERDICT: REJECT` 否决结论原样保留。主会话在多轮审查中执行**分级收敛纪律**：亲自逐行核对磁盘原文件后，对上述实质缺陷与事实失配执行最小定点修复；对已声明适用边界外的极端外部假设经核实后按文档适用边界说明收束（涉及设计取舍时交用户确认），严禁在多轮复审中对已收敛核心模块无差别反复大改以防引入反向回归。Codex 多步工具流优先采用 `token_count` 与 `response.completed` 单步实测峰值记录 `peak_input_tokens`，缺失单步实测值时回退采用 `turn.completed` 最大单轮累计输入值作为上界（`peak_is_upper_bound = true`）。按[退出码约定](../template/skills/cae-interop/SKILL.md#退出码约定事件流统计与越界回滚)核实执行状态，并在采纳前[复核原文件行号](../template/skills/cae-interop/SKILL.md#回执引用行号与无先验提示词核验)。
 
 <a id="四跨领域五大高频场景实战提示词模板"></a>
 
 ## 四、跨领域五大高频场景提示词模板
 
-以下五组提示词模板在 Antigravity、Codex、Claude Code、DeepSeek Harness 与 OpenCode 五客户端通用，先确立普适问题定义、形式前提溯源与构造性验证底线，再按原问题实际附加结构条件触发专项检验。在部署模式要求上，场景 1 与场景 3 的核心规划与反例修复流程依托客户端原生 `/plan`、隔离只读角色及按需 `cae-interop`，在**完整模式**及 **`--runtime-only` 精简模式**下均可直接运行（场景 1 第三步的 `audit-anchors` 静态校验随完整模式部署或直接调用本配置仓库脚本执行，涉及的数值结构细则在完整模式下配合 `cae-numerical`）；场景 2、场景 4 与场景 5 分别加载 `cae-axioms`（需安装 Lean 4.36.0）、`cae-numerical` 与 `cae-writing`，须先采用**完整模式**部署（精简模式下场景 5 仅可单独运行第一步中的 `cae-history` 会话检索）：
+以下五组提示词模板在 Antigravity、Codex、Claude Code、DeepSeek Harness 与 OpenCode 五客户端通用，先确立普适问题定义、形式前提溯源与构造性验证底线，再按原问题实际附加结构条件触发专项检验。在部署模式要求上，场景 1 与场景 3 的核心规划与反例修复流程依托客户端原生 `/plan`、隔离只读角色及按需 `cae-interop`，在**完整模式**及 **`--runtime-only` 精简模式**下均可直接运行（场景 1 第三步的 `audit-anchors` 静态校验在完整模式下调用 `cae_axioms.py`，在精简模式下调用随 `cae-history` 或 `cae-interop` 部署的 `core.py audit-anchors` 轻量核验，涉及的数值结构细则在完整模式下配合 `cae-numerical`）；场景 2、场景 4 与场景 5 分别加载 `cae-axioms`（需安装 Lean 4.36.0）、`cae-numerical` 与 `cae-writing`，须先采用**完整模式**部署（精简模式下场景 5 仅可单独运行第一步中的 `cae-history` 会话检索与 `core.py audit-anchors` 基准轻量校验）：
 
 ### 场景 1：原问题定义、可用信息边界与前提假设确认（原生 `/plan` + 按需 `cae-axioms` 与 `cae-numerical`）
 
@@ -139,7 +139,7 @@ python3.14 -B -X utf8 "$scripts/r6_verify.py" --repo-root . --receipt-file "<回
 /plan 请先只读浏览当前课题目录与已有技术文档（获批前不修改任何文件），协助确立本课题的问题定义与四节基准：
 1. 先明确原问题的目标映射或命题定义、允许调用的输入信息边界（严格隔离训练或校准输入与测试留出集）、未定开放参数，以及直接回到未缩放原问题定义的独立终验判据，不将下游内部工作坐标或正则化松弛代理混作原命题本身。
 2. 排查原问题是否实际引入了附加数学结构，仅对真实存在的结构列出前提假设：（a）含不等式约束时，区分无目标函数的约束可行根、一阶 KKT 驻点或最优性问题；（b）含精确有理矩阵或算子恒等式时，明确有理数域检验对象与浮点微扰边界；（c）含参数延拓或连续算子离散化时，分别核对弧长追踪条件，或核对目标分支、两点逆稳定性与物理正则性假设。仅对原问题具有的结构提出要求。
-3. 前提确认后，按“一、研究命题与前提假设、二、当前数据批次与基准文件索引、三、工作表示、实现约定与适用边界、四、已否决方案与待抽提反例”四节结构在方案正文中拟定 .cae/project_anchors.md 草案（第二节记录与头部一致的 active_batch_id 及工作区相对文件链接），获批写入临时草稿（完整模式已部署 cae-axioms 或在本配置仓库内时，先通过 audit-anchors 核验）后再替换正式文件。
+3. 前提确认后，按“一、研究命题与前提假设、二、当前数据批次与基准文件索引、三、工作表示、实现约定与适用边界、四、已否决方案与待抽提反例”四节结构在方案正文中拟定 .cae/project_anchors.md 草案（第二节记录与头部一致的 active_batch_id 及工作区相对文件链接），获批写入临时草稿，经 audit-anchors 静态核验（完整模式调用 cae_axioms.py，--runtime-only 精简模式调用随 cae-history 部署的 core.py）后再替换正式文件。
 ```
 
 ### 场景 2：受限载体下公理相容性与补充子句逐项极小性形式核验（`cae-axioms` + 隔离只读审查角色）
@@ -195,7 +195,7 @@ python3.14 -B -X utf8 "$scripts/r6_verify.py" --repo-root . --receipt-file "<回
 
 新开会话与压缩恢复钩子仅单向只读加载课题基准文件，日常对话绝不在后台静默改写研究命题、前提假设或数据批次（更新课题基准文件亦不影响工作区外的五文件公理锁定摘要，无需重新运行 `lock-project`）。仅当用户明确要求整篇修订课题基准文件时，按以下五步执行：
 
-1. **固定截止时刻、同步归档状态并遍历会话摘要**。先记录待整理的带时区截止时刻 `scan_until`（若已先执行 `sync`，须取早于本次 `sync` 启动且覆盖已归档范围的带时区时刻作为 `scan_until`，防止 `sync` 执行期间的新增发言落入未索引空窗而被永久跳过）。随后执行 `sync` 同步各端未归档记录，确认本次 `sync` 输出的 `status` 为 `"ok"` 且异常计数字段 `issues` 为空对象 `{}`（`warnings` 属于 `status` 命令输出字段；若本次 `sync` 返回 `"partial"` 或 `issues` 非空，即使进程退出码为 `0` 且 `status` 的本机采集与检索索引两项布尔状态及云盘同步枚举状态均正常，补齐前亦不得推进 `last_reorganized_at`），再用 `status` 核查本机采集与检索索引两项布尔状态（`local_capture_ok`、`local_index_ok` 均为 `true`）及云盘同步枚举状态（`cloud_sync_status` 为 `"ok"` 或纯本机模式的 `"unconfigured"`，且 `warnings` 告警列表为空；未解除时保留原时间戳）。用 `since` 固定时间窗和筛选条件，按时间窗内最新活动时间倒序查询；每页成功后，若 `next_cursor` 非空，则保持相同时间窗与筛选选项传入 `--cursor <next_cursor>` 继续查询。逐个检查会话的 `omitted_turns` 和 `truncated`，对省略或截断的发言回查归档正文（另行核对提问工具多题答复、`brain` 规划文档、Antigravity 2.0 Swarm 看板计划与 Codex `plans/*.md` 附件），并结合工作区外本机状态目录的子任务回执核实关键前提与验证决定。
+1. **固定截止时刻、同步归档状态并遍历会话摘要**。先记录待整理的带时区截止时刻 `scan_until`（若已先执行 `sync`，须取早于本次 `sync` 启动且覆盖已归档范围的带时区时刻作为 `scan_until`，防止 `sync` 执行期间的新增发言落入未索引空窗而被永久跳过）。随后执行 `sync` 同步各端未归档记录，确认本次 `sync` 输出的 `status` 为 `"ok"` 且异常计数字段 `issues` 为空对象 `{}`（`warnings` 属于 `status` 命令输出字段；若本次 `sync` 返回 `"partial"` 或 `issues` 非空，即使进程退出码为 `0` 且 `status` 的本机采集与检索索引两项布尔状态及云盘同步枚举状态均正常，补齐前亦不得推进 `last_reorganized_at`），再用 `status` 核查本机采集与检索索引两项布尔状态（`local_capture_ok`、`local_index_ok` 均为 `true`）及云盘同步枚举状态（`cloud_sync_status` 为 `"ok"` 或纯本机模式的 `"unconfigured"`，且 `warnings` 告警字段为空对象 `{}`，注意区分 `since` 返回的提示列表 `notes`；未解除时保留原时间戳）。用 `since` 固定时间窗和筛选条件，按时间窗内最新活动时间倒序查询；每页成功后，若 `next_cursor` 非空，则保持相同时间窗与筛选选项传入 `--cursor <next_cursor>` 继续查询。逐个检查会话的 `omitted_turns` 和 `truncated`，对省略或截断的发言回查归档正文（另行核对提问工具多题答复、`brain` 规划文档、Antigravity 2.0 Swarm 看板计划与 Codex `plans/*.md` 附件），并结合工作区外本机状态目录的子任务回执核实关键前提与验证决定。
 
    ```powershell
    $scanUntil = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -206,28 +206,31 @@ python3.14 -B -X utf8 "$scripts/r6_verify.py" --repo-root . --receipt-file "<回
 
 2. **四类记录归类整理**：将增量讨论与验证回执分为四类：（a）剥离课题私有路径与批次号后的一般形式命题或反例（可单独整理为 `.lean` 形式化文件）；（b）归入 `.cae/project_anchors.md` 对应四节的课题基准（第一节原命题与前提假设同第三节内部工作表示及实现约定严格分离）；（c）已被新批次或新结论取代的旧记录；（d）继续保持开放的未定参数。
 3. **整篇起草临时草案**：按新默认通用四节模板整篇写出 `.cae/project_anchors.draft.md`，不在原文件尾部追加临时补丁小节，核对旧条目保留、替换或移入第四节的去向，确认第二节有效批次标识与文件头 `active_batch_id` 一致。
-4. **静态结构与文件链接检查**：调用完整模式部署于客户端配置目录（或本配置仓库 `runtime/axioms/cae_axioms.py`）的静态检查器，对草案运行四节标题结构、元数据与第二节相对文件链接核验（`--runtime-only` 精简模式未安装 `cae-axioms` 时，可改调已部署的 `skills/cae-history/scripts/core.py audit-anchors --file .cae/project_anchors.draft.md --repo-root .` 执行轻量检查；其余章节链接同步人工核对）：
+4. **静态结构与文件链接检查**：完整模式调用已部署于客户端配置目录（或本配置仓库 `runtime/axioms/cae_axioms.py`）的静态检查器，运行期历史脚本仅依赖 L0 `core.py` 而不依赖 `cae-axioms`，故 `--runtime-only` 精简模式未部署 `cae-axioms` 时直接调用随 `cae-history`（或 `cae-interop`）一并部署的 `core.py audit-anchors`（附加 `2,020 B` 恢复截断阈值告警）；两类检查器均自动核验草案四节标题结构、头部元数据与第二节本地相对文件链接，其余章节若含链接需人工核对：
 
    ```powershell
+   # 完整模式（已安装 cae-axioms）
    <Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-axioms/scripts/cae_axioms.py" audit-anchors --file .cae/project_anchors.draft.md --repo-root .
+   # --runtime-only 精简模式（调用随 cae-history 部署的 L0 core.py，无需 cae-axioms）
+   <Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-history/scripts/core.py" audit-anchors --file .cae/project_anchors.draft.md --repo-root .
    ```
 
 5. **用户审定与时间戳更新**。仅在以下完整性条件均满足且获用户明确批准推进时间戳时，先将草案头部的 `last_reorganized_at` 更新至 `scan_until` 并再次通过第四步 `audit-anchors` 静态校验，向用户展示四节改动与检查退出码后，再原子替换正式 `.cae/project_anchors.md`（若任一完整性条件未满足，须保留原 `last_reorganized_at` 时间戳）：
-   - 满足第一步的 `sync` 无异常与 `status` 就绪条件（即本次 `sync` 无部分失败或异常计数，本机采集与检索索引两项布尔状态及云盘同步枚举状态均就绪，且 `status` 返回的 `warnings` 告警列表为空，未解除时保留原时间戳）。
+   - 满足第一步的 `sync` 无异常与 `status` 就绪条件（即本次 `sync` 无部分失败或异常计数，本机采集与检索索引两项布尔状态及云盘同步枚举状态均就绪，且 `status` 返回的 `warnings` 告警字段为空对象 `{}`，未解除时保留原时间戳）。
    - `since` 查询满足以下两类并列合法条件之一：（a）存在匹配会话时，每页均返回 `status: ok`，末页 `next_cursor` 为 `null`、`omitted_sessions` 为 `0`，且已回查核实被省略或截断的相关发言；（b）首页无匹配会话时，返回 `status` 与 `reason` 均为 `no_match` 且 `total_matched` 为 `0`。遇到 `index_missing`、`index_unreadable` 等错误时，即使游标为空且剩余会话数为 `0`，仍须保留原时间戳。
 
 ### 多设备离线包（`git bundle`）与双侧配置同步规程
 
 在多台研发设备之间同步本配置仓库与五客户端受管配置时，统一采用 Git 离线包传递提交历史（目标设备默认以 `--no-tags` 仅拉取 `refs/heads/main` 分支提交，确需同步发布标签须先经该设备用户批准），并在目标设备独立运行安装器部署。私人云盘仅可用于中转离线包文件与 `cae-history` 历史归档目录，严禁使用云盘直接同步配置仓库 `.git/` 目录以及任何客户端全局或项目级配置目录（`.gemini/`、`.codex/`、`.claude/`、`.dsh/`、`.config/opencode/`、`.opencode/`）。
 
-1. **主维护机导出并校验离线包**：默认仅导出公开主分支 `main`（或仅附加经 `git tag -l` 逐一核实确属公开版本的显式标签名，切勿盲目传入 `--tags`，以免将全部本地私有标签及其可达未公开提交一并打包），导出前须确认工作树洁净、`main` 分支与显式公开标签可达历史不含任何敏感信息，随后导出离线包并计算 SHA-256（安全散列算法第 2 代 256 位）摘要（Linux 与适用于 Linux 的 Windows 子系统，即 Windows Subsystem for Linux，简称 WSL，使用 `sha256sum` 计算），将预期摘要通过独立可信渠道传递给目标设备：
+1. **主维护机导出并校验离线包**：默认仅导出公开主分支 `refs/heads/main`（使用完整分支引用以消除同名本地标签歧义，或仅附加经 `git tag -l` 逐一核实确属公开版本的显式标签引用 `refs/tags/<标签名>`，切勿盲目传入 `--tags`，以免将全部本地私有标签及其可达未公开提交一并打包），导出前须确认工作树洁净、`refs/heads/main` 分支与显式公开标签可达历史不含任何敏感信息，随后导出离线包并计算 SHA-256（安全散列算法第 2 代 256 位）摘要（Linux 与适用于 Linux 的 Windows 子系统，即 Windows Subsystem for Linux，简称 WSL，使用 `sha256sum` 计算），将预期摘要通过独立可信渠道传递给目标设备：
 
    ```powershell
    $ErrorActionPreference = "Stop"
    $dirtyLines = @(git status --porcelain --untracked-files=all)
    if ($LASTEXITCODE -ne 0) { throw "Git 命令失败: $LASTEXITCODE" }
    if ($dirtyLines.Count -ne 0) { throw "工作树存在未提交修改或未跟踪文件，请先核查清理或提交后再导出离线包" }
-   git bundle create "<离线传递目录>\uguard-latest.bundle" main
+   git bundle create "<离线传递目录>\uguard-latest.bundle" refs/heads/main
    if ($LASTEXITCODE -ne 0) { throw "Git 命令失败: $LASTEXITCODE" }
    git bundle verify "<离线传递目录>\uguard-latest.bundle"
    if ($LASTEXITCODE -ne 0) { throw "Git 命令失败: $LASTEXITCODE" }
@@ -319,7 +322,7 @@ python3.14 -B -X utf8 "$scripts/r6_verify.py" --repo-root . --receipt-file "<回
    .\install.ps1 --full-scan
    ```
 
-3. **接入同一私人历史库**：部署检查通过后，按[私人历史库指南第二节](private-history.md#二首次接入与多设备校验)的 `init --expect-library-sha256` 步骤接入同一私人云盘历史库（或省略 `--dest` 仅启用纯本机历史检索），并按[第三节](private-history.md#三日常同步全量回填关键词检索与定时补扫)按需注册定时采集任务。
+3. **接入同一私人历史库**：部署检查通过后，按[私人历史库指南第二节](private-history.md#二首次接入与多设备校验)的 `init --dest "<私人云盘上级目录>" --device <设备名> --expect-library-sha256 "<主设备核实的摘要>"` 步骤接入同一私人云盘历史库；若目标设备首次初始化纯本机历史检索，须同时省略 `--dest` 与 `--expect-library-sha256`（当本机已有云盘配置时，后续运行 `init` 仅省略 `--dest` 会沿用既有同步目录）。需要定时补扫时，按[第三节](private-history.md#三日常同步全量回填关键词检索与定时补扫)按需注册定时采集任务。
 4. **隐私与审批边界**：按上述限定仅导出已核实的公开 `main` 分支（或附加经核实的显式公开版本标签，不传 `--tags`）时，离线包仅包含对应公开引用可达的版本库提交历史，不含本机凭据、`*.local.*` 私有覆盖文件或课题计算数据；在任何设备上写入全局配置目录、修改 `fleet_profile.json`、拉取远端标签或调整系统定时任务均须先获该设备用户明确批准。
 
 ### 上游客户端升级与配置仓库两级元更新规程及提示词模板

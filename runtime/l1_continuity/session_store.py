@@ -13,6 +13,7 @@ import math
 import os
 import re
 import stat
+import subprocess
 import sys
 import threading
 import weakref
@@ -755,10 +756,50 @@ def _extract_explicit_receipts(
     return merged or None
 
 
+def _git_head_commit_timestamp(base_cwd: Path) -> float | None:
+    """只在工作树内查询 HEAD。无提交或探测失败时不启用时间过滤。"""
+    try:
+        git_root = next((p for p in (base_cwd, *base_cwd.parents) if core.win_fs_path(p / ".git").exists()), None)
+        if git_root is None:
+            return None
+        git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        git_env["GIT_CEILING_DIRECTORIES"] = str(git_root.parent)
+        result = subprocess.run(
+            ["git", "-c", f"safe.directory={git_root.as_posix()}", "--no-optional-locks", "log", "-1", "--format=%ct", "HEAD"],
+            cwd=base_cwd, env=git_env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=1.5, check=True,
+        )
+        return float(int(result.stdout.strip()))
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return None
+
+
+def _session_start_timestamp(state: dict[str, Any]) -> float | None:
+    value = state.get("session_started_at")
+    if type(value) in (int, float) and 0 < value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
+def _receipt_timestamp(data: dict[str, Any], mtime: float) -> float:
+    for key in ("timestamp", "finished_at_utc", "started_at_utc"):
+        raw = data.get(key)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                ts = datetime.datetime.fromisoformat(raw.strip()).timestamp()
+                return mtime if 0.0 <= mtime - ts < 1.0 else ts
+            except (ValueError, OverflowError, OSError):
+                continue
+    return mtime
+
+
 def load_recent_receipt_objects(
     cwd: Path, explicit_receipts: list[dict[str, Any]] | None = None, *, max_items: int = 8,
+    min_timestamp: float | None = None, session_started_at: float | None = None,
+    exclude_alert_keys: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """从显式回执列表及本地状态目录收集近期结构化回执与孤儿流日志条目。"""
+    """显式回执优先且不受时间过滤，合并后仍按 max_items 计限，孤儿流日志单独计限。"""
     results: list[dict[str, Any]] = []
     seen_idx_by_id: dict[str, int] = {}
 
@@ -779,6 +820,12 @@ def load_recent_receipt_objects(
                 results[prev_idx] = _merge_same_id_receipts(results[prev_idx], norm)
 
     base_cwd = core.strip_win_extended_drive(cwd).expanduser().absolute()
+
+    def _stale(ts: float) -> bool:
+        if session_started_at is not None and ts >= session_started_at:
+            return False
+        return min_timestamp is not None and ts < min_timestamp
+
     json_files: list[Path] = []
     stream_map: dict[str, tuple[str, Path]] = {}
     seen_paths: set[str] = set()
@@ -846,6 +893,8 @@ def load_recent_receipt_objects(
             continue
         valid_json_bases.add(base_key)
         cur_local, cur_mt = (fp.parent == local_rdir), _safe_mtime_path(fp)
+        if min_timestamp is not None and _stale(_receipt_timestamp(data, cur_mt)):
+            continue
         norm = _normalize_receipt_dict(data, default_id=stem_clean, from_disk=True, is_local=cur_local)
         rid_key = _dedup_key(norm)
         cur_tier = (2 if _receipt_alert_badges(norm) else 1) if _is_terminal_receipt(norm) else 0
@@ -864,10 +913,17 @@ def load_recent_receipt_objects(
                 eff_tier, eff_local, eff_mt, eff_stem = prev_tier, (prev_local or cur_local), max(prev_mt, cur_mt), prev_stem
             disk_entries[prev_d_idx] = (eff_tier, eff_local, eff_mt, eff_stem, merged_norm)
 
-    def _disk_sort_key(kv: tuple[int, bool, float, str, dict[str, Any]]) -> tuple[bool, bool, float, bool, str]:
-        d_tier, d_local, d_mt, d_stem, _norm = kv
+    def _disk_sort_key(kv: tuple[int, bool, float, str, dict[str, Any]]) -> tuple[bool, bool, bool, float, bool, str]:
+        d_tier, d_local, d_mt, d_stem, data = kv
         has_alert = d_tier == 2
-        return (has_alert, d_local if has_alert else False, d_mt, d_local, d_stem)
+        unseen = has_alert
+        if has_alert and exclude_alert_keys:
+            badges = _receipt_alert_badges(data)
+            summary = _clean_receipt_summary(data)
+            unseen = _alert_item_key(data, badges, summary) not in exclude_alert_keys and any(
+                _alert_item_key(data, [badge], summary) not in exclude_alert_keys for badge in badges
+            )
+        return (unseen, has_alert, d_local if has_alert else False, d_mt, d_local, d_stem)
 
     for _tier, _local, _mt, _stem, norm in sorted(disk_entries, key=_disk_sort_key, reverse=True):
         rid_key = _dedup_key(norm)
@@ -881,12 +937,13 @@ def load_recent_receipt_objects(
 
     orphan_lines: list[tuple[float, str, str]] = []
     for base_key, (base_raw, sfp) in stream_map.items():
-        if base_key in valid_json_bases:
+        mtime = _safe_mtime_path(sfp)
+        if base_key in valid_json_bases or _stale(mtime):
             continue
         m_stem = _RECEIPT_STEM_RE.match(base_raw)
         target, rid = (m_stem.group(1), m_stem.group(2)) if m_stem else ("subagent", base_raw)
         reason = "回执超限或损坏，回退流日志" if base_key in invalid_json_bases else "中断无终态回执"
-        orphan_lines.append((_safe_mtime_path(sfp), base_key, f"- [{target}] {rid} ({reason}): 流日志 {sfp.name}"))
+        orphan_lines.append((mtime, base_key, f"- [{target}] {rid} ({reason}): 流日志 {sfp.name}"))
     orphan_lines.sort(key=lambda kv: (kv[0], kv[1]), reverse=True)
     return results[:max_items], [ln for _mt, _base_key, ln in orphan_lines[:max_items]]
 
@@ -1181,6 +1238,8 @@ def _load_phase_anchor_state_with_status(state_dir: Path, sid: str) -> tuple[dic
         val = saved.get(field, initial)
         cleaned_saved[field] = initial if (initial is not None and type(val) is not type(initial)) else val
     cleaned_saved["session_id"] = sid
+    if (started := _session_start_timestamp(saved)) is not None:
+        cleaned_saved["session_started_at"] = started
     cleaned_saved["alerted_receipt_keys"] = _normalize_alerted_keys(saved.get("alerted_receipt_keys"))
     cleaned_saved["committed_uw_sha256"] = saved["committed_uw_sha256"] if "committed_uw_sha256" in saved else ""
     cursor = saved.get("cursor")
@@ -1224,6 +1283,8 @@ def save_phase_anchor_state(state_dir: Path, sid: str, state: dict[str, Any]) ->
                 **({"committed_uw_sha256": committed_sha} if committed_sha else {}),
                 "cursor": state.get("cursor"),
             }
+            if (started := _session_start_timestamp(state)) is not None:
+                payload_state["session_started_at"] = started
 
             def encode(data: dict[str, Any]) -> bytes:
                 return core.sanitize_surrogates(json.dumps(data, ensure_ascii=False, separators=(",", ":"))).encode("utf-8")

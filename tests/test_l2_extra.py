@@ -308,11 +308,11 @@ class TestL2ExtraRegressions(unittest.TestCase):
                 _write(repo / "pre.secret", b"case_v2_edit\n")
                 with mock.patch.object(peer_worktree.os, "name", "nt"), mock.patch("os.path.normcase", ntpath.normcase), mock.patch.object(peer_worktree, "_same_nt_file", return_value=True): self.assertEqual(peer_worktree._find_modified_ignored_files(repo, ig_b0 or {}, frozenset({"Pre.Secret"})), ["Pre.Secret"])
                 with self.assertRaises(AssertionError): subprocess.run([r"C:\Program Files\OpenAI\codex.exe", "--version"])
-            pdir, old_base = root / "prune_rcpts", time.time() - 7200
+            pdir, old_base = root / "prune_rcpts", time.time() - 7200; [os.utime(_write(pdir / f"20261101_000000_codex_{s}", "{}"), (old_base - 7 * 86400,) * 2) for s in ("12345678.json", "12345678.md", "87654321.md")]
             for idx in range(128): [os.utime(_write(pdir / f"20261201_000{idx:03d}_codex_{idx:08x}{ext}", "{}"), (old_base + idx,) * 2) for ext in (".json", ".md")]
             for idx in range(30): os.utime(_write(pdir / f"20261202_000{idx:03d}_codex_{idx:08x}.md", "orphan"), (old_base + 500 + idx,) * 2)
             peer_worktree._prune_receipt_dir(pdir)
-            self.assertEqual((len(list(pdir.glob("20261201_*.json"))), len(list(pdir.glob("20261202_*.md"))) <= 16), (128, True))
+            self.assertEqual((len(list(pdir.glob("20261201_*.json"))), len(list(pdir.glob("20261202_*.md"))) <= 16), (128, True)); self.assertFalse(list(pdir.glob("20261101_*")))
         with tempfile.TemporaryDirectory(prefix="l2x-opt-sb-") as opt_tmp:
             spy_orig, spy_popen = mock.MagicMock(), mock.MagicMock()
             ns_opt: dict[str, object] = {"__file__": __file__, "__name__": "_opt_l2x"}

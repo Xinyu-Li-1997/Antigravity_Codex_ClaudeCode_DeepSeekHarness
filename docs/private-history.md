@@ -6,7 +6,7 @@
 
 `status`、`sync` 和 `reindex` 分别报告本机采集、索引和云盘同步状态。`on-stop` 实际执行同步时也报告这三项指标。未配置、已停用或锁忙时，钩子可能跳过采集，不返回三项指标。各字段的判定条件见[同步完成条件](#同步完成条件)。
 
-- `--exclude` 命中的会话清除 `pending/` 暂存，不保留对话正文。`state/excluded_seen.json` 仅记录有效期为 7 天的文件统计信息（`path_sha256`、`size`、`mtime_ns`、`expires_at`）。正常排除不视为采集失败。
+- `--exclude` 命中的会话清理 `pending/` 暂存（若 `on-stop` 遇 `lock_busy` 文件锁繁忙则延后至下一轮锁空闲时清理），不归档对话正文，仅在本机 `state/excluded_seen.json` 记录有效期为 7 天的排除状态文件统计元数据（`path_sha256`、`size`、`mtime_ns`、`expires_at`）。正常排除不视为采集失败。
 - 对超大或损坏的源日志，采集器按路径摘要、大小和修改时间记录负向缓存。记录未满 7 天且文件状态未变时，增量采集跳过重复解析。文件状态变化后可立即重试，无须固定暂停重试 24 小时。全量回填 `backfill` 忽略负向缓存。
 
 | 存储位置 | 目录内容与用途 |
@@ -19,7 +19,7 @@
 
 ## 二、首次接入与多设备校验
 
-下文以 `python3.14 -B -X utf8 cae_history.py` 表示任一已配置客户端 `skills/cae-history/scripts/` 下的脚本入口。`--dest` 指向私人云盘**上级目录**（程序在其下自动维护单层 `科研工作历史/`）；省略 `--dest` 时可单独启用纯本机历史归档与全文检索。在 WSL 虚拟盘内首次执行全量回填前，请先核对[空间检查与宿主卷](#空间检查与宿主卷)。
+下文以 `python3.14 -B -X utf8 cae_history.py` 表示任一已配置客户端 `skills/cae-history/scripts/` 下的脚本入口。`--dest` 指向私人云盘**上级目录**（程序在其下自动维护单层 `科研工作历史/`）；首次初始化同时省略 `--dest` 与 `--expect-library-sha256` 时可单独启用纯本机历史归档与全文检索（若本机 `config.json` 此前已配置云盘目录，后续运行 `init` 仅省略 `--dest` 会沿用既有同步目录）。在 WSL 虚拟盘内首次执行全量回填前，请先核对[空间检查与宿主卷](#空间检查与宿主卷)。
 
 ```powershell
 python3.14 -B -X utf8 cae_history.py init --dest "<私人云盘上级目录>" --device desktop --project "cfd=<课题目录>" --dry-run
@@ -66,16 +66,16 @@ python3.14 -B -X utf8 cae_history.py disable
 | 子命令 | 功能与适用范围 |
 | --- | --- |
 | `sync` | 增量采集新增会话原件、补建 `dirty_doc_ids` 中的待更新索引、核对云盘清单并补发读回回执。 |
-| `backfill` | 全量重扫描现存会话原件，核对归档文件并重建本机全文检索索引。 |
-| `reindex` | 依据已归档正文与设备清单重建本机全文索引并推进 `index_gen` 批次序号，不改写云盘回执。 |
+| `backfill` | 忽略负向缓存全量重扫描现存会话原件，核对归档文件并按需补齐本机增量全文检索索引。 |
+| `reindex` | 依据已归档正文与设备清单强制重建本机全文索引并推进 `index_gen` 批次序号，不改写云盘回执；已配置云盘同步但云盘离线时返回 `offline`，不执行空库重建。 |
 | `import-legacy` | 只读读取早期归档目录并将有效记录导入当前历史库。 |
 | `disable` | 暂停自动与手动采集并保留既有归档数据（不自动移除系统定时任务）。 |
 
 ### 会话归属、附件与回执
 
-Antigravity、Codex 与 Claude Code 在主会话结束时经钩子异步触发 `on-stop`，即时采集当前会话并递增 `capture_gen`，随后立即对本机 `index/history.db` 执行单文档写入更新；若遇 `SQLITE_BUSY` 写锁竞争，会将该文档标识记入 `watermarks.json` 的 `dirty_doc_ids` 队列并如实报告 `local_index_ok: false`，待后续 `on-stop`、`sync` 或 `reindex` 补建索引并清空队列后恢复为 `true`。DSH 与 OpenCode 通过手动或定时任务运行 `sync` 执行增量采集。Codex 与 DSH 的 `.jsonl.zst` 压缩日志均通过标准库 `compression.zstd` 有界流式解压；Codex 同一会话标识的重新执行分片按时间顺序去重合并，自动剥离 `<skill>` 注入文本并提取结构化问答记录。
+Antigravity、Codex 与 Claude Code 在主会话结束时经钩子异步触发 `on-stop`，即时采集当前会话并在文档实际新增或更新时递增 `capture_gen`（相同文档重复提交不会重复递增 `capture_gen`），随后立即对本机 `index/history.db` 执行单文档写入更新；若遇 `SQLITE_BUSY` 写锁竞争，会将该文档标识记入 `watermarks.json` 的 `dirty_doc_ids` 队列并如实报告 `local_index_ok: false`，待后续 `on-stop`、`sync` 或 `reindex` 补建索引并清空队列后恢复为 `true`；若 `on-stop` 启动时遇到 `history.lock` 文件锁繁忙（返回 `reason: "lock_busy"`），则跳过本轮采集并保留 `pending/` 中既有的待交付暂存项留待下一轮 `on-stop` 或 `sync` 合并交付与清理（命中排除规则的会话仍即时登记排除状态）。DSH 与 OpenCode 通过手动或定时任务运行 `sync` 执行增量采集。Codex 与 DSH 的 `.jsonl.zst` 压缩日志均通过标准库 `compression.zstd` 有界流式解压；Codex 同一会话标识的重新执行分片按时间顺序去重合并，自动剥离 `<skill>` 注入文本并提取结构化问答记录。
 
-- **工作目录映射与排除清理**：本机 `redactions/stop-cwds.json` 记录会话标识与工作目录的对应关系（上限 `8,192` 条，含本机真实路径，严禁对外公开）。命中 `--exclude` 规则的会话立即清除 `pending/` 暂存且不留存对话正文，仅更新 `excluded_seen.json` 文件统计元数据。
+- **工作目录映射与排除清理**：本机 `redactions/stop-cwds.json` 记录会话标识与工作目录的对应关系（上限 `8,192` 条，含本机真实路径，严禁对外公开）。命中 `--exclude` 规则的会话在取得状态锁后清理 `pending/` 暂存（若遇 `lock_busy` 则先行登记排除映射并延后至下一轮锁空闲时清理），不归档对话正文，仅在本机 `state/excluded_seen.json` 记录排除状态文件统计元数据。
 - **对话正文与规划附件**。同一轮次重复提交的相同用户输入在配对前去重。Antigravity 会话目录 `brain/<会话目录>/` 下的 `implementation_plan.md`、`task.md` 与 `walkthrough.md` 作为交接附件归档。Antigravity（AGY）2.0 Swarm 的 `.system_generated/swarm/board.jsonl` 看板和同目录 `plan.json` 先解码，再过滤隐藏事件和工具结果。若事件的工作目录或工具路径命中排除规则，则舍弃该附件，否则逐字段脱敏。Codex 仅采集配置目录中 `plans/*.md` 直接匹配的文件，清理并脱敏后归档，不递归采集子目录。
 - **跨端与子任务回执**。增量同步优先扫描课题对应的工作区外本机状态目录，兼容课题内 `.agents/subagent_receipts/` 与 `state/receipts/`。Windows 默认根目录为 `%LOCALAPPDATA%\cae-harness\receipts`，Linux 与 WSL 默认为 `~/.local/state/cae-harness/receipts`，下级目录按规范化工作路径的摘要区分。可通过 `UGUARD_RECEIPT_STATE_DIR` 指定根目录。单次调用另设的 `--receipt-dir` 不会自动加入历史扫描范围。
 - 同步跳过 `.running.json`，同名回执优先读取 `.final.json`，再尝试普通 `.json`。按[退出码约定](../template/skills/cae-interop/SKILL.md#退出码约定事件流统计与越界回滚)分别记录退出码、峰值输入 Token、运行期压缩标记与审查结果。
@@ -98,11 +98,11 @@ Codex 的 `thread_history_1.sqlite` 默认通过只读快照读取。数据库�
 | `local_index_ok`（全文索引） | `state/watermarks.json` 有效，`index_gen >= capture_gen` 且 `dirty_doc_ids` 为空。实际同步与 `status` 还检查索引健康状况。 | 有未完成的索引发布、残留 `-journal`、`-wal` 或 `-shm` 旁文件、索引不可读或结构版本不符时为 `false`。`capture_gen > 0` 而索引缺失时也为 `false`。预演仅检查批次和队列。 |
 | `cloud_sync_status`（云盘同步） | 未配置时为 `unconfigured`。已配置且在线，无云盘错误、待交付或待回读项时为 `ok`。`status` 还核对其他设备的批次进度。 | 云盘清单或校验错误优先记为 `error`。否则，离线、仍需交付或回读、检测到远端批次尚未同步时记为 `pending`。 |
 
-同步结果中的 `archive.confirmed` 表示归档确认状态。读回回执另见 `readback`。遇到索引锁竞争时，检查 `dirty_doc_ids`，在后续 `sync` 或 `reindex` 后复核索引状态。
+同步结果中的 `archive.confirmed` 表示归档确认状态，读回回执另见 `readback`。相同文档重复提交不会重复递增 `capture_gen`；`on-stop` 遇到文件锁繁忙（`lock_busy`）跳过采集时保留 `pending/` 暂存包待下一轮 `on-stop` 或 `sync` 合并清理。遇到索引锁竞争时，检查 `dirty_doc_ids`，在后续 `sync` 或 `reindex` 后复核索引状态。
 
 ### 索引事务与中断恢复
 
-写入操作由 `history.lock` 串行保护；只读查询以 `mode=ro&immutable=1` 与 `PRAGMA query_only = ON` 打开连接，不申请写锁也不生成旁文件。正式索引库采用 SQLite `DELETE` 回滚日志与 `synchronous=FULL`，在单次数据库事务内同步更新文档表、元数据表、FTS5 倒排索引及批次序号。单份来源清单读写上限为 `64 MiB`，本机状态文件替换前均校验字节上限与文件身份；全量重建先在 `.reindex-staging` 临时目录完成校验后再原子替换正式索引库，临时目录均携带 `owner.json` 归属记录。
+写入操作由 `history.lock` 串行保护；只读查询以 `mode=ro&immutable=1` 与 `PRAGMA query_only = ON` 打开连接，不申请写锁也不生成旁文件。正式索引库采用 SQLite `DELETE` 回滚日志与 `synchronous=FULL`，先在单次 SQLite 数据库事务内原子提交文档表、元数据表与 FTS5 倒排索引，再更新 `state/watermarks.json` 中的 `index_gen` 批次序号（若批次状态文件写入异常，则保留 `dirty_doc_ids` 待更新队列供后续幂等重试）。单份来源清单读写上限为 `64 MiB`，本机状态文件替换前均校验字节上限与文件身份；全量重建先在 `.reindex-staging` 临时目录完成校验后再原子替换正式索引库，临时目录均携带 `owner.json` 归属记录。
 
 ### 空间检查与宿主卷
 
@@ -120,7 +120,7 @@ export UGUARD_HISTORY_HOST_MOUNT=/mnt/e
 
 `schedule` 只管理宿主机默认状态目录。所有显式传入的 `--state-dir` 以及已设置的 `CAE_HISTORY_HOME`、`UGUARD_HISTORY_STATE_DIR` 都须非空且指向该目录，否则返回退出码 `2`。隔离目录中的手动同步可继续使用自定义路径。
 
-Windows 采用 UTF-16（16-bit Unicode Transformation Format，16 位统一码转换格式）编码的标准 Task Scheduler 任务定义文件注册计划任务，该文件为可扩展标记语言（Extensible Markup Language，简称 XML）格式，注册命令为 `schtasks /Create /XML <xml_path> /TN <name> /F`；Linux 与 WSL 采用 `systemd --user` 用户级定时器。安装或修改前先运行 `schedule status` 与 `--dry-run` 预演：
+Windows 采用 UTF-16（16-bit Unicode Transformation Format，16 位统一码转换格式）编码的标准 Task Scheduler 任务定义文件（可扩展标记语言，Extensible Markup Language，简称 XML）注册计划任务：首次创建调用 `schtasks /Create /XML <xml_path> /TN <name>`（不带 `/F`，防止误覆盖非受管同名任务），仅在核实既有同名任务确属受管历史补扫任务并执行替换更新时附加 `/F`；Linux 与 WSL 采用 `systemd --user` 用户级定时器。安装或修改前先运行 `schedule status` 与 `--dry-run` 预演：
 
 ```powershell
 python3.14 -B -X utf8 cae_history.py schedule install --interval-minutes 300 --dry-run

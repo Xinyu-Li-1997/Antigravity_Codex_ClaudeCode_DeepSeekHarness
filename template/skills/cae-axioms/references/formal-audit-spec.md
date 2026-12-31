@@ -21,7 +21,7 @@
      - `#eval`、`#check`、`#print`、`#reduce`：`FORBIDDEN_COMMAND_EVAL`；
      - `macro`、`macro_rules`、`syntax`、`notation`、`infix`、`prefix`、`postfix`、`elab`：`FORBIDDEN_COMMAND_MACRO`；
      - `run_cmd`、`run_tac`、`by_elab`：`FORBIDDEN_METAPROGRAMMING`；
-     - 顶层或项级嵌套 `(set_option ... in ...)`：`FORBIDDEN_TERM_SET_OPTION`；
+     - 命令级 `set_option` 或项级嵌套 `(set_option ... in ...)`：`FORBIDDEN_TERM_SET_OPTION`；
      - `@[...]` 编译器属性修饰（如 `@[implemented_by]`、`@[extern]`）或 `unsafe`、`partial`：`FORBIDDEN_DECL_ATTRIBUTE`；
      - 自定义 `inductive` 或 `class`：`FORBIDDEN_CUSTOM_INDUCTIVE`；
      - `axiom`、`opaque` 或超出三大标准经典公理（`propext`、`Classical.choice`、`Quot.sound`）之外的公理依赖（含 `sorryAx`）：`FORBIDDEN_EXTRA_AXIOM`。
@@ -52,7 +52,7 @@
 
 新增常量的名称、类型或定义体显式引用编译器信任公理 `Lean.ofReduceBool` 或 `Lean.trustCompiler` 时，核验器返回 `FORBIDDEN_EXTRA_AXIOM`。对每个新增常量，`Lean.collectAxioms` 求出的传递公理闭包还必须是 `{propext, Classical.choice, Quot.sound}` 的子集。
 
-编译通过后，`KernelMetaAudit` 在 `trustLevel = 0` 纯净初始环境上调用 `Lean.Kernel.Environment.replay` 重放全部新增常量并核查经典公理闭包（`I5`），随后固定 `Ctx` 宇宙参数独立构造期望定理签名 `<ExpectedType>`，对 `Claim` 命名空间内每个**已声明**的标准槽位向内核提交包装声明 `__audit_<slot> : <ExpectedType> := @Claim.<slot>`（`I6`）。任何已声明槽位签名不匹配均拒绝通过（缺少关系双向非退化返 `INVALID_SLOT_ND_RELATION`，缺少载体二元非退化返 `INVALID_SLOT_ND_CARRIER`，其余签名不符返 `INVALID_SLOT_SIGNATURE`）：
+编译通过后，`KernelMetaAudit` 在 `trustLevel = 0` 纯净初始环境上调用 `Lean.Kernel.Environment.replay` 重放全部新增常量并核查经典公理闭包（`I5`），随后固定 `Ctx` 宇宙参数独立构造期望定理签名 `<ExpectedType>`，对 `Claim` 命名空间内每个**已声明**的标准槽位向内核提交包装声明 `__audit_<slot> : <ExpectedType> := @Claim.<slot>`（`I6`）。任何已声明槽位签名不匹配均拒绝通过：签名失配诊断将存在性见证体的显式顶层 `And` 合取展平后先核对尾部命题槽位，再依次检查前缀中的关系双向非退化与载体二元非退化子句，缺少关系双向非退化返回 `INVALID_SLOT_ND_RELATION`，缺少载体二元非退化返回 `INVALID_SLOT_ND_CARRIER`，其余签名不符返回 `INVALID_SLOT_SIGNATURE`；对 `delta_t1_i` 逐项删除见证而言，单子句或两子句补充前提在漏写载体二元非退化时返回 `INVALID_SLOT_ND_CARRIER`，三子句及以上则因顶层合取展平后的尾部项与单槽位剩余合取 `Δ_{-i}(c)` 结构不同而返回 `INVALID_SLOT_SIGNATURE`。此外，`delta_t3` 与 `delta_nec` 须分别结合已通过的 `cond_proof`（并在齐备 `T0`、`delta_t1_1..m`、`delta_t2` 的前提下）共同确立严格充分（`STRICT_SUFFICIENT`，对应夹具准则 `T1_STRICT_DELTA`）或前提下充要等价（`EQUIVALENT_MOD_GAMMA`，对应夹具准则 `T1_EQUIV_DELTA`）：
 
 | 标准槽位名 | 核验器独立构造的期望类型 | 逻辑含义 |
 | --- | --- | --- |
@@ -64,16 +64,16 @@
 | `Claim.model_neg` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ ¬ phi c` | 满足 `ND(c)`、`Gamma` 与 `¬ phi` 的反例模型 |
 | `Claim.delta` | `Ctx → Prop`（须为 `def` 定义） | 候选补充前提 $\Delta(c) = \delta_1(c) \land \dots \land \delta_m(c)$ |
 | `Claim.cond_proof` | `∀ (c : Ctx), Gamma c → Claim.delta c → phi c` | 加入补充前提后目标命题成立 |
-| `Claim.delta_nec` | `∀ (c : Ctx), Gamma c → phi c → Claim.delta c` | 在 `Gamma` 下由目标命题反推补充前提 |
-| `Claim.delta_t1_i` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ Δ_{-i}(c) ∧ ¬ phi c`（$m=1$ 时无 $\Delta_{-1}$） | 删去第 $i$ 个补充子句后目标不成立（逐项极小性 $T_1$） |
+| `Claim.delta_nec` | `∀ (c : Ctx), Gamma c → phi c → Claim.delta c` | 在 `Gamma` 下由目标命题反推补充前提（结合已通过的 `cond_proof` 共同确立充要等价） |
+| `Claim.delta_t1_i` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ Δ_{-i}(c) ∧ ¬ phi c`（当 $m = 1$ 时无 $\Delta_{-1}$ 项） | 删去第 $i$ 个补充子句后目标不成立（逐项极小性 $T_1$） |
 | `Claim.delta_t2` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ Claim.delta c` | 补充前提与原前提联合非退化可满足（联合相容性 $T_2$） |
-| `Claim.delta_t3` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ phi c ∧ ¬ Claim.delta c` | 目标命题在 `Gamma` 下不能反推补充前提（配合 `cond_proof` 确立严格充分性 $T_3$） |
+| `Claim.delta_t3` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ phi c ∧ ¬ Claim.delta c` | 目标命题在 `Gamma` 下不能反推补充前提（结合已通过的 `cond_proof` 共同确立严格充分性 $T_3$） |
 
 ## 四、命题诊断状态（`claim_status`）与补充前提评估状态（`delta_status`）（`I7`, `I10`, `I11`）
 
 ### 1. 逻辑导出关系与 `T0` 有界展开语法预检（`I10`）
 
-- **模型导出关系（对应回执 `derived_closure` 精确布尔定义）**：正向模型闭包 $M^+ := \text{model\_pos} \lor (\text{cond\_proof} \land \text{delta\_t2})$；反例模型闭包 $M^- := \text{model\_neg} \lor (\exists i,\ \text{delta\_t1\_}i)$；非退化相容闭包 $L := \text{consistent} \lor M^+ \lor M^- \lor \text{delta\_t2} \lor \text{delta\_t3}$（注：`delta_t3` 的期望签名在一阶逻辑上蕴涵存在满足 $\text{ND}(c) \land \text{Gamma}(c) \land \text{phi}(c)$ 的模型，已在 `0a` 矛盾警报与相容闭包 $L$ 中直接计入，但未单独计入 $M^+$ 布尔位；仅提交 `delta_t3` 而无 `model_pos` 或 `cond_proof ∧ delta_t2` 时若需判定 `INDEPENDENT` 或 `NOT_REFUTED`，须一并显式声明 `model_pos`）。
+- **模型导出关系（对应回执 `derived_closure` 精确布尔定义）**：正向模型闭包定义为 $M^+ := \mathrm{model} _ {\mathrm{pos}} \lor (\mathrm{cond} _ {\mathrm{proof}} \land \mathrm{delta} _ {\mathrm{t2}})$；反例模型闭包定义为 $M^- := \mathrm{model} _ {\mathrm{neg}} \lor (\exists i \thinspace \mathrm{delta} _ {\mathrm{t1}, i})$；非退化相容闭包定义为 $L := \mathrm{consistent} \lor M^+ \lor M^- \lor \mathrm{delta} _ {\mathrm{t2}} \lor \mathrm{delta} _ {\mathrm{t3}}$（注：`delta_t3` 的期望签名在一阶逻辑上蕴涵存在满足 $\mathrm{ND}(c) \land \mathrm{Gamma}(c) \land \mathrm{phi}(c)$ 的模型，已在 `0a` 矛盾警报与相容闭包 $L$ 中直接计入，但未单独计入 $M^+$ 布尔位；仅提交 `delta_t3` 而无 `model_pos` 或 `cond_proof ∧ delta_t2` 时若需判定 `INDEPENDENT` 或 `NOT_REFUTED`，须一并显式声明 `model_pos`）。
 - **`T0` 语法预检（`I10`）**。核验器检查 `Claim.delta` 引用的辅助定义，包括定义类型与定义体的传递依赖，最多检查 512 个不同的辅助定义。展开最多 64 轮，表达式节点数上限为 10,000。检查和展开期间均不得直接或间接引用 `Gamma`、`Γ` 或目标命题。展开终点仅允许 `Init` 常量、`Ctx`、构造子 `Ctx.mk`、消去器 `Ctx.rec`、`Ctx.casesOn`、`Ctx.recOn` 和 `Ctx` 字段投影。原定义与展开式均不得与恒假谓词 `fun _ => False` 定义等价。
 - **合取拆分与逐项见证**。核验器将展开后的 `Claim.delta` 应用于局部变量 `c`，在每个节点用 `whnf` 求弱头范式。若结果为 `And`，按左、右子树的顺序递归拆分，否则保留该子句。拆分共享初始值为 512 的预算，耗尽时报告 `DELTA_EXPANSION_BOUND_EXCEEDED`。因此辅助定义中的合取仍按拆分后的 $m$ 项编号，不能用删除整组的单个反例替代 $m$ 个逐项见证。
 
@@ -84,7 +84,7 @@
 | 优先级 | `claim_status` | 判定条件 |
 | --- | --- | --- |
 | `0a` | `KERNEL_ALARM` | 出现任一逻辑冲突组合：① `I ∧ any_exist`；② `(P ∧ N) ∧ any_exist`；③ `P ∧ (M- ∨ any_T1)`；④ `N ∧ (M+ ∨ T3 ∨ (cond_proof ∧ T2))`；⑤ `delta_nec ∧ T3` |
-| `0b` | `LOCK_BROKEN` | 语法白名单、`Ctx` 字段类型限制、经典公理闭包、槽位签名、内核重放、Lean 版本非 `4.36.0` 或工作区外五文件锁定摘要任一未通过 |
+| `0b` | `LOCK_BROKEN` | 语法白名单、`Ctx` 字段类型限制、经典公理闭包、槽位签名、内核重放、Lean 版本非 `4.36.0` 或工作区外五文件锁定摘要（含未建锁时传入 `--require-lock` 返回 `MISSING_PROJECT_LOCK`）任一未通过 |
 | `1` | `PREMISES_INCONSISTENT` | `I` 成立，或 `P ∧ N` 同时成立（且无任何存在性模型见证），先行拦截矛盾前提 |
 | `2a` | `PROVED` 或 `REFUTED` | `P ∧ L` 成立判 `PROVED`；`N ∧ L` 成立判 `REFUTED`（其中 $L$ 表示具备满足 `ND(c) ∧ Gamma(c)` 的非退化前提相容模型） |
 | `2b` | `PROVED_RELATIVE` 或 `REFUTED_RELATIVE` | `P`（判 `PROVED_RELATIVE`）或 `N`（判 `REFUTED_RELATIVE`）成立但无显式模型 `L`，且课题处于 `LOCKED_VERIFIED` 并显式声明 `assume_consistent: true` |

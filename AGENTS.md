@@ -15,7 +15,7 @@
 
 ## 五客户端分发速查
 
-完整模式安装 `cae-interop`、`cae-history`、`cae-axioms`、`cae-numerical`、`cae-writing`，`--runtime-only` 仅装前 2 项。全局规则 `<= 2,560` B，本文件 `<= 3,584` B，无自定义命令。除 `CHANGELOG.md` 外，受管源码单文件 `<= 120 KiB`。
+完整模式安装 `cae-interop`、`cae-history`、`cae-axioms`、`cae-numerical`、`cae-writing`，`--runtime-only` 仅装前 2 项。全局规则 `<= 2,560` B，本文件 `<= 3,584` B，无 `commands/*.md`。除 `CHANGELOG.md` 外，受管源码单文件 `<= 120 KiB`。
 
 | 客户端 | 目标目录 | 分发载体 |
 | --- | --- | --- |

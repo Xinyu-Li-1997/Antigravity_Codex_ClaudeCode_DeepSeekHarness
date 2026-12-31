@@ -107,7 +107,7 @@ function Quote-WindowsArg {
 $exePath = $null
 $launcherArgs = @()
 
-# 1. 优先探测用户态独立 uv Python 3.14（先按补丁号降序，同补丁号下正式版高于 rc/beta/alpha 预发布版）与常见官方安装位置
+# 1. 优先探测用户态独立 uv Python 3.14（先按补丁号降序，同补丁号下正式版高于 rc、beta、alpha 预发布版）与常见官方安装位置
 $directCandidates = @()
 if ($env:APPDATA) {
     $uvRoot = Join-Path $env:APPDATA "uv\python"
@@ -131,7 +131,7 @@ foreach ($cand in $directCandidates) {
     }
 }
 
-# 2. 检查 PATH 中的 python3.14.exe / python.exe（跳过 WindowsApps 商店存根与当前工作目录 CWD 防二进制劫持）
+# 2. 检查 PATH 中的 python3.14.exe 与 python.exe（跳过 WindowsApps 商店存根与当前工作目录 CWD 防二进制劫持）
 $cwdNorm = ([System.IO.Path]::GetFullPath((Get-Location).ProviderPath)).TrimEnd('\', '/').ToLowerInvariant()
 if (-not $exePath) {
     foreach ($name in @("python3.14.exe", "python.exe")) {

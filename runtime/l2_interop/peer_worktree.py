@@ -1532,20 +1532,15 @@ def _prune_receipt_dir(rdir: Path, *, shared: bool = False) -> None:
                 if discard(stem, path):
                     total -= size
 
-        complete_stems = [
+        complete_stems = {
             stem for stem, items in groups.items() if any(sfx in (".json", ".final.json") for _, sfx, _ in items)
-        ]
-        orphan_md_stems = [stem for stem in groups if stem not in set(complete_stems)]
-        ordered_complete = sorted(complete_stems, key=lambda stem: (max(t for t, _, _ in groups[stem]), stem))
-        for stem in ordered_complete[:-128]:
-            if all(t < now - 3600 for t, _, _ in groups[stem]):
-                for _, _, path in groups[stem]:
-                    discard(stem, path)
-        ordered_orphans = sorted(orphan_md_stems, key=lambda stem: (max(t for t, _, _ in groups[stem]), stem))
-        for stem in ordered_orphans[:-16]:
-            if all(t < now - 3600 for t, _, _ in groups[stem]):
-                for _, _, path in groups[stem]:
-                    discard(stem, path)
+        }
+        for stems, limit in ((complete_stems, 128), (groups.keys() - complete_stems, 16)):
+            ordered = sorted((max(t for t, _, _ in groups[stem]), stem) for stem in stems)
+            for index, (latest, stem) in enumerate(ordered):
+                if latest < now - 3600 and (index < len(ordered) - limit or latest < now - 7 * 86400):
+                    for _, _, path in groups[stem]:
+                        discard(stem, path)
 
 
 _DETACHED_VERIFY_STREAMS: deque[Any] = deque(maxlen=32)

@@ -14,8 +14,8 @@ description: >-
 
 `status`、`sync` 和 `reindex` 分别报告以下三项状态。`on-stop` 实际执行同步时也返回这些指标。未配置、已停用或锁忙时可能跳过采集，不返回三项指标。
 
-- `local_capture_ok` 表示本机采集状态。`status` 检查待交付目录，`sync` 还检查存储中止、空间不足和文档不可读等错误。正常排除不视为采集失败。命中 `--exclude` 时清除 `pending/` 暂存，不保留正文，仅在 `state/excluded_seen.json` 保存 7 天有效期内的文件统计信息（到期记录在读取时自动过滤、在写入更新时清理），同时本机 `redactions/stop-cwds.json` 保存会话标识与排除路径映射供后续排除判定（其中 `on-stop` 锁忙分支在工作目录命中排除规则时记录工作目录路径，仅转录路径命中排除规则时记录转录文件绝对路径）。超大或损坏日志的负向缓存仅在记录未满 7 天且路径摘要、大小和修改时间未变时有效，全量回填 `backfill` 忽略该缓存。
-- `local_index_ok` 核查本机检索索引批次序号与可读性：`state/watermarks.json` 缺失（且无待入库批次与异常索引旁文件）时按默认零代次（`capture_gen = index_gen = 0`、`dirty_doc_ids` 为空）判为 `true`；若 `watermarks.json` 损坏非法、`index_gen < capture_gen`、`dirty_doc_ids` 非空，或 `status` 与实际同步检出索引发布未完成、存在异常旁文件、索引不可读、结构版本不符及 `capture_gen > 0` 时缺少索引，均返回 `false`。`on-stop` 更新单文档索引遇到 `SQLITE_BUSY` 时，待更新标识保留在队列中。后续同步或重建后须再次核查。
+- `local_capture_ok` 表示本机采集状态。`status` 检查待交付目录，`sync` 还检查存储中止、空间不足和文档不可读等错误。正常排除不视为采集失败。命中 `--exclude` 时阻断后续采集并清理 `pending/` 暂存（遇 `lock_busy` 锁忙时延后至下一轮锁空闲时清理），不新归档对话正文，亦不回溯删除此前已归档入库的本机历史包；仅在 `state/excluded_seen.json` 保存 7 天有效期内的文件统计信息（到期记录在读取时自动过滤、在写入更新时清理），同时本机 `redactions/stop-cwds.json` 保存会话标识与排除路径映射供后续排除判定（其中 `on-stop` 锁忙分支在工作目录命中排除规则时记录工作目录路径，仅转录路径命中排除规则时记录转录文件绝对路径）。超大或损坏日志的负向缓存仅在记录未满 7 天且路径摘要、大小和修改时间未变时有效，全量回填 `backfill` 忽略该缓存。
+- `local_index_ok` 核查本机检索索引批次序号与可读性：`state/watermarks.json` 缺失（且无待入库批次与异常索引旁文件）时按默认零代次（`capture_gen = index_gen = 0`、`dirty_doc_ids` 为空）判为 `true`；已写入磁盘的相同未变更文档在 `capture_gen > index_gen` 且已位于 `dirty_doc_ids` 中时重复提交不会重复递增 `capture_gen`；若 `watermarks.json` 损坏非法、`index_gen < capture_gen`、`dirty_doc_ids` 非空，或 `status` 与实际同步检出索引发布未完成、存在异常旁文件、索引不可读、结构版本不符及 `capture_gen > 0` 时缺少索引，均返回 `false`。`on-stop` 遇到状态锁繁忙时跳过本轮同步并保留既有 `pending/` 暂存待后续同步合并，更新单文档索引遇到 `SQLITE_BUSY` 时也将待更新标识保留在队列中。后续同步或重建后须再次核查。
 - `cloud_sync_status` 未配置云盘时为 `unconfigured`，清单或校验出错时为 `error`。无此类错误时，离线、仍有待交付或待回读项，或 `status` 检测到远端批次尚未同步，均记为 `pending`，其余为 `ok`。同步结果中的 `archive.confirmed` 表示归档确认，读回状态另见 `readback`。
 
 ## 只读查询、最新优先时间窗回顾与游标翻页
@@ -38,17 +38,17 @@ description: >-
 
 更新课题基准文件（`.cae/project_anchors.md`）并推进 `last_reorganized_at` 时间戳前，须依次确认：
 
-1. 先固定带时区截止时刻 `scan_until`（若已先运行 `sync`，取早于本次 `sync` 启动且覆盖已归档范围的时刻），执行 `sync` 确认本次返回 `status` 为 `"ok"` 且异常计数字段 `issues` 为空对象 `{}`（返回 `"partial"` 或 `issues` 非空时不得推进时间戳），再运行 `status` 确认 `local_capture_ok` 与 `local_index_ok` 均为 `true`、`cloud_sync_status` 为 `"ok"`（或纯本机模式 `"unconfigured"`），并核查返回 JSON 中的 `warnings` 告警列表为空（`warnings` 非空时须先行排查原因，未解除前不得推进时间戳）。
-2. 以 `--after "<上次 last_reorganized_at>" --until "<scan_until>"` 固定时间窗运行 `since`，确认各页 `status` 均为 `"ok"`、`warnings`（若存在）已逐项核清，且末页 `next_cursor` 为空（JSON 为 `null`）与 `omitted_sessions` 为 `0`；若时间窗内无匹配会话，首页的 `status` 和 `reason` 须均为 `"no_match"`，且 `total_matched` 为 `0`（索引缺失或不可读时不得推进时间戳）。
-3. 使用 `--with-user-turns` 时须在推进时间戳前逐个检查会话的 `omitted_turns` 和 `truncated`；凡有省略或截断，均须先回查归档正文核实完整发言。上述同步状态、`warnings` 告警、游标完整性与归档正文全部核清并获用户批准后，方可将 `last_reorganized_at` 更新至该固定 `scan_until`。
+1. 先固定带时区截止时刻 `scan_until`（若已先运行 `sync`，取早于本次 `sync` 启动且覆盖已归档范围的时刻），执行 `sync` 确认本次返回 `status` 为 `"ok"` 且异常计数字段 `issues` 为空对象 `{}`（返回 `"partial"` 或 `issues` 非空时不得推进时间戳），再运行 `status` 确认 `local_capture_ok` 与 `local_index_ok` 均为 `true`、`cloud_sync_status` 为 `"ok"`（或纯本机模式 `"unconfigured"`），并核查返回 JSON 中的 `warnings` 告警对象为空对象 `{}`（`warnings` 非空时须先行排查原因，未解除前不得推进时间戳）。
+2. 以 `--after "<上次 last_reorganized_at>" --until "<scan_until>"` 固定时间窗运行 `since`，确认各页 `status` 均为 `"ok"`、返回提示列表 `notes`（若非空）已逐项核清，且末页 `next_cursor` 为空（JSON 为 `null`）与 `omitted_sessions` 为 `0`；若时间窗内无匹配会话，首页的 `status` 和 `reason` 须均为 `"no_match"`，且 `total_matched` 为 `0`（索引缺失或不可读时不得推进时间戳）。
+3. 使用 `--with-user-turns` 时须在推进时间戳前逐个检查会话的 `omitted_turns` 和 `truncated`；凡有省略或截断，均须先回查归档正文核实完整发言。上述同步状态、`warnings` 告警对象与 `notes` 提示、游标完整性及归档正文全部核清并获用户批准后，方可将 `last_reorganized_at` 更新至该固定 `scan_until`。
 
 ## 初始化接入、增量同步与索引重建
 
 以下命令会写入本机历史状态目录（及已配置的私人云盘目录），须在用户获批范围内执行。省略 `--device` 时默认采用 `local`；首次初始化且无既有云盘配置时，省略 `--dest` 进入纯本机历史归档与全文检索模式，已有云盘配置时再次运行 `init` 省略 `--dest` 会沿用既有云盘目录。对同一本机历史状态目录再次运行非预演 `init` 更新课题映射或排除规则时，传入的 `--device` 设备别名（含省略时的默认值 `local`）及当前宿主运行环境（`side`，如 Windows 宿主侧或 WSL 侧）须与首次初始化记录保持一致，否则报 `different_device` 并返回退出码 `2` 拒绝覆盖；校验通过后会重新将 `enabled` 置为 `true` 并执行全量同步。
 
 ```{{SHELL}}
-# 接入私人云盘历史库，或首次初始化且无既有云盘配置时省略 --dest 启用纯本机归档（同一状态目录重复运行 init 须保持 --device 与运行环境一致）
-{{HISTORY_CMD}} init --dest "<云盘上级目录>" --device desktop --project "proj_a=<课题目录>"
+# 接入私人云盘历史库，或首次初始化且无既有云盘配置时省略 --dest 启用纯本机归档（同一状态目录重复运行 init 须保持 --device 与运行环境一致；因 init 会立即执行全量同步且后续新增 --exclude 不回溯删除既有归档，需预先排除私密目录时宜在首次 init 即一并传入 --exclude）
+{{HISTORY_CMD}} init --dest "<云盘上级目录>" --device desktop --project "proj_a=<课题目录>" --exclude "**/classified_case/**"
 {{HISTORY_CMD}} init --device desktop --exclude "**/classified_case/**"
 # 在第二台设备（或独立状态目录）执行
 {{HISTORY_CMD}} init --dest "<云盘上级目录>" --device laptop --expect-library-sha256 "<已有库 library.json 的安全散列算法 SHA-256 摘要>"

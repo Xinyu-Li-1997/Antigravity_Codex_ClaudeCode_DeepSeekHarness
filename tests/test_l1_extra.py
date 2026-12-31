@@ -790,7 +790,7 @@ class TestL1ExtraRegressions(unittest.TestCase):
             (hist_dir / "config.json").write_text('{"enabled": true}\n', encoding="utf-8")
             fake_cli, tp_lite, tp_full = root / "cae_history.py", logs_dir / "transcript.jsonl", logs_dir / "transcript_full.jsonl"
             fake_cli.write_text("# stub\n", encoding="utf-8")
-            env = {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0", "UGUARD_HISTORY_STATE_DIR": str(hist_dir), "GEMINI_HOME": str(root / "gm")}
+            env = {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0", "UGUARD_HISTORY_STATE_DIR": str(hist_dir), "UGUARD_RECEIPT_STATE_DIR": str(root / "rc"), "CODEX_HOME": str(root / "cx"), "GEMINI_HOME": str(root / "gm")}
             def _run(raw: bytes, cli: str = "antigravity") -> dict[str, object]:
                 buf = io.StringIO()
                 with mock.patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw), isatty=lambda: False)), mock.patch.object(sys, "stdout", buf):
@@ -822,8 +822,43 @@ class TestL1ExtraRegressions(unittest.TestCase):
                     tp_b.write_text(json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "测"}) + "\n" + json.dumps(bad_row, ensure_ascii=False) + "\n", encoding="utf-8")
                     neg_outs.append(_run(_pay(f"s-b-{idx}", tp_b)))
                 self.assertEqual(neg_outs, [{}] * len(neg_outs))
+                self.assertEqual((uguard_hook._ends_with_dangling_colon_outside_code("> > > > ~~~\n> > > > if x:"), uguard_hook._ends_with_dangling_colon_outside_code("- > ~~~\n\n  > ~~~\n  > if x:"), uguard_hook._ends_with_dangling_colon_outside_code("- ~~~\n- 请选择："), uguard_hook._has_unbacked_pending_action_claim("我已决定不启动定时器。"), uguard_hook._has_unbacked_pending_action_claim("我已设置参数，未使用定时器。"), uguard_hook._has_unbacked_pending_action_claim("已派发子代理，不再等待回执。"), uguard_hook._has_unbacked_pending_action_claim("已派发子代理，已等到全部回执。"), uguard_hook._has_unbacked_pending_action_claim("我已派发子代理，没有收到回执，正在等待结果。"), uguard_hook._has_unbacked_pending_action_claim("我已派发子代理，尚未收到回执，正在等待结果。")), (False, False, True, False, False, False, False, True, True))
+                for cli in ("antigravity", "codex", "claude"):
+                    for i, claim in enumerate(("我已设定定时器，稍后继续轮询。", "已派发子代理，正在等待回执。")):
+                        sid, user, reply = f"pending-{cli}-{i}", rows[0], dict(type="assistant", message=dict(role="assistant", content=claim))
+                        def stop(*events, path=tp_neg, **kw):
+                            tp_neg.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+                            with mock.patch.object(uguard_hook, "_trigger_history_stop", sp): return _run(_pay(sid, path, last_assistant_message=claim, **kw), cli)
+                        for out in (stop(reply), stop(user, reply, path=None), stop(user, reply, path=root / "absent"), stop(user, {"type":"TOOL_CALL"}, {"type":"TOOL_RESPONSE"}, reply), stop(user, reply, stop_hook_active=True), stop(user, reply, stopInfo={"stop_hook_active":True}), stop(user, dict(type="assistant", content="全部工作已完成。")), stop(user, dict(type="assistant", content="请在 30 秒后检查。"))):
+                            self.assertEqual(out, {})
+                        before = sp.call_count
+                        self.assertEqual((stop(user, reply).get("decision"), sp.call_count), ("continue" if cli == "antigravity" else "block", before))
+                        self.assertEqual(stop(user, reply), {})
+                gws, grd = root / "gws", core.local_state_receipt_dir(root / "gws", create=True); gws.mkdir(); assert grd is not None
+                for rid, tk, ts_iso in (("old-rj", "finished_at_utc", "2026-12-28T00:00:00+00:00"), ("new-rj", "timestamp", "2026-12-30T12:00:00+00:00")):
+                    (grd / f"20261230_000000_codex_{rid}.final.json").write_text(json.dumps({"receipt_id": rid, "verdict": "REJECT", "exit_code": 0, tk: ts_iso, "summary": rid}), encoding="utf-8")
+                with mock.patch.object(session_store, "_git_head_commit_timestamp", return_value=1798624800.0), mock.patch.object(recovery.time, "time", return_value=1798632000.0):
+                    s_out = recovery.handle_session_start({"session_id": "s-gw", "cwd": str(gws)}, client="codex", state_dir=st_dir)["hookSpecificOutput"]["additionalContext"]
+                    self.assertTrue("new-rj" in s_out and "old-rj" not in s_out and "old-rj" not in recovery.build_recovery_context(gws, {"session_id": "s-gw", "cwd": str(gws)}, client="codex", state_dir=st_dir))
         rules_agy = render.render_client_rules((REPO_ROOT / "template/rules/global_rules.tmpl").read_text(encoding="utf-8"), "antigravity")
         self.assertIn("调 `ask_question` 须零前置正文且禁冒号引出，背景写入 `question`", rules_agy)
+
+    def test_zzz_receipt_head_and_session(self) -> None:
+        import datetime, subprocess, time
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, UGUARD_RECEIPT_STATE_DIR=tmp):
+            root, now = Path(tmp).resolve(), int(time.time())
+            def git(*args, ts=now - 120):
+                subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgSign=false", *args], cwd=root, env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_COMMITTER_DATE": f"@{ts} +0000"}, capture_output=True, check=True)
+            git("init"); git("commit", "--allow-empty", "-m", "first")
+            def start(compact=False):
+                with mock.patch.object(time, "time", return_value=now + (30 if compact else 0)): return str(recovery.handle_session_start(dict(cwd=tmp, session_id="head"), client="claude", state_dir=root, force_recovery=compact))
+            for rid, ts in (("old-veto", now - 180), ("new-veto", now - 60), ("live-veto", now + 1)):
+                (core.local_state_receipt_dir(root, create=True) / f"{rid}.json").write_text(json.dumps(dict(receipt_id=rid, verdict="REJECT", timestamp=datetime.datetime.fromtimestamp(ts, datetime.UTC).isoformat().replace("+00:00", "Z"))), encoding="utf-8")
+            for ctx in (start(), start(True)):
+                self.assertNotIn("old-veto", ctx); self.assertIn("new-veto", ctx); self.assertIn("live-veto", ctx)
+            git("commit", "--allow-empty", "-m", "next", ts=now + 60)
+            self.assertEqual((session_store._receipt_timestamp({"timestamp": "1970-01-01T00:01:40Z"}, 100.8), uguard_hook._has_unbacked_pending_action_claim("-\n    ~~~\n    我已启动定时器。\n    ~~~")), (100.8, False))
+            self.assertIn("live-veto", start(True))
 
 
 if __name__ == "__main__":

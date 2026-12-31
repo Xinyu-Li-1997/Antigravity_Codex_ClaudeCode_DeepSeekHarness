@@ -156,7 +156,7 @@ class TestRepoHygiene(unittest.TestCase):
 
     def test_single_source_version_and_asset_licenses_aligned(self) -> None:
         repo_ver = core.read_repo_version(REPO_ROOT)
-        self.assertEqual(repo_ver, "8.1.0")
+        self.assertEqual(repo_ver, "8.1.1")
         ver_raw = (REPO_ROOT / "VERSION").read_bytes()
         self.assertFalse(ver_raw.startswith(b"\xef\xbb\xbf"))
         self.assertNotIn(b"\r", ver_raw)
@@ -782,5 +782,13 @@ class TestL2Boundaries(unittest.TestCase):
                     deploy.apply_plan(plan, sandbox=True)
             self.assertTrue((broot / "manifest.json").is_file())
 
+class TestGfmMathAndLayout(unittest.TestCase):
+    def test_gfm_math_and_layout(self) -> None:
+        from runtime.l3_meta.charter_hygiene import _check_gfm_math_and_layout as check
+        for bad in (r"$\{x$", r"$x\|y$", "$x^{2}_i$", "$x^{2} _i$", "$x^{2}_ i$", "$_ i$", r"$a\medspace b$", "$a*b$", "，$x$", "| $a|b$ |", "A | B\n--- | ---\n#1 | $a|b$", "A | B\n--- | ---\n1\n$a|b$", "前文\n```math\nx\n```", "```math\nx\n```\n后文", " ```math\nx\n ```", "$a<b$", "*见 $x$*", "*先取\n$x$*", "- *先取\n  $x$*", "(_a)，_见 $x_1$_", '<a id="x"></a>\n# 标题', "$$x$$", "$$\n<p>=0\n$$", "> ```math\n> x\n> ```"):
+            check("doc.md", bad, issues := [])
+            self.assertTrue(issues, bad)
+        check("CHANGELOG.md", "---\nx: $x\n---\n<!-- $x --> ``$x`` $x$。[甲](hooks/_lib/a.py) $x^{2} _ i$ [乙](hooks/_lib/b.py) 分隔符 | 令 $\\lvert x \\rvert=1$。\n- 项一 (_a)\n- 项二 $x$ (b_)\n\n前文 (_a)\n> 引用 $x$ (b_)\n\nA | B\n--- | ---\n*甲 | $x$*\n\n    echo \"$HOME\"\n\n```math\n\\{x\\|y}_i *\n```\n\n~~~py\n$bad\n~~~\n## [8.1.0]\n，$x$", issues := [])
+        self.assertEqual(issues, [])
 if __name__ == "__main__":
     unittest.main()

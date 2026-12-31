@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import string
 import subprocess
 import sys
 import tomllib
@@ -311,7 +312,7 @@ def _gfm_heading_slug(heading: str) -> str:
     return "".join(out)
 
 
-def _iter_non_fenced_md_lines(txt: str, *, skip_frontmatter: bool = False) -> list[str]:
+def _md_body_lines(txt: str, *, skip_frontmatter: bool) -> tuple[list[str], int]:
     norm = txt.replace("\r\n", "\n").replace("\r", "\n")
     lines = norm.split("\n")
     start_idx = 0
@@ -320,10 +321,15 @@ def _iter_non_fenced_md_lines(txt: str, *, skip_frontmatter: bool = False) -> li
             if lines[idx].strip() == "---":
                 start_idx = idx + 1
                 break
+    return lines[start_idx:], start_idx
+
+
+def _iter_non_fenced_md_lines(txt: str, *, skip_frontmatter: bool = False) -> list[str]:
+    lines, _ = _md_body_lines(txt, skip_frontmatter=skip_frontmatter)
     out: list[str] = []
     fence_ch = ""
     fence_n = 0
-    for line in lines[start_idx:]:
+    for line in lines:
         stripped = line.lstrip(" ")
         ind = len(line) - len(stripped)
         if ind <= 3 and stripped.startswith(("```", "~~~")):
@@ -920,6 +926,266 @@ def _local_tag_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
+_GFM_ESCAPED_PUNCT = re.compile(r"\\[" + re.escape(string.punctuation) + r"]")
+_GFM_UNSUPPORTED_SPACE_MACRO = re.compile(r"\\(?:med|thick)space(?![A-Za-z])")
+_GFM_ASCII_WORD = re.compile(r"[A-Za-z0-9_]")
+_GFM_ANCHOR = re.compile(r"""<a\s+(?:id|name)\s*=\s*(?:"[^"]+"|'[^']+')\s*>\s*</a>""", re.I)
+_GFM_BLOCK_START = re.compile(r"^(?:#{1,6}(?:\s|$)|>|(?:[-+*]|[0-9]{1,9}[.)])(?:\s|$)|\|)")
+_GFM_CONTAINER = re.compile(r"(?:>|(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t]))[ \t]*")
+
+
+def _gfm_quote_and_list(line: str) -> tuple[int, bool, str]:
+    s = line.lstrip(" \t")
+    q_depth, has_list, pos = 0, False, 0
+    while marker := _GFM_CONTAINER.match(s, pos):
+        if s[pos] == ">":
+            q_depth += 1
+        else:
+            has_list = True
+        pos = marker.end()
+    return q_depth, has_list, s[pos:]
+
+
+def _gfm_unprefixed(line: str) -> str:
+    return _gfm_quote_and_list(line)[2]
+
+
+def _is_gfm_table_delim_line(raw_line: str) -> bool:
+    s = _gfm_unprefixed(raw_line).strip()
+    if "|" not in s:
+        return False
+    has_outer = s.startswith("|") and s.endswith("|")
+    inner = s[1:-1] if has_outer else s.strip("|")
+    cells = [c.strip() for c in inner.split("|")]
+    return bool(cells) and (len(cells) >= 2 or has_outer) and all(bool(re.fullmatch(r":?-+?", c) or re.fullmatch(r":?-+:?", c)) for c in cells)
+
+
+def _strip_md_link_dests_for_emphasis(prose: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(prose)
+    while i < n:
+        if prose[i] == "]" and i + 1 < n and prose[i + 1] == "(":
+            parsed = _parse_balanced_md_dest(prose, i + 1)
+            if parsed is not None:
+                out.append("]()")
+                i = parsed[1]
+                continue
+        out.append(prose[i])
+        i += 1
+    return "".join(out)
+
+
+def _gfm_math_errors(body: str, *, inline: bool) -> Iterator[str]:
+    if _GFM_ESCAPED_PUNCT.search(body):
+        yield "反斜杠紧接 ASCII 标点会被 CommonMark 反转义"
+    if _GFM_UNSUPPORTED_SPACE_MACRO.search(body):
+        yield r"MathJax 不支持 \medspace 或 \thickspace，请改用 \thinspace 或 \quad"
+    if re.search(r"(?:^|[})\]])_|\s_(?!\s)", body):
+        yield "闭合标点或空白后的下划线两侧均须留空格"
+    if "*" in body:
+        yield r"裸星号须改用 \ast 或 \star"
+    if re.search(r"<[A-Za-z!/?]", body):
+        yield "小于号后须留空格以免解析为 HTML"
+    if inline:
+        if not body or body != body.strip():
+            yield "行内公式为空或首尾有空白"
+        if r"\begin{" in body:
+            yield r"行内公式含 \begin{"
+
+
+def _gfm_italic_math(prose: str) -> bool:
+    """公式已折叠为单个美元符。剥离链接目标后按 CommonMark 6.2 左右侧翼规则配对单字符强调标记。"""
+    clean = _strip_md_link_dests_for_emphasis(prose)
+    opened: dict[str, list[int]] = {"*": [], "_": []}
+    last_math = -1
+    for token in re.finditer(r"(?m)^[ \t]{0,3}[*+-][ \t]|[*]+|_+|\$", clean):
+        mark, pos = token.group(), token.start()
+        if mark not in ("*", "_", "$") or core._has_odd_backslashes(clean, pos):
+            continue
+        if mark == "$":
+            last_math = pos
+            continue
+        left = clean[pos - 1] if pos else " "
+        right = clean[pos + 1 : pos + 2] or " "
+        l_ws, r_ws = left.isspace(), right.isspace()
+        l_punct = not l_ws and not left.isalnum()
+        r_punct = not r_ws and not right.isalnum()
+        left_flank = (not r_ws) and (not r_punct or l_ws or l_punct)
+        right_flank = (not l_ws) and (not l_punct or r_ws or r_punct)
+        if mark == "*":
+            can_open, can_close = left_flank, right_flank
+        else:
+            can_open = left_flank and (not right_flank or l_punct)
+            can_close = right_flank and (not left_flank or r_punct)
+        stack = opened[mark]
+        if can_close and stack:
+            if stack.pop() < last_math:
+                return True
+        elif can_open:
+            stack.append(pos)
+    return False
+
+
+def _gfm_inline_errors(line: str, *, in_table: bool = False) -> tuple[list[str], str]:
+    errs: list[str] = []
+    marks = [i for i, ch in enumerate(line) if ch == "$" and not core._has_odd_backslashes(line, i)]
+    if len(marks) % 2:
+        return ["行内美元符未配对"], line
+    if not marks:
+        return errs, line
+    if any(marks[i] == marks[i - 1] + 1 for i in range(1, len(marks))):
+        return ["禁止单行或空的 $$ 公式"], line
+    parts: list[str] = []
+    pos = 0
+    pipe_in_math = False
+    for start, end in zip(marks[::2], marks[1::2], strict=True):
+        parts.extend((line[pos:start], "$"))
+        pos = end + 1
+        if start and (line[start - 1] in "（）()、，。：；！？【】《》“”‘’—" or _GFM_ASCII_WORD.match(line[start - 1])):
+            errs.append("开美元符与前方标点或 ASCII 单词之间须留空格")
+        if _GFM_ASCII_WORD.match(line, pos):
+            errs.append("闭美元符与后方 ASCII 单词之间须留空格")
+        body = line[start + 1:end]
+        errs.extend(_gfm_math_errors(body, inline=True))
+        pipe_in_math |= "|" in body
+    parts.append(line[pos:])
+    prose = "".join(parts)
+    unp = _gfm_unprefixed(prose).strip()
+    is_tbl_row = in_table or (unp.startswith("|") and unp.endswith("|") and len(unp) >= 2)
+    if pipe_in_math and is_tbl_row:
+        errs.append("表格行内公式含裸竖线")
+    cells = re.split(r"(?<!\\)\|", unp) if is_tbl_row else [unp]
+    if any(_gfm_italic_math(c) for c in cells):
+        errs.append("单星号或单下划线斜体包裹行内公式")
+    return errs, prose
+
+
+def _check_gfm_math_and_layout(rel: str, txt: str, issues: list[str]) -> None:
+    """保留源行号，先分离围栏与缩进代码块，再校验行间公式、表格与段落行内公式及独立 HTML 锚点。"""
+    if rel == "CHANGELOG.md":
+        txt = _extract_active_changelog_prefix(txt, re.compile(r"(?m)^##\s+\[8\.1\.0\]"))
+    lines, offset = _md_body_lines(txt, skip_frontmatter=True)
+
+    def report(i: int, reason: str) -> None:
+        issues.append(f"GFM [{rel}:{offset + i + 1}] {reason}")
+
+    # 列表标记后直接接引用时，将首行标记换成等宽缩进，使引用与续行采用同一列。
+    list_quote = re.compile(r"^([ \t]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+)(?=>)")
+    scan_lines = [list_quote.sub(lambda m: " " * min(3, m.end()), line) for line in lines]
+    records, _ = core._scan_commonmark_body_lines(scan_lines, offset + 1)
+    visible: list[str] = []
+    math_start: int | None = None
+    nonempty = False
+    for i, rec in enumerate(records):
+        raw = lines[i]
+        if math_start is not None:
+            visible.append("")
+            if rec["is_fence_delim"]:
+                if not nonempty:
+                    report(math_start, "math 围栏内容为空")
+                if raw != raw.lstrip():
+                    report(i, "math 闭围栏须顶层零缩进")
+                if i + 1 < len(lines) and lines[i + 1].strip():
+                    report(i, "math 围栏后须有空行")
+                math_start = None
+            else:
+                nonempty |= bool(raw.strip())
+            continue
+        if (rec["in_fence"] and not rec["is_fence_delim"]) or rec.get("in_indented_code"):
+            visible.append("")
+            continue
+        visible.append(rec["visible"])
+        candidate = _gfm_unprefixed(raw if rec["is_fence_delim"] else rec["visible"])
+        fence = re.fullmatch(r"(`{3,}|~{3,})(.*)", candidate)
+        if fence and fence[2].strip().lower() == "math":
+            if candidate != raw:
+                report(i, "math 围栏须顶层零缩进，不能位于引用或列表中")
+            elif rec["is_fence_delim"]:
+                if i and lines[i - 1].strip():
+                    report(i, "math 围栏前须有空行")
+                math_start, nonempty = i, False
+                visible[-1] = ""
+    if math_start is not None:
+        report(math_start, "math 围栏未闭合")
+
+    masked = core._mask_inline_code_for_links("\n".join(visible)).split("\n")
+    table_rows = [False] * len(masked)
+    in_tbl, tbl_q = False, 0
+    for i, ln in enumerate(masked):
+        q_t, l_t, rest_t = _gfm_quote_and_list(ln)
+        s = rest_t.strip()
+        if not s:
+            in_tbl = False
+        elif not in_tbl and "|" in s and i + 1 < len(masked) and _is_gfm_table_delim_line(masked[i + 1]):
+            q2, l2, _ = _gfm_quote_and_list(masked[i + 1])
+            if q2 == q_t and not l2:
+                in_tbl, tbl_q, table_rows[i] = True, q_t, True
+        elif in_tbl and q_t == tbl_q and not l_t and (
+            _is_gfm_table_delim_line(ln)
+            or (core.extract_atx_heading(s) is None and not re.fullmatch(r"(?:[-*_][ \t]*){3,}", s))
+        ):
+            table_rows[i] = True
+        else:
+            in_tbl = False
+
+    display: int | None = None
+    para_buf: list[tuple[int, str]] = []
+    para_qdepth = 0
+
+    def flush_para() -> None:
+        if len(para_buf) > 1 and any("$" in p for _, p in para_buf):
+            if _gfm_italic_math("\n".join(p for _, p in para_buf)):
+                report(para_buf[-1][0], "单星号或单下划线斜体包裹行内公式")
+        para_buf.clear()
+
+    for i, line in enumerate(masked):
+        q_depth, is_list, raw_rest = _gfm_quote_and_list(line)
+        content = raw_rest.rstrip()
+        if content == "$$":
+            flush_para()
+            if line.rstrip() != "$$":
+                report(i, "$$ 行须顶层零缩进，不能位于引用或列表中")
+                continue
+            if display is None:
+                display, nonempty = i, False
+                if i and lines[i - 1].strip():
+                    report(i, "$$ 块前须有空行")
+            else:
+                if not nonempty:
+                    report(display, "$$ 块内容为空")
+                if i + 1 < len(lines) and lines[i + 1].strip():
+                    report(i, "$$ 块后须有空行")
+                display = None
+            continue
+        if display is not None:
+            nonempty |= bool(line.strip())
+            for reason in _gfm_math_errors(line, inline=False):
+                report(i, reason)
+            continue
+        prose_line = line
+        if "$" in line:
+            errs, prose_line = _gfm_inline_errors(line, in_table=table_rows[i])
+            for reason in dict.fromkeys(errs):
+                report(i, reason)
+        c_strip = content.strip()
+        if not c_strip or table_rows[i] or core.extract_atx_heading(content.lstrip()) is not None or re.fullmatch(r"(?:[-*_][ \t]*){3,}", c_strip):
+            flush_para()
+        else:
+            if is_list or (para_buf and q_depth > para_qdepth):
+                flush_para()
+            if not para_buf:
+                para_qdepth = q_depth
+            para_buf.append((i, _gfm_unprefixed(prose_line)))
+        if _GFM_ANCHOR.fullmatch(line.strip()) and i + 1 < len(masked):
+            nxt = masked[i + 1].lstrip()
+            if _GFM_BLOCK_START.match(nxt) or ("|" in nxt and i + 2 < len(masked)
+                    and re.fullmatch(r"[ \t:|-]+", masked[i + 2]) and "|" in masked[i + 2]):
+                report(i, "独立 HTML 锚点与后续标题、表格、列表或引用之间须留空行")
+    flush_para()
+    if display is not None:
+        report(display, "$$ 块未闭合")
+
+
 def _check_docs_links_and_svgs(repo: Path) -> dict[str, Any]:
     """校验 AGENTS.md 字节预算、全仓 Markdown 相对文件、图片与引用链接及章节片段标识零断链，以及双域确定性静态 SVG 规范。"""
     issues: list[str] = []
@@ -938,6 +1204,7 @@ def _check_docs_links_and_svgs(repo: Path) -> dict[str, Any]:
             continue
         rel = md.relative_to(repo).as_posix()
         txt = md.read_text(encoding="utf-8-sig", errors="replace")
+        _check_gfm_math_and_layout(rel, txt, issues)
         raw_targets, unresolved_refs = extract_markdown_link_targets(txt)
         for bad_ref in unresolved_refs:
             issues.append(f"未定义的引用式链接 [{rel}] -> [{bad_ref}]")

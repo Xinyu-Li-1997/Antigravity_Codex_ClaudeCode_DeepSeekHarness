@@ -115,7 +115,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
                 f"{skill_cnt} 或 {rt_skill_cnt} 项受管技能",
                 "4 张隔离只读角色",
                 "3 事件非阻塞钩子",
-                "宿主全局配置零写入",
+                "安装升级零写宿主配置",
             ),
         ),
         (
@@ -187,7 +187,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
             "2. 可选跨会话书签层（不改写既有文档）",
             "单向只读加载 · 仅在用户显式确认时整篇修订",
             (
-                f".cae/project_anchors.md（<={anchor_cap} 字符与字节）",
+                f".cae/project_anchors.md（恢复切片 <={anchor_cap} B）",
                 "保留原问题定义、唯一有效批次与已否决方案",
                 "既有仓库仅存纯相对链接（可入 .git/info/exclude）",
                 "未建立时静默跳过，绝不自动创建 .cae/ 目录",
@@ -326,7 +326,7 @@ def render_runtime_panorama_svg(repo: Path | None = None) -> str:
         f'<text class="muted" x="38" y="47">{_xml_esc(subtitle)}</text>',
         # 一、五端两档对称配置分发（y=64..228）
         '<rect class="card-dist" x="24" y="64" width="1152" height="164"/>',
-        '<text class="sec-green" x="38" y="80">一、五端两档对称配置分发（统一安装器适配 Windows、WSL 2 与 Linux，完整与精简两档按需部署，零自定义斜杠命令冲突）</text>',
+        '<text class="sec-green" x="38" y="80">一、五端两档对称配置分发（统一安装器适配 Windows、WSL 2 与 Linux，完整与精简两档按需部署，零独立 commands/*.md 命令文件）</text>',
         # 左侧统一配置源与两档安装器卡（x=38, w=226, y=102..220）
         '<rect class="card-src" x="38" y="102" width="226" height="118"/>',
         '<text class="subhdr-blue" x="47" y="118">统一配置源与两档安装器</text>',

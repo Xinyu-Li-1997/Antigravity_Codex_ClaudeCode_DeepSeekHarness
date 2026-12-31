@@ -1,7 +1,7 @@
 {
   "repository": "Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
   "workflow": ".github/workflows/ci.yml",
-  "through": "V6.5.0",
+  "through": "V8.1.0",
   "missing_evidence": null,
   "versions": [
     {
@@ -1554,6 +1554,164 @@
           "sha256"
         ]
       }
+    },
+    {
+      "tag": "V6.5.2",
+      "commit": "c20582717ef9d1d42f8f7a42679187f4c423e4bb",
+      "tag_object": "601daee2ca269272e0405e9a46f3bb2160033605",
+      "tree": "42061eb5f287993ea5863f2b4b29d8510cdd5008",
+      "release_id": 492888299,
+      "immutable": true,
+      "published_at": "2026-12-22T13:27:25Z",
+      "plugin_version": "6.5.2",
+      "github_tag_verified": true,
+      "github_commit_verified": true,
+      "main": {
+        "run_id": 51066148501,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 51066148853,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "archive": {
+        "doi": "10.5281/zenodo.25528197",
+        "size": 1876985,
+        "sha256": "8e5fc81f8232f9dc8c8c2c81d2a54d731305baff804ea26c9f0664385a69ddcc",
+        "file_count": 148,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "timestamp": null,
+      "software_heritage": null
+    },
+    {
+      "tag": "V7.0.0",
+      "commit": "a86bb47e29c818c4cfc9c3f077283209d22dbe7b",
+      "tag_object": "1ea8679f2bccf0cb9c1475d636953555018b0d6d",
+      "tree": "65ebf42c95529f8c3f469349140005651080d31f",
+      "release_id": null,
+      "immutable": null,
+      "published_at": null,
+      "plugin_version": "7.0.0",
+      "github_tag_verified": true,
+      "github_commit_verified": true,
+      "main": {
+        "run_id": 51915907339,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "tag_run": {
+        "run_id": 51915907361,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "archive": null,
+      "timestamp": null,
+      "software_heritage": null
+    },
+    {
+      "tag": "V8.0.0",
+      "commit": "555826c6d0f4ca13108598864a6eb6a0d6bdf3e3",
+      "tag_object": "6411e95b373d7fd8771c6e50627b8cf69d713097",
+      "tree": "dcf7f9f158139270433260e6cda995032ad0978b",
+      "release_id": null,
+      "immutable": null,
+      "published_at": null,
+      "plugin_version": "8.0.0",
+      "github_tag_verified": true,
+      "github_commit_verified": true,
+      "main": {
+        "run_id": 51926822774,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "tag_run": {
+        "run_id": 51926823005,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "archive": null,
+      "timestamp": null,
+      "software_heritage": null
+    },
+    {
+      "tag": "V8.0.1",
+      "commit": "e07eecdd139f6f9b250046780c11e75ad2ffabb2",
+      "tag_object": "e002d4ecfe243fdf95a4f1ef1ba7696be536ffd8",
+      "tree": "9ce0f778450296674237c1244b80cfdbe007fca4",
+      "release_id": 498366249,
+      "immutable": true,
+      "published_at": "2026-12-26T12:01:47Z",
+      "plugin_version": "8.0.1",
+      "github_tag_verified": true,
+      "github_commit_verified": true,
+      "main": {
+        "run_id": 51942846976,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 51942847051,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "archive": {
+        "doi": "10.5281/zenodo.25656180",
+        "size": 1004304,
+        "sha256": "973d38dc0924aa3624c41aaa04e71bfdbdc061fb1351db95848e2e79bbc182f2",
+        "file_count": 161,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "timestamp": null,
+      "software_heritage": null
+    },
+    {
+      "tag": "V8.1.0",
+      "commit": "2f3a8a68da42c35a38fa4bec0f57013f3e7c3229",
+      "tag_object": "641967ce0cd1e4167332807b63ab4c6931fb4bca",
+      "tree": "103229b33a81cc5cce423c5088779a0d56ff5aae",
+      "release_id": 504911008,
+      "immutable": true,
+      "published_at": "2026-12-31T04:35:02Z",
+      "plugin_version": "8.1.0",
+      "github_tag_verified": true,
+      "github_commit_verified": true,
+      "main": {
+        "run_id": 52897518143,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 52897527895,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "archive": {
+        "doi": "10.5281/zenodo.25821995",
+        "size": 1530369,
+        "sha256": "0ae24664fe60f3d70733a4e0769de921d41505eebf29364c0caae8e63513592a",
+        "file_count": 182,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "timestamp": {
+        "tsa": "sectigo",
+        "issued_at": "2026-12-31T04:38:08Z",
+        "archive_sha256": "0ae24664fe60f3d70733a4e0769de921d41505eebf29364c0caae8e63513592a",
+        "request_sha256": "3d0c833c59b3a996b1143d8d82c4d36b75e92102ec6a15c6bd23264c3f2932a7",
+        "response_sha256": "9019c8e904d1763d07a4961c17a678ac7c2554d603f956953af523e03f10ec67"
+      },
+      "software_heritage": null
     }
   ]
 }

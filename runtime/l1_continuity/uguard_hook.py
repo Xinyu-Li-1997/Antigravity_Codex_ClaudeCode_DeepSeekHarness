@@ -11,6 +11,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -174,6 +175,10 @@ _INJECTED_STOP_KEYS = (
 _AGY_DANGLING_COLON_REASON = (
     "上一轮回复以悬空冒号结尾且未发起工具调用；"
     "若拟调用 ask_question 或其他工具，请零前置正文立即调用，否则请补全正文收尾。"
+)
+_PENDING_ACTION_REASON = (
+    "本轮转录中没有工具调用或返回记录。请实际启动所述定时器或后台任务，"
+    "核实执行结果，无法启动时请更正承诺并说明当前进展。"
 )
 
 
@@ -379,12 +384,12 @@ _STOP_JSON_TOOL_CONTAINERS = frozenset({
     "toolResult", "tool_result", "tool_response", "toolResponse", "output", "result",
 })
 _STOP_NESTED_CONTAINERS = _STOP_JSON_TOOL_CONTAINERS | {
-    "payload", "terminalStep", "stopInfo", "metadata", "message", "userInput", "plannerResponse",
+    "payload", "terminalStep", "stopInfo", "stop_info", "metadata", "message", "userInput", "plannerResponse",
     "internal_chat_message_metadata_passthrough", "toolCalls", "tool_calls",
 }
 _STOP_NESTED_SCALARS = frozenset({
     *transcript._SESSION_FIELDS, "id", "trajectoryId", *_INJECTED_STOP_KEYS, "termination_reason",
-    "continuationActive", "executionNum", "stepCount", "error", "isError", "is_error",
+    "continuationActive", "stop_hook_active", "turn_id", "executionNum", "stepCount", "error", "isError", "is_error",
     "agent_id", "agentId", "parentConversationId", "workflowId", "swarmId", "isSidechain", "is_sidechain",
     "isMeta", "is_meta", "isCompactSummary", "is_compact_summary", "hidden", "isHidden", "is_hidden",
     "source", "visible", "visibility", "channel", "thought",
@@ -437,7 +442,7 @@ def _stop_prefix(raw: bytes) -> dict[str, Any]:
         "workspaceRoots", "workspace_roots", "cwd", "projectDir", "workspace",
         "transcriptPath", "transcript_path", "transcript", "artifactDirectoryPath", "artifact_directory_path",
         "executionNum", "terminationReason", "termination_reason", "fullyIdle", "continuationActive", "stepCount",
-        "stopReason", "stop_reason", "terminalStepType", "terminal_step_type", "stepType",
+        "stopReason", "stop_reason", "stop_hook_active", "turn_id", "terminalStepType", "terminal_step_type", "stepType",
         "error", "isError", "is_error",
         "agent_id", "agentId", "rootConversationId", "parentConversationId", "workflowId", "swarmId",
         "isSidechain", "is_sidechain", "source", "hidden", "isHidden", "is_hidden",
@@ -558,34 +563,79 @@ def _is_explicit_no_tool_call_stop(payload: dict[str, Any]) -> bool:
     return found
 
 
-def _has_stop_continuation_or_error(node: Any, depth: int = 0) -> bool:
+def _has_stop_continuation_or_error(node: Any, depth: int = 0, *, check_reason: bool = True) -> bool:
     if depth > 6:
         return False
     if isinstance(node, dict):
-        if "continuationActive" in node and _is_active_flag(node["continuationActive"]):
+        if _is_active_flag(node.get("continuationActive")) or _is_active_flag(node.get("stop_hook_active")):
             return True
+        for key in ("stop_reason", "stopReason") if check_reason else ():
+            reason = str(node.get(key) or "").strip().casefold()
+            if reason in transcript._INTERRUPTED_STATUSES or re.search(
+                r"error|interrupt|abort|cancel|fail|timed?[_ -]?out|exception|context_window_exceeded|"
+                r"max_output_tokens|tool_call|content_filter|refusal", reason
+            ):
+                return True
         for ek in ("error", "isError", "is_error"):
             if ek in node and _has_error_field(ek, node[ek]):
                 return True
         for k, v in node.items():
             if k == "userInput":
                 continue
-            if k in _STOP_NESTED_CONTAINERS and isinstance(v, (dict, list)) and _has_stop_continuation_or_error(v, depth + 1):
+            if k in _STOP_NESTED_CONTAINERS and _has_stop_continuation_or_error(v, depth + 1, check_reason=check_reason):
                 return True
     elif isinstance(node, list):
-        return any(isinstance(x, (dict, list)) and _has_stop_continuation_or_error(x, depth + 1) for x in node)
+        return any(_has_stop_continuation_or_error(x, depth + 1, check_reason=check_reason) for x in node)
     return False
 
 
-def _ends_with_dangling_colon_outside_code(text: str) -> bool:
-    """将 CommonMark 代码围栏与行内反引号代码段替换为非冒号占位词后，检验尾部非空白末字符是否为冒号。"""
-    if not isinstance(text, str) or not text.strip():
-        return False
+def _strip_reply_containers(line: str, prefixes: list[tuple[int, int]], in_fence: bool, next_id: list[int]) -> str:
+    """(0, 0) 表示引用层，(编号, 宽度) 表示列表项续行所需列数。围栏正文只剥离已有容器。"""
+    line = line.expandtabs(4)
+    for i, (item_id, width) in enumerate(prefixes):
+        if width and not line.strip():
+            if any(k == 0 for k, _ in prefixes[i + 1 :]):
+                del prefixes[i + 1 :]
+            return ""
+        if width and line.startswith(" " * width):
+            line = line[width:]
+        elif not item_id and (quote := re.match(r"^ {0,3}> ?", line)):
+            line = line[quote.end():]
+        else:
+            del prefixes[i:]
+            in_fence = False
+            break
+    if not in_fence:
+        depth = sum(1 for k, _ in prefixes if k == 0)
+        while True:
+            if depth < 16 and (quote := re.match(r"^ {0,3}> ?", line)):
+                depth += 1
+                prefixes.append((0, 0))
+                line = line[quote.end():]
+            elif (item := re.match(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:([ \t]*)$| {1,4}(?! )| )", line)) and (
+                item.group(1) is None or not re.fullmatch(r" {0,3}(?:[-*_][ \t]*){3,}", line)
+            ):
+                next_id[0] += 1
+                marker_w = item.start(1) + 1 if item.group(1) is not None else item.end()
+                prefixes.append((next_id[0], marker_w))
+                line = "" if item.group(1) is not None else line[item.end():]
+            else:
+                break
+    return line
+
+
+def _reply_outside_code(text: str, *, prose_only: bool) -> str:
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     out_lines: list[str] = []
+    prefixes: list[tuple[int, int]] = []
+    next_id = [0]
     fence_ch = ""
     fence_len = 0
-    for line in norm.split("\n"):
+    for raw in norm.split("\n"):
+        active = tuple(prefixes)
+        line = _strip_reply_containers(raw, prefixes, bool(fence_ch), next_id)
+        if fence_ch and tuple(prefixes) != active:
+            fence_ch = ""
         lead = len(line) - len(line.lstrip(" "))
         stripped = line[lead:]
         can_fence = lead <= 3 and not stripped.startswith("\t")
@@ -597,9 +647,12 @@ def _ends_with_dangling_colon_outside_code(text: str) -> bool:
                 if ch == "~" or "`" not in info:
                     fence_ch = ch
                     fence_len = run_len
-                    out_lines.append("\n[CODE_BLOCK]\n")
+                    out_lines.append("" if prose_only else "\n[CODE_BLOCK]\n")
                     continue
-            out_lines.append(line)
+            if not prose_only:
+                out_lines.append(raw)
+            elif all(k != 0 for k, _ in prefixes) and not stripped.startswith(">"):
+                out_lines.append(line)
         elif can_fence and stripped.startswith(fence_ch * fence_len):
             run_len = len(stripped) - len(stripped.lstrip(fence_ch))
             if run_len >= fence_len and not stripped[run_len:].strip():
@@ -636,7 +689,7 @@ def _ends_with_dangling_colon_outside_code(text: str) -> bool:
                 else:
                     p += 1
             if close_pos >= 0:
-                masked_parts.append("[CODE]")
+                masked_parts.append(" " if prose_only else "[CODE]")
                 i = close_pos
             else:
                 masked_parts.append(joined[i:j])
@@ -644,8 +697,71 @@ def _ends_with_dangling_colon_outside_code(text: str) -> bool:
         else:
             masked_parts.append(joined[i])
             i += 1
-    trimmed = "".join(masked_parts).rstrip()
-    return bool(trimmed) and trimmed[-1] in (":", "：")
+    return "".join(masked_parts).rstrip()
+
+
+def _ends_with_dangling_colon_outside_code(text: str) -> bool:
+    """保留代码占位符，防止代码前的冒号被误认为句末冒号。"""
+    return isinstance(text, str) and _reply_outside_code(text, prose_only=False).endswith((":", "："))
+
+
+_SENTENCE_EXCLUSION = re.compile(
+    r"若|如果|假如|当(?!前)|一旦|此前|之前|上次|刚才|曾|已收齐|已完成全部|已全部完成|已取消|"
+    r"示例|例如|比如|举例|假设|规则|请勿|请确认|请在|是否|建议|可能|"
+    r"\b(?:if|unless|previously|earlier|example|suppose|already completed)\b", re.I
+)
+_CLAIM_EXCLUSION = re.compile(
+    r"严禁|禁止|切勿|不要|不得|不必|不会|不能|不是|并未|无需|无须|不再|不用|已等到|"
+    r"未(?:设定|设置|启动|安排|开启|启用|创建|挂起|设好|设了|派发|派出|分派|发起|提交|调度|拉起|委派|派遣|使用|用|发)|"
+    r"没有|无法|别再|\b(?:never|not|no|without)\b|n['’]t\b", re.I
+)
+_TIMER_CLAIM = re.compile(
+    r"(?:已|正在|现在|我会|将|马上)[^不未勿没别无，,。！？!?；;\n]{0,12}"
+    r"(?:设定|设置|启动|安排|开启|启用|创建|挂起|设好|设了)[^不未勿没别无，,。！？!?；;\n]{0,32}[定计]时器|"
+    r"[定计]时器[^不未勿没别无，,。！？!?；;\n]{0,8}(?:已(?:经)?|即将)(?:设定|设置|设好|启动|安排|开启|创建|就绪)|"
+    r"(?:^|[，,]|将|我会|我在|预计在|再过|等待|定于|计划在)\s*(?:[在于]\s*)?"
+    r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百半]+)\s*(?:秒钟?|分钟?|小时)后"
+    r"(?:我|会|将|再|自动|继续|重新|进行|定时|回来|再次|[，,\s]){0,12}(?:轮询|检查|跟进|查询|查看|复查)|"
+    r"\b(?:i(?:['’]ve| have| will|['’]ll)?|we(?:['’]ve| have| will|['’]ll)?)\s+"
+    r"(?:(?:set|started|start|scheduled|schedule)\b(?:(?![,;.\n]|\b(?:not|no|never|without)\b).){0,28}\btimer\b|"
+    r"(?:poll|check|follow up)\b(?:(?![,;.\n]|\b(?:not|no|never|without)\b).){0,24}\bin \d+\s*(?:seconds?|minutes?)\b)", re.I
+)
+_TASK_CLAIM = re.compile(
+    r"(?:已(?:经)?|刚刚|我刚)[^不未勿没别无，,。！？!?；;\n]{0,12}(?:派发|派出|分派|发起|启动|提交|安排|调度|拉起|创建|开启|委派|派遣)[^不未勿没别无，,。！？!?；;\n]{0,36}"
+    r"(?:子代理|子智能体|后台任务|后台进程|后台作业|子任务|sub[- ]?agents?)|"
+    r"(?:子代理|后台任务|后台进程|后台作业|子任务)[^不未勿没别无，,。！？!?；;\n]{0,10}已(?:经)?(?:派发|启动|派出|提交|运行|发出)|"
+    r"\b(?:launched|dispatched|started|spawned|submitted)\b(?:(?![,;.\n]|\b(?:not|no|never|without)\b).){0,36}\b(?:sub[- ]?agents?|background (?:tasks?|jobs?))\b", re.I
+)
+_WAIT_CLAIM = re.compile(
+    r"(?:等待|等候|等着|等其|待其|(?<!已)(?:待|等)(?![到齐完]))[^不未勿没别无，,。！？!?；;\n]{0,32}(?:回执|唤醒|返回|回复|回报|回传|回调|结果)|"
+    r"\b(?:await|wait)(?:ing)?\b(?:(?![,;.\n]|\b(?:not|no|never|without)\b).){0,40}\b(?:receipts?|wake[- ]?up|return|results?|replies|responses?)\b", re.I
+)
+_NEGATED_WAIT = re.compile(
+    r"(?:不再|不用|不必|无需|无须|切勿|不要|不得|不会|并未|没有|未|不|别)[^，,]{0,6}(?:等待|等候|等着|等其|待其|待|等)|"
+    r"\b(?:no longer|not|never|without)\b[^,]{0,12}\b(?:await|wait)", re.I
+)
+
+
+def _has_unbacked_pending_action_claim(text: str) -> bool:
+    if not isinstance(text, str) or not text or "VERDICT:" in text.upper():
+        return False
+    prose = _reply_outside_code(text, prose_only=True)
+    if not prose or prose.endswith(("?", "？")):
+        return False
+    tail = re.split(r"\n[ \t]*\n", prose)[-1][-360:]
+    launched = False
+    for clause in re.split(r"[。！？!?；;\n]|(?<!\d)\.|\.(?!\d)", tail):
+        if _SENTENCE_EXCLUSION.search(clause):
+            continue
+        for sub in re.split(r"[，,]", clause):
+            if _CLAIM_EXCLUSION.search(sub):
+                continue
+            if _TIMER_CLAIM.search(sub):
+                return True
+            launched = launched or bool(_TASK_CLAIM.search(sub))
+            if launched and not _NEGATED_WAIT.search(sub) and _WAIT_CLAIM.search(sub):
+                return True
+    return False
 
 
 def _extract_clean_model_reply_text(row: dict[str, Any]) -> str | None:
@@ -731,16 +847,19 @@ def _read_transcript_tail_lines(target: Path, sessions: frozenset[str]) -> list[
         return None
 
 
-def _maybe_continue_agy_dangling_colon(
+def _maybe_guard_stop(
     client: str,
     payload: dict[str, Any],
     *,
     state_dir: Path,
 ) -> dict[str, Any]:
-    """仅对 Antigravity 主会话显式 NO_TOOL_CALL 且末条无工具模型回复于代码外以悬空冒号结尾时执行单次补发。"""
-    if client != "antigravity" or _in_peer_subagent():
+    """拦截本轮没有工具记录的挂起承诺。悬空冒号补发仅适用于 Antigravity。"""
+    agy = client == "antigravity"
+    if client not in ("antigravity", "codex", "claude") or _in_peer_subagent():
         return {}
-    plugin_root = HOOKS_DIR.parent
+    if _has_stop_continuation_or_error(payload, check_reason=not agy) or (agy and not _is_explicit_no_tool_call_stop(payload)):
+        return {}
+    plugin_root = HOOKS_DIR.parent if agy else None
     sub_st: dict[str, Any] = {}
     ws_cwd = transcript.resolve_workspace_cwd(payload, plugin_root=plugin_root, _status=sub_st)
     sid = transcript._declared_session(payload)
@@ -751,8 +870,6 @@ def _maybe_continue_agy_dangling_colon(
         or sub_st.get("read_failed")
         or any(transcript._hidden_or_delegated(obj) for obj in transcript._session_records(payload))
         or _is_injected_response_stop(payload)
-        or not _is_explicit_no_tool_call_stop(payload)
-        or _has_stop_continuation_or_error(payload)
     ):
         return {}
 
@@ -764,7 +881,7 @@ def _maybe_continue_agy_dangling_colon(
     if resolved is None or tp_st.get("read_failed"):
         return {}
     target = resolved
-    if resolved.name.lower() in ("transcript.jsonl", "transcript.jsonl.zst", "transcript.jsonl.zstd"):
+    if agy and resolved.name.lower() in ("transcript.jsonl", "transcript.jsonl.zst", "transcript.jsonl.zstd"):
         sib_st: dict[str, Any] = {}
         sib = transcript.resolve_transcript_target(resolved.parent / "transcript_full.jsonl", _status=sib_st)
         if sib_st.get("read_failed"):
@@ -778,7 +895,11 @@ def _maybe_continue_agy_dangling_colon(
         return {}
 
     prior_turn_id = "__init__"
+    pending_user_turn_id = ""
+    found_user_turn_start = dispatched_tool_since_user = False
+    seen_users: dict[str, None] = {}
     last_valid: tuple[int, bytes, dict[str, Any]] | None = None
+    last_assistant: tuple[int, bytes, dict[str, Any]] | None = None
     tail_bad = False
     for line_start, _line_end, raw_line, _complete in tail_lines:
         if not raw_line.strip():
@@ -786,29 +907,59 @@ def _maybe_continue_agy_dangling_colon(
         try:
             row = json.loads(raw_line.decode("utf-8", errors="replace"))
         except (ValueError, RecursionError):
-            tail_bad = True
-            last_valid = None
-            continue
+            row = None
         if not isinstance(row, dict):
             tail_bad = True
+            found_user_turn_start = False
             last_valid = None
             continue
         tail_bad = False
-        if not transcript._same_session(row, sessions) or transcript._is_auxiliary_row(row, include_host_steps=False):
+        if not transcript._same_session(row, sessions):
+            continue
+        kind_norm = str(row.get("type") or "").strip().casefold().removeprefix("cortex_step_type_")
+        tool_step = transcript._is_tool_response_row(row) or transcript._row_dispatches_tool(row) or kind_norm == "generic"
+        has_tool = tool_step or any(
+            transcript._has_tool_calls_field(obj)
+            or str(obj.get("type") or "").casefold().endswith(("_call", "_call_output", "tool_use", "tool_result"))
+            for obj in transcript._message_records(row)
+        )
+        if has_tool:
+            dispatched_tool_since_user = True
+        if transcript._is_auxiliary_row(row, include_host_steps=False):
             continue
         marker = hashlib.sha256(f"{line_start}:".encode() + raw_line.strip()).hexdigest()[:32]
-        if transcript._record_user_text(row, sessions) or transcript._is_reactive_wakeup_row(row):
+        user_text = transcript._record_user_text(row, sessions)
+        if user_text or transcript._is_reactive_wakeup_row(row):
             prior_turn_id = marker
             last_valid = (line_start, raw_line, row)
+            if not has_tool and not (user_text and transcript._repeated_step(
+                row, transcript._turn_digest(row, user_text), seen_users
+            )):
+                found_user_turn_start = True
+                dispatched_tool_since_user = False
+                pending_user_turn_id = transcript.user_turn_key(row) or marker
+                last_assistant = None
             continue
         if transcript._is_auxiliary_row(row, include_host_steps=True):
             continue
-        kind_norm = str(row.get("type") or "").strip().casefold().removeprefix("cortex_step_type_")
-        if transcript._is_tool_response_row(row) or transcript._row_dispatches_tool(row) or kind_norm == "generic":
+        if tool_step:
             prior_turn_id = marker
+        if any(transcript._row_interrupted(obj) or _has_error_field("isError", obj.get("isError"))
+               for obj in transcript._message_records(row)):
+            found_user_turn_start = False
         last_valid = (line_start, raw_line, row)
+        if transcript._row_is_assistant_step(row):
+            last_assistant = last_valid
 
     if tail_bad or last_valid is None:
+        return {}
+    pending = (
+        found_user_turn_start and not dispatched_tool_since_user and last_assistant is not None
+        and (not agy or not _has_stop_continuation_or_error(payload))
+        and any(isinstance(payload.get(k), str) and payload[k].strip() == tp_raw for k in ("transcript_path", "transcriptPath"))
+        and (target == resolved or _read_transcript_tail_lines(resolved, sessions) is not None)
+    )
+    if not agy and not pending:
         return {}
     last_start, last_raw, last_row = last_valid
     if (
@@ -822,15 +973,28 @@ def _maybe_continue_agy_dangling_colon(
         )
     ):
         return {}
-    resp_text = _extract_clean_model_reply_text(last_row)
-    if resp_text is None or not _ends_with_dangling_colon_outside_code(resp_text):
+    resp_text = _extract_clean_model_reply_text(last_row) if agy else None
+    colon = bool(resp_text and _ends_with_dangling_colon_outside_code(resp_text))
+    if not colon and not pending:
         return {}
 
     turn_txt, _has_thought, has_tool_call, interrupted = transcript.inspect_last_assistant_turn(
         target, sid, _path_verified=True
     )
-    if has_tool_call or interrupted or not _ends_with_dangling_colon_outside_code(turn_txt):
+    if has_tool_call or interrupted:
         return {}
+    if colon:
+        if not _ends_with_dangling_colon_outside_code(turn_txt):
+            return {}
+        pending = False
+    elif last_assistant is not None:
+        last_start, last_raw, last_row = last_assistant
+        reply = _extract_clean_model_reply_text(last_row)
+        # Codex 的事件和响应项可能重复记录同一条回复。
+        if not reply or not turn_txt.strip().endswith(reply.strip()) or "VERDICT:" in turn_txt.upper():
+            return {}
+        if not _has_unbacked_pending_action_claim(reply):
+            return {}
 
     pr_dict = last_row["plannerResponse"] if isinstance(last_row.get("plannerResponse"), dict) else {}
     row_step = last_row.get("step_index", last_row.get("stepIndex", pr_dict.get("step_index", pr_dict.get("stepIndex"))))
@@ -854,6 +1018,7 @@ def _maybe_continue_agy_dangling_colon(
             clean_meta = core.strip_win_extended_drive(meta_path).expanduser().absolute()
             if not core.is_safe_local_path(clean_meta):
                 return {}
+            prev: dict[str, Any] = {}
             if os.path.lexists(core.win_fs_path(clean_meta)):
                 try:
                     prev = json.loads(core.read_bounded_bytes(clean_meta, 8192).decode("utf-8-sig"))
@@ -863,6 +1028,7 @@ def _maybe_continue_agy_dangling_colon(
                     return {}
                 if (
                     prev.get("prior_turn_id") == prior_turn_id
+                    or (pending and prev.get("pending_user_turn_id") == pending_user_turn_id)
                     or prev.get("step_sig") == step_sig
                     or prev.get("row_sig") == row_sig
                 ):
@@ -876,9 +1042,12 @@ def _maybe_continue_agy_dangling_colon(
                 "step_sig": step_sig,
                 "row_sig": row_sig,
                 "prior_turn_id": prior_turn_id,
+                "pending_user_turn_id": pending_user_turn_id if pending else prev.get("pending_user_turn_id"),
                 "wall": time.time(),
             }
             core.atomic_write_json(clean_meta, record, reject_hardlink=True, dir_mode=0o700)
+            if pending:
+                return {"decision": "continue" if agy else "block", "reason": _PENDING_ACTION_REASON}
             return {"decision": "continue", "reason": _AGY_DANGLING_COLON_REASON}
     except (TimeoutError, OSError, ValueError):
         return {}
@@ -925,7 +1094,7 @@ def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) 
     if event == "PostToolUse":
         return recovery.handle_post_tool_use(payload, client=client, state_dir=state_dir, plugin_root=plugin_root)
     if event == "Stop":
-        cont = _maybe_continue_agy_dangling_colon(client, payload, state_dir=state_dir)
+        cont = _maybe_guard_stop(client, payload, state_dir=state_dir)
         if cont:
             return cont
         _trigger_history_stop(client, payload, state_dir=state_dir)

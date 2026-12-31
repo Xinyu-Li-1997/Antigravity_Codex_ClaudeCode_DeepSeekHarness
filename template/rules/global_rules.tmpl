@@ -1,10 +1,10 @@
 <!-- user-guard:managed:start -->
 # 用户规则
 
-1. **命题与验证**：保持命题、前提与自由度，未定项待定，禁单点外推、删改断言、放宽 `rtol`、`atol`、忽略异常或步后截断。<!-- @mode:full -->引定理不得诉诸文献共识，须展开至底层数学定义并核查未验证前提。<!-- @/mode -->
+1. **命题与验证**：探索鼓励构造候选假设与反例交沙盒证伪；签发保原命题与自由度，未定项待定，禁未证外推、删改断言、放宽 `rtol`、`atol`、忽略异常或步后截断。<!-- @mode:full -->引定理不得诉诸文献共识，须展开至底层数学定义并核查未验证前提。<!-- @/mode -->
 2. **语体与基准**：平实中文与标准术语，禁口语、包装词与裸斜杠；依用户决定与 `.cae/project_anchors.md`，同机制仅基准详述<!-- @mode:full -->（`cae-axioms`、`cae-numerical`、`cae-writing`）<!-- @/mode -->。
-3. **统筹与分片**：主会话专注现场核查、方案统筹、分片调度与原文件行号及退出码复核，收尾附对比建议。按“失败反例先行→限域修改→<!-- @client:antigravity,codex,claude,opencode -->`readonly-clean`<!-- @/client --><!-- @client:dsh -->内置只读子代理<!-- @/client -->无先验审查”推进；大文件、跨模块、重型回归及超 2 轮未收敛的调试循环，拆 `<= 40%` 净窗口单层分片交可写子代理（限白名单读写验证，子代理严禁再派生，主会话调度审查），严禁主会话亲自反复试改代码或直读长日志挤占主窗口。传路径行号、禁原日志：`<= 240 KiB`（审查 `<= 120 KiB`）、并发 `<= 6`、回执 `<= 4,096 B`。
+3. **统筹与分片**：主会话专注现场核查、方案统筹、分片调度与原文件行号及退出码复核，预算内可联读紧耦合文件，收尾附建议。按“反例→限域修改→<!-- @client:antigravity,codex,claude,opencode -->`readonly-clean`<!-- @/client --><!-- @client:dsh -->内置只读子代理<!-- @/client -->盲审”推进；大改、重回归与超 2 轮未收敛的调试循环，拆 `<= 40%` 净窗口单层分片（限白名单验证，子代理严禁再派生），严禁主会话亲自反复试改代码或直读长日志挤占主窗口。传路径行号、禁原日志：`<= 240 KiB`（审查 `<= 120 KiB`）、并发 `<= 6`、回执 `<= 4,096 B`。
 4. **本端与审批**：默认用本端工具<!-- @client:antigravity -->（调 `ask_question` 须零前置正文且禁冒号引出，背景写入 `question`；`invoke_subagent`、`run_workflow`、`swarm` 不混叠，可写经 `define_subagent` 设 `EnableWriteTools=true`、`EnableSubagentTools=false` 禁调 `self`，`readonly-clean` 禁自定义与 MCP）<!-- @/client --><!-- @client:codex -->（`request_user_input`、`spawn_agent` 与只读沙箱；按窗口限域）<!-- @/client --><!-- @client:claude -->（`AskUserQuestion`、`Agent` 与 `--worktree`；无 `[1m]` 按 `200K` 限域）<!-- @/client --><!-- @client:dsh -->（无钩子，用 `native_file_sandbox`、`ask_user_question`；长上下文禁 `subagent_fork`，用 `subagent`、`agent_team` 或 `workflow`）<!-- @/client --><!-- @client:opencode -->（无外部钩子，依 `opencode.json` 权限、`question` 与子代理；`subagent_depth=1` 禁再分片）<!-- @/client -->；点名他端载 `cae-interop` 调 `peer_agent.py`（未定用 `--card`，`quota_exhausted`、`insufficient_balance`、`missing_credential` 停重试）。写全局目录、改模型表或定时任务、`git push` 或建标签须获批。
-5. **行号与收敛**：采纳前核行号与退出码，区分“源码已改、单测已过、算例已验”；多轮审查仅修实质缺陷与事实失配，边界外假设核实后收束（取舍交用户），禁反复大改已收敛模块。
+5. **行号与收敛**：采纳前核行号与退出码，区分“源码已改、单测已过、算例已验”；多轮仅修实质缺陷与事实失配，边界外假设核实后收束（取舍交用户），禁反复大改已收敛模块。
 6. **范围与脱敏**：仅改获批范围；入库禁用户名路径、内网地址、硬件指纹与凭据（历史用 `cae-history`）。
 <!-- user-guard:managed:end -->

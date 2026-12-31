@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import sys
+import time
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -1253,6 +1254,25 @@ def _build_agy_user_markdown_health(state_dir: Path, act: dict[str, Any], st: di
     return f"{prefix} 当前会话{'、'.join(reasons)}；{advice}"
 
 
+def _ensure_session_start(st: dict[str, Any]) -> bool:
+    if session_store._session_start_timestamp(st) is not None:
+        return False
+    st["session_started_at"] = time.time()
+    return True
+
+
+def _session_receipts(
+    cwd: Path, st: dict[str, Any], explicit: list[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    head = session_store._git_head_commit_timestamp(cwd)
+    return load_recent_receipt_objects(
+        cwd, explicit, max_items=64,
+        min_timestamp=max(head, time.time() - 7 * 86400) if head is not None else None,
+        session_started_at=session_store._session_start_timestamp(st),
+        exclude_alert_keys=set(st.get("alerted_receipt_keys") or ()),
+    )
+
+
 def build_recovery_context(
     cwd: Path,
     payload: dict[str, Any],
@@ -1285,9 +1305,8 @@ def build_recovery_context(
         return ""
 
     sid = _extract_session_id(payload)
-    receipt_objs, orphan_lines = load_recent_receipt_objects(
-        cwd, _extract_explicit_receipts(payload, recent_receipts), max_items=64,
-    )
+    st = _state if _state is not None else (load_phase_anchor_state(state_dir, sid) if sid else {})
+    receipt_objs, orphan_lines = _session_receipts(cwd, st, _extract_explicit_receipts(payload, recent_receipts))
     orphan_lines = orphan_lines[:8]
     tp_status: dict[str, Any] = {}
     if _transcript_path is _UNSET:
@@ -1321,7 +1340,6 @@ def build_recovery_context(
     )
     if _meta is not None and (act.get("read_failed") or uw_status.get("read_failed")):
         _meta["read_failed"] = True
-    st = _state if _state is not None else (load_phase_anchor_state(state_dir, sid) if sid else {})
     if client == "antigravity":
         _suppress_health = True
     health_hits: set[str] = set()
@@ -1606,7 +1624,7 @@ def handle_prompt_submit(
             if not state_ok:
                 return {}
             uw_st: dict[str, Any] = {}
-            prompt_digest_updated = False
+            state_changed = _ensure_session_start(st)
             tx_events: list[tuple[str, str, bool]] = []
             prev_cursor = st.get("cursor") if isinstance(st.get("cursor"), dict) else None
             cursor_migrated = isinstance(prev_cursor, dict) and not all(
@@ -1696,7 +1714,7 @@ def handle_prompt_submit(
                     if digest != st.get("last_recorded_prompt_digest") or turn_key != prev_key:
                         st["last_recorded_prompt_digest"] = digest
                         st["last_recorded_turn_key"] = turn_key
-                        prompt_digest_updated = True
+                        state_changed = True
 
             cursor_changed = tp_verified and client == "antigravity" and st["cursor"] != prev_cursor
 
@@ -1717,7 +1735,7 @@ def handle_prompt_submit(
                     if bool(rec_meta.get("budget_starved")) and not ctx:
                         _commit_session_turn(
                             state_dir, sid, pending_prompts, st,
-                            need_state_save=bool(prompt_digest_updated or cursor_changed),
+                            need_state_save=bool(state_changed or cursor_changed),
                         )
                         return {}
                     st["compaction_count"] = max(
@@ -1736,13 +1754,11 @@ def handle_prompt_submit(
             if is_agy_followup:
                 _commit_session_turn(
                     state_dir, sid, pending_prompts, st,
-                    need_state_save=bool(prompt_digest_updated or cursor_changed),
+                    need_state_save=bool(state_changed or cursor_changed),
                 )
                 return {}
 
-            receipt_objs, _orphans = load_recent_receipt_objects(
-                cwd, _extract_explicit_receipts(payload), max_items=64,
-            )
+            receipt_objs, _orphans = _session_receipts(cwd, st, _extract_explicit_receipts(payload))
             seen_keys = set(st.get("alerted_receipt_keys") or ())
             cur_keys: list[str] = []
             top_alert = build_top_receipt_alert(
@@ -1800,7 +1816,7 @@ def handle_prompt_submit(
                     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": saturation_note}}
 
             need_save = bool(
-                prompt_digest_updated
+                state_changed
                 or cursor_changed
                 or (
                     tp_verified
@@ -1872,7 +1888,7 @@ def handle_session_start(
         if sid and not can_persist:
             return {}
         act: dict[str, Any] | None = None
-        dirty = False
+        dirty = can_persist and _ensure_session_start(st)
         orig_compactions = int(st.get("compaction_count", 0))
         orig_sat = bool(st.get("saturation_advisory_emitted", False))
         orig_adv_cp = int(st.get("last_health_advisory_compaction", 0))
@@ -1982,9 +1998,7 @@ def handle_session_start(
                     ):
                         dirty = True
         else:
-            receipt_objs, _orphans = load_recent_receipt_objects(
-                cwd, _extract_explicit_receipts(payload), max_items=64,
-            )
+            receipt_objs, _orphans = _session_receipts(cwd, st, _extract_explicit_receipts(payload))
             seen_keys = set(st.get("alerted_receipt_keys") or ()) if can_persist else set()
             top_alert = build_top_receipt_alert(
                 receipt_objs, max_chars=min(budget, 900, max(240, budget * 2 // 5)),
@@ -1993,7 +2007,7 @@ def handle_session_start(
             anchor_room = max(0, budget - (len(top_alert) + 2 if top_alert else 0))
             anchors = (
                 ""
-                if (can_persist and st.get("anchors_injected"))
+                if anchor_room < 64 or (can_persist and st.get("anchors_injected"))
                 else load_project_anchors(cwd, max_bytes=min(DEFAULT_ANCHOR_BUDGET, anchor_room))
             )
             ctx = "\n\n".join(b for b in (top_alert, anchors) if b)
