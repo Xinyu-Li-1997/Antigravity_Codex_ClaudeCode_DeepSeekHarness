@@ -120,6 +120,6 @@ python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
    {{HISTORY_CMD}} status
    {{HISTORY_CMD}} since --after 2026-12-01T00:00:00Z --until 2026-12-25T00:00:00Z --cwd . --with-user-turns --limit 30
    ```
-   更新 `last_reorganized_at` 至本次查询截止时刻前，先确认 `local_capture_ok` 与 `local_index_ok` 均为 `true`，`cloud_sync_status` 为 `ok` 或纯本机模式的 `unconfigured`。固定时间窗和筛选条件，传入上一页的 `next_cursor` 遍历会话摘要。各页须返回 `status: ok`，末页 `next_cursor` 为 `null` 且 `omitted_sessions` 为 0。逐个检查会话的 `omitted_turns` 和 `truncated`，回查归档正文核实省略或截断的发言。若首页没有匹配会话，须确认 `status` 与 `reason` 均为 `no_match` 且 `total_matched` 为 0。查询失败时保留原时间戳。
+   更新 `last_reorganized_at` 至不晚于最近一次成功同步时刻的本次查询截止时刻前，先确认 `local_capture_ok` 与 `local_index_ok` 均为 `true`，`cloud_sync_status` 为 `ok` 或纯本机模式的 `unconfigured`。固定时间窗和筛选条件，传入上一页的 `next_cursor` 遍历会话摘要。各页须返回 `status: ok`，末页 `next_cursor` 为 `null` 且 `omitted_sessions` 为 0。逐个检查会话的 `omitted_turns` 和 `truncated`，回查归档正文核实省略或截断的发言。若首页没有匹配会话，须确认 `status` 与 `reason` 均为 `no_match` 且 `total_matched` 为 0。查询失败时保留原时间戳。
 2. **四节结构起草**：保持两项头部元数据（`active_batch_id`、`last_reorganized_at`）与新默认通用四节二级标题结构——**`一、研究命题与前提假设`**、**`二、当前数据批次与基准文件索引`**、**`三、工作表示、实现约定与适用边界`**、**`四、已否决方案与待抽提反例`**（核验器同时整组向下兼容旧版四节标题，拒绝半新半旧混用）。第一节仅记录原问题定义、允许调用的信息边界、开放参数与未缩放原问题终验判据，不混入具体代码路径或内部工作表示；第二节仅保留指向工作区内真实文件的相对链接，不抄录易过期的测试条数或本机绝对路径。
 3. **静态检查与确认替换**：先写入临时草稿并运行 `audit-anchors --file .cae/project_anchors.draft.md --repo-root .`，确认零违规并经用户批准后原子替换 `.cae/project_anchors.md`（无需重跑 `lock-project`）。

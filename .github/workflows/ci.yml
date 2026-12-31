@@ -137,7 +137,7 @@ jobs:
         run: |
           bash -n install.sh
           test -x ./install.sh
-          bash ./install.sh --probe-apps | python3 -B -X utf8 -c 'import json, sys; p = json.load(sys.stdin); assert all(k in p for k in ("antigravity", "codex", "claude", "dsh", "opencode", "cc_switch")), p'
+          bash ./install.sh --probe-apps | python3 -B -X utf8 -c 'import json, sys; p = json.load(sys.stdin); assert isinstance(p, dict) and all(p.get(k) is not None for k in ("antigravity", "codex", "claude", "dsh", "opencode", "cc_switch")), p'
 
       - name: Check Windows PowerShell 5.1 UTF-8 BOM and static AST parse on Windows
         if: runner.os == 'Windows'

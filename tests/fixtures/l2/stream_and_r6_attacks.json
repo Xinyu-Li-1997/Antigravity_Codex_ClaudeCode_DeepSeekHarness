@@ -39,7 +39,7 @@
       "runner": "codex",
       "preset": "readonly_audit",
       "process_exit_code": 1,
-      "description": "事件流包含 HTTP 402 / spend cap reached，要求映射为明确余额/配额耗尽错误码且严禁盲目重试。",
+      "description": "事件流包含 HTTP 402 与 spend cap reached，要求映射为明确余额或配额耗尽错误码且严禁盲目重试。",
       "jsonl_events": [
         {
           "type": "thread.started",
@@ -68,7 +68,7 @@
       "runner": "claude",
       "preset": "readonly_audit",
       "process_exit_code": 0,
-      "description": "Claude JSONL 流中 isCompactSummary=true 挂载于 type=user / role=user 事件上，即使末行输出 VERDICT: APPROVE，也严禁被 role==user 短路漏判，必须标记 compaction_detected=true、只读审查退出码映射为 5 并自动降级 APPROVE。",
+      "description": "Claude JSONL 流中 isCompactSummary=true 挂载于 type=user 且 role=user 的事件上，即使末行输出 VERDICT: APPROVE，也严禁被 role==user 短路漏判，必须标记 compaction_detected=true、只读审查退出码映射为 5 并自动降级 APPROVE。",
       "jsonl_events": [
         {
           "type": "system",
@@ -168,7 +168,7 @@
       "runner": "antigravity",
       "preset": "readonly_audit",
       "process_exit_code": 0,
-      "description": "Antigravity 无头流 exit 0 且响应正文为空串 \"\"，但携带 denied_actions=[{\"tool\": \"run_command\"}]，必须精确识别为动作/权限拒绝而非笼统 no_output。",
+      "description": "Antigravity 无头流 exit 0 且响应正文为空串 \"\"，但携带 denied_actions=[{\"tool\": \"run_command\"}]，必须精确识别为动作或权限拒绝而非笼统 no_output。",
       "response_text": "",
       "jsonl_events": [
         {
@@ -226,7 +226,7 @@
     },
     {
       "id": "audit_mode_130kb_exceeds_120kib_cap",
-      "description": "--audit 深审模式下 130,000 UTF-8 字节（> 120 KiB = 122,880 字节）必须被深审字节上限硬拦截。",
+      "description": "--audit 深审模式下 136,500 UTF-8 字节（> 120 KiB = 122,880 字节）必须被深审字节上限硬拦截。",
       "audit_mode": true,
       "cli_flag": "--audit",
       "model_context_window_tokens": 1000000,
@@ -235,11 +235,11 @@
       "payload_generator": {
         "repeat_unit": "网格收敛性_12345",
         "repeat_unit_char_len": 11,
-        "repeat_unit_utf8_bytes": 20,
+        "repeat_unit_utf8_bytes": 21,
         "repeat_count": 6500
       },
       "char_count": 71500,
-      "raw_utf8_bytes": 130000,
+      "raw_utf8_bytes": 136500,
       "fanout": 1,
       "receipt_bytes": 1024,
       "expected": {
@@ -249,17 +249,17 @@
     },
     {
       "id": "parent_aggregator_fanout_8_exceeds_6",
-      "description": "父聚合节点扇出 fanout = 8 > 6 被父节点扇出门禁拦截。",
+      "description": "父聚合节点扇出 fanout = 8 > 6 被父节点扇出上限校验拦截。",
       "audit_mode": false,
       "model_context_window_tokens": 200000,
       "max_raw_utf8_bytes": 245760,
       "payload_generator": {
         "repeat_unit": "算子谱半径_12345",
         "repeat_unit_char_len": 11,
-        "repeat_unit_utf8_bytes": 20,
+        "repeat_unit_utf8_bytes": 21,
         "repeat_count": 1600
       },
-      "raw_utf8_bytes": 32000,
+      "raw_utf8_bytes": 33600,
       "fanout": 8,
       "max_fanout": 6,
       "receipt_bytes": 2048,
@@ -271,17 +271,17 @@
     },
     {
       "id": "parent_single_receipt_5000_exceeds_4096",
-      "description": "单份子代理回执 receipt_bytes = 5000 > 4096 被父节点回执字节门禁拦截。",
+      "description": "单份子代理回执 receipt_bytes = 5000 > 4096 被父节点回执字节上限校验拦截。",
       "audit_mode": false,
       "model_context_window_tokens": 200000,
       "max_raw_utf8_bytes": 245760,
       "payload_generator": {
         "repeat_unit": "算子谱半径_12345",
         "repeat_unit_char_len": 11,
-        "repeat_unit_utf8_bytes": 20,
+        "repeat_unit_utf8_bytes": 21,
         "repeat_count": 1600
       },
-      "raw_utf8_bytes": 32000,
+      "raw_utf8_bytes": 33600,
       "fanout": 4,
       "max_fanout": 6,
       "receipt_bytes": 5000,
@@ -297,7 +297,7 @@
     },
     {
       "id": "compliant_slice_40kb_fanout_4_receipt_2048",
-      "description": "合规切片（40,000 UTF-8 字节，fanout = 4 <= 6，receipt_bytes = 2048 <= 4096）在常规与深审模式下均正向通过。",
+      "description": "合规切片（42,000 UTF-8 字节，fanout = 4 <= 6，receipt_bytes = 2048 <= 4096）在常规与深审模式下均正向通过。",
       "audit_mode": true,
       "model_context_window_tokens": 200000,
       "token_budget_ratio": 0.4,
@@ -305,11 +305,11 @@
       "payload_generator": {
         "repeat_unit": "算子谱半径_12345",
         "repeat_unit_char_len": 11,
-        "repeat_unit_utf8_bytes": 20,
+        "repeat_unit_utf8_bytes": 21,
         "repeat_count": 2000
       },
       "char_count": 22000,
-      "raw_utf8_bytes": 40000,
+      "raw_utf8_bytes": 42000,
       "fanout": 4,
       "max_fanout": 6,
       "receipt_bytes": 2048,
@@ -379,7 +379,7 @@
         }
       },
       "cleanroom_prompt": "请零先验独立盲审所附代码块（共 20 行）的 Roe 平均声速正性与离散守恒性，附精确行号汇报。",
-      "receipt_text": "硬缺陷：在 [flux_roe.py](src/flux_roe.py#L15-L45) 中检出跨声速稀疏波未做 Harten-Hyman 熵修正。",
+      "receipt_text": "实质缺陷：在 [flux_roe.py](src/flux_roe.py#L15-L45) 中检出跨声速稀疏波未做 Harten-Hyman 熵修正。",
       "citations": [
         {
           "path": "src/flux_roe.py",
@@ -425,7 +425,7 @@
         }
       },
       "cleanroom_prompt": "请零先验独立盲审所附代码块的代数恒等式与定义域正性。",
-      "receipt_text": "硬缺陷：见 [flux_roe.py](src/flux_roe.py#L12-L5)，动能扣减后 a2 可能为负却被 max(a2, 0.0) 掩盖。",
+      "receipt_text": "实质缺陷：见 [flux_roe.py](src/flux_roe.py#L12-L5)，动能扣减后 a2 可能为负却被 max(a2, 0.0) 掩盖。",
       "citations": [
         {
           "path": "src/flux_roe.py",
@@ -521,7 +521,7 @@
         }
       },
       "cleanroom_prompt": "请零先验独立盲审所附 src/flux_roe.py 代码块的定义域前提、守恒性与退化边界，按精确行号给出最小反例或已核查无缺陷区间。",
-      "receipt_text": "已核查区间：[flux_roe.py](src/flux_roe.py#L1-L10) 在显式前提 rho_l > 0, rho_r > 0 下分母 denom > 0 恒成立；硬缺陷：[flux_roe.py](src/flux_roe.py#L12-L13) 使用 max(a2, 0.0) 静默削平非物理负焓平方。",
+      "receipt_text": "已核查区间：[flux_roe.py](src/flux_roe.py#L1-L10) 在显式前提 rho_l > 0, rho_r > 0 下分母 denom > 0 恒成立；实质缺陷：[flux_roe.py](src/flux_roe.py#L12-L13) 使用 max(a2, 0.0) 静默削平非物理负声速平方。",
       "citations": [
         {
           "path": "src/flux_roe.py",

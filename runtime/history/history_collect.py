@@ -1614,7 +1614,6 @@ def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
                 path_st = None
             if path_st is not None:
                 if _cached_exclusion(cfg, eff_excl, {path: path_st}):
-                    _mark_excluded_file(cfg, path, st=path_st, issues=issues)
                     return
                 if isinstance(stat_cache, dict) and store.is_negative_stat_cached(stat_cache, path, path_st):
                     return
@@ -1744,7 +1743,6 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 present.add(key)
                 before = store.regular(path)
                 if _cached_exclusion(cfg, eff_excl, {path: before}):
-                    _mark_excluded_file(cfg, path, st=before, issues=issues)
                     if client == "codex":
                         sid = batch[0]["logical_sid"] or path_to_sid.get(os.path.normcase(str(path.absolute())))
                         if sid:

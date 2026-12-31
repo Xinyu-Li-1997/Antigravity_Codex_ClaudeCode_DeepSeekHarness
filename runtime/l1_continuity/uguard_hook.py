@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""Antigravity、Codex 与 Claude Code 共用的零阻断生命周期钩子入口（连续性恢复与分离式历史归档，无 PreToolUse）。"""
+"""Antigravity、Codex 与 Claude Code 共用的生命周期钩子入口（连续性恢复、Antigravity 悬空冒号单次补发与分离式历史归档，无 PreToolUse）。"""
 
 from __future__ import annotations
 
@@ -168,7 +168,12 @@ def _find_history_cli() -> Path | None:
 
 
 _INJECTED_STOP_KEYS = (
-    "terminalStepType", "terminal_step_type", "terminationReason", "stopReason", "stop_reason", "stepType",
+    "terminalStepType", "terminal_step_type", "terminationReason", "termination_reason",
+    "stopReason", "stop_reason", "stepType",
+)
+_AGY_DANGLING_COLON_REASON = (
+    "上一轮回复以悬空冒号结尾且未发起工具调用；"
+    "若拟调用 ask_question 或其他工具，请零前置正文立即调用，否则请补全正文收尾。"
 )
 
 
@@ -378,9 +383,11 @@ _STOP_NESTED_CONTAINERS = _STOP_JSON_TOOL_CONTAINERS | {
     "internal_chat_message_metadata_passthrough", "toolCalls", "tool_calls",
 }
 _STOP_NESTED_SCALARS = frozenset({
-    *transcript._SESSION_FIELDS, "id", "trajectoryId", *_INJECTED_STOP_KEYS,
-    "agent_id", "agentId", "parentConversationId", "workflowId", "swarmId", "isSidechain",
-    "isMeta", "isCompactSummary", "hidden", "isHidden", "source", "visible", "visibility", "channel", "thought",
+    *transcript._SESSION_FIELDS, "id", "trajectoryId", *_INJECTED_STOP_KEYS, "termination_reason",
+    "continuationActive", "executionNum", "stepCount", "error", "isError", "is_error",
+    "agent_id", "agentId", "parentConversationId", "workflowId", "swarmId", "isSidechain", "is_sidechain",
+    "isMeta", "is_meta", "isCompactSummary", "is_compact_summary", "hidden", "isHidden", "is_hidden",
+    "source", "visible", "visibility", "channel", "thought",
 })
 
 
@@ -426,13 +433,15 @@ def _stop_prefix(raw: bytes) -> dict[str, Any]:
     if not text.startswith("{"):
         return {}
     keep = {
-        *transcript._SESSION_FIELDS, "trajectoryId", "workspacePaths", "workspace_paths",
+        *transcript._SESSION_FIELDS, "trajectoryId", "type", "workspacePaths", "workspace_paths",
         "workspaceRoots", "workspace_roots", "cwd", "projectDir", "workspace",
         "transcriptPath", "transcript_path", "transcript", "artifactDirectoryPath", "artifact_directory_path",
-        "executionNum", "terminationReason", "fullyIdle", "continuationActive", "stepCount",
+        "executionNum", "terminationReason", "termination_reason", "fullyIdle", "continuationActive", "stepCount",
         "stopReason", "stop_reason", "terminalStepType", "terminal_step_type", "stepType",
+        "error", "isError", "is_error",
         "agent_id", "agentId", "rootConversationId", "parentConversationId", "workflowId", "swarmId",
-        "isSidechain", "source", "hidden", "isHidden", "isMeta", "isCompactSummary",
+        "isSidechain", "is_sidechain", "source", "hidden", "isHidden", "is_hidden",
+        "isMeta", "is_meta", "isCompactSummary", "is_compact_summary",
         "visible", "visibility", "channel", "thought",
     }
     decoder = json.JSONDecoder()
@@ -494,6 +503,387 @@ def _read_stdin_payload(*, stop: bool = False) -> dict[str, Any]:
     return obj if isinstance(obj, dict) else {}
 
 
+def _is_active_flag(val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    if val is True:
+        return True
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().casefold() not in ("", "false", "0", "no", "off")
+    return bool(val)
+
+
+def _has_error_field(key: str, val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    if val is True:
+        return True
+    if key in ("isError", "is_error"):
+        return _is_active_flag(val)
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (dict, list, tuple, set, frozenset)):
+        return bool(val)
+    if isinstance(val, (int, float)):
+        return val != 0
+    return True
+
+
+def _is_explicit_no_tool_call_stop(payload: dict[str, Any]) -> bool:
+    found = False
+    trusted: list[dict[str, Any]] = [payload]
+    for k in ("stopInfo", "terminalStep", "payload"):
+        sub = payload.get(k)
+        if isinstance(sub, dict):
+            trusted.append(sub)
+            for sk in ("stopInfo", "terminalStep"):
+                ssub = sub.get(sk)
+                if isinstance(ssub, dict):
+                    trusted.append(ssub)
+    for obj in trusted:
+        for key in ("terminationReason", "termination_reason"):
+            if key not in obj or obj[key] is None:
+                continue
+            raw = obj[key]
+            if not isinstance(raw, str):
+                return False
+            s = raw.strip()
+            if not s:
+                continue
+            if s.upper().removeprefix("EXECUTOR_TERMINATION_REASON_") != "NO_TOOL_CALL":
+                return False
+            found = True
+    return found
+
+
+def _has_stop_continuation_or_error(node: Any, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
+    if isinstance(node, dict):
+        if "continuationActive" in node and _is_active_flag(node["continuationActive"]):
+            return True
+        for ek in ("error", "isError", "is_error"):
+            if ek in node and _has_error_field(ek, node[ek]):
+                return True
+        for k, v in node.items():
+            if k == "userInput":
+                continue
+            if k in _STOP_NESTED_CONTAINERS and isinstance(v, (dict, list)) and _has_stop_continuation_or_error(v, depth + 1):
+                return True
+    elif isinstance(node, list):
+        return any(isinstance(x, (dict, list)) and _has_stop_continuation_or_error(x, depth + 1) for x in node)
+    return False
+
+
+def _ends_with_dangling_colon_outside_code(text: str) -> bool:
+    """将 CommonMark 代码围栏与行内反引号代码段替换为非冒号占位词后，检验尾部非空白末字符是否为冒号。"""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    out_lines: list[str] = []
+    fence_ch = ""
+    fence_len = 0
+    for line in norm.split("\n"):
+        lead = len(line) - len(line.lstrip(" "))
+        stripped = line[lead:]
+        can_fence = lead <= 3 and not stripped.startswith("\t")
+        if not fence_ch:
+            if can_fence and stripped.startswith(("```", "~~~")):
+                ch = stripped[0]
+                run_len = len(stripped) - len(stripped.lstrip(ch))
+                info = stripped[run_len:]
+                if ch == "~" or "`" not in info:
+                    fence_ch = ch
+                    fence_len = run_len
+                    out_lines.append("\n[CODE_BLOCK]\n")
+                    continue
+            out_lines.append(line)
+        elif can_fence and stripped.startswith(fence_ch * fence_len):
+            run_len = len(stripped) - len(stripped.lstrip(fence_ch))
+            if run_len >= fence_len and not stripped[run_len:].strip():
+                fence_ch = ""
+                fence_len = 0
+    joined = "\n".join(out_lines)
+    masked_parts: list[str] = []
+    i = 0
+    n = len(joined)
+    while i < n:
+        if joined[i] == "`":
+            j = i
+            while j < n and joined[j] == "`":
+                j += 1
+            tick_len = j - i
+            close_pos = -1
+            p = j
+            while p < n:
+                if joined[p] == "\n":
+                    r = p + 1
+                    while r < n and joined[r] in " \t":
+                        r += 1
+                    if r < n and joined[r] == "\n":
+                        break
+                    p += 1
+                elif joined[p] == "`":
+                    q = p
+                    while q < n and joined[q] == "`":
+                        q += 1
+                    if q - p == tick_len:
+                        close_pos = q
+                        break
+                    p = q
+                else:
+                    p += 1
+            if close_pos >= 0:
+                masked_parts.append("[CODE]")
+                i = close_pos
+            else:
+                masked_parts.append(joined[i:j])
+                i = j
+        else:
+            masked_parts.append(joined[i])
+            i += 1
+    trimmed = "".join(masked_parts).rstrip()
+    return bool(trimmed) and trimmed[-1] in (":", "：")
+
+
+def _extract_clean_model_reply_text(row: dict[str, Any]) -> str | None:
+    kind = str(row.get("type") or "").strip().casefold()
+    pay = row.get("payload") if isinstance(row.get("payload"), dict) else None
+    if kind in ("cortex_step_type_planner_response", "planner_response", "model_response") or isinstance(row.get("plannerResponse"), dict):
+        pr = row["plannerResponse"] if isinstance(row.get("plannerResponse"), dict) else row
+        if transcript._has_tool_calls_field(pr) or transcript._has_tool_calls_field(row) or isinstance(row.get("toolCall"), dict) or isinstance(pr.get("toolCall"), dict):
+            return None
+        c_pr = pr.get("content")
+        if isinstance(c_pr, list) and any(isinstance(b, dict) and str(b.get("type") or "").lower() in ("tool_use", "server_tool_use") for b in c_pr):
+            return None
+        for k in ("response", "text"):
+            if isinstance(pr.get(k), str) and pr[k].strip():
+                return pr[k]
+        txt = transcript._blocks_to_text(c_pr)
+        return txt if txt.strip() else None
+    if kind == "event_msg" and pay is not None:
+        if str(pay.get("type") or "").lower() == "agent_message" and isinstance(pay.get("message"), str) and pay["message"].strip():
+            if transcript._has_tool_calls_field(pay) or transcript._has_tool_calls_field(row):
+                return None
+            return pay["message"]
+        return None
+    if kind == "response_item" and pay is not None:
+        if str(pay.get("type") or "").lower() == "message" and str(pay.get("role") or "").lower() in ("assistant", "model"):
+            c_ri = pay.get("content")
+            if transcript._has_tool_calls_field(pay) or transcript._has_tool_calls_field(row):
+                return None
+            if isinstance(c_ri, list) and any(isinstance(b, dict) and str(b.get("type") or "").lower() in ("tool_use", "server_tool_use") for b in c_ri):
+                return None
+            txt = transcript._blocks_to_text(c_ri)
+            return txt if txt.strip() else None
+        return None
+    if kind in ("generic", "cortex_step_type_generic", "tool_call", "cortex_step_type_tool_call"):
+        return None
+    msg = row["message"] if isinstance(row.get("message"), dict) else row
+    if str(msg.get("role") or kind).strip().lower() not in ("assistant", "model"):
+        return None
+    if transcript._has_tool_calls_field(msg) or transcript._has_tool_calls_field(row):
+        return None
+    content = msg.get("content")
+    if isinstance(content, list) and any(isinstance(b, dict) and str(b.get("type") or "").lower() in ("tool_use", "server_tool_use") for b in content):
+        return None
+    for k in ("response", "text"):
+        if isinstance(msg.get(k), str) and msg[k].strip():
+            return msg[k]
+    txt = transcript._blocks_to_text(content)
+    return txt if txt.strip() else None
+
+
+def _read_transcript_tail_lines(target: Path, sessions: frozenset[str]) -> list[tuple[int, int, bytes, bool]] | None:
+    try:
+        if transcript._is_zstd_transcript(target):
+            first_box: list[bytes] = []
+            lines = list(transcript._iter_zstd_lf_lines(target, tail_bytes=262144, _first_line_out=first_box))
+            if first_box and transcript._reject_first_assistant_scan_line(first_box[0], sessions):
+                return None
+            return lines
+        fs_target = core.win_fs_path(target)
+        st_l = fs_target.lstat()
+        if transcript._is_unsafe_link_or_reparse_stat(st_l) or not stat.S_ISREG(st_l.st_mode):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with transcript._open_binary(fs_target, flags) as fp:
+            opened = os.fstat(fp.fileno())
+            if not os.path.samestat(st_l, opened) or not stat.S_ISREG(opened.st_mode):
+                return None
+            while (head_ln := fp.readline(core.CODEX_META_HEAD_BYTES + 1)):
+                if len(head_ln) > core.CODEX_META_HEAD_BYTES and not head_ln.endswith(b"\n"):
+                    return None
+                if head_ln.strip():
+                    if transcript._reject_first_assistant_scan_line(head_ln, sessions):
+                        return None
+                    break
+            start = max(0, opened.st_size - 262144)
+            if start > 0:
+                fp.seek(start - 1)
+                fp.readline()
+            else:
+                fp.seek(0)
+            return list(core.iter_jsonl_lf_lines(fp, start_offset=fp.tell()))
+    except (OSError, ValueError, EOFError, transcript.zstd.ZstdError):
+        return None
+
+
+def _maybe_continue_agy_dangling_colon(
+    client: str,
+    payload: dict[str, Any],
+    *,
+    state_dir: Path,
+) -> dict[str, Any]:
+    """仅对 Antigravity 主会话显式 NO_TOOL_CALL 且末条无工具模型回复于代码外以悬空冒号结尾时执行单次补发。"""
+    if client != "antigravity" or _in_peer_subagent():
+        return {}
+    plugin_root = HOOKS_DIR.parent
+    sub_st: dict[str, Any] = {}
+    ws_cwd = transcript.resolve_workspace_cwd(payload, plugin_root=plugin_root, _status=sub_st)
+    sid = transcript._declared_session(payload)
+    if (
+        sid is None
+        or sub_st.get("read_failed")
+        or transcript.is_subagent_payload(payload, client=client, workspace=ws_cwd, _status=sub_st)
+        or sub_st.get("read_failed")
+        or any(transcript._hidden_or_delegated(obj) for obj in transcript._session_records(payload))
+        or _is_injected_response_stop(payload)
+        or not _is_explicit_no_tool_call_stop(payload)
+        or _has_stop_continuation_or_error(payload)
+    ):
+        return {}
+
+    tp_raw = transcript._explicit_transcript_str(payload)
+    if not tp_raw:
+        return {}
+    tp_st: dict[str, Any] = {}
+    resolved = transcript.resolve_transcript_target(Path(tp_raw), _status=tp_st)
+    if resolved is None or tp_st.get("read_failed"):
+        return {}
+    target = resolved
+    if resolved.name.lower() in ("transcript.jsonl", "transcript.jsonl.zst", "transcript.jsonl.zstd"):
+        sib_st: dict[str, Any] = {}
+        sib = transcript.resolve_transcript_target(resolved.parent / "transcript_full.jsonl", _status=sib_st)
+        if sib_st.get("read_failed"):
+            return {}
+        if sib is not None:
+            target = sib
+
+    sessions = transcript._transcript_sessions(target, sid)
+    tail_lines = _read_transcript_tail_lines(target, sessions)
+    if not tail_lines:
+        return {}
+
+    prior_turn_id = "__init__"
+    last_valid: tuple[int, bytes, dict[str, Any]] | None = None
+    tail_bad = False
+    for line_start, _line_end, raw_line, _complete in tail_lines:
+        if not raw_line.strip():
+            continue
+        try:
+            row = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except (ValueError, RecursionError):
+            tail_bad = True
+            last_valid = None
+            continue
+        if not isinstance(row, dict):
+            tail_bad = True
+            last_valid = None
+            continue
+        tail_bad = False
+        if not transcript._same_session(row, sessions) or transcript._is_auxiliary_row(row, include_host_steps=False):
+            continue
+        marker = hashlib.sha256(f"{line_start}:".encode() + raw_line.strip()).hexdigest()[:32]
+        if transcript._record_user_text(row, sessions) or transcript._is_reactive_wakeup_row(row):
+            prior_turn_id = marker
+            last_valid = (line_start, raw_line, row)
+            continue
+        if transcript._is_auxiliary_row(row, include_host_steps=True):
+            continue
+        kind_norm = str(row.get("type") or "").strip().casefold().removeprefix("cortex_step_type_")
+        if transcript._is_tool_response_row(row) or transcript._row_dispatches_tool(row) or kind_norm == "generic":
+            prior_turn_id = marker
+        last_valid = (line_start, raw_line, row)
+
+    if tail_bad or last_valid is None:
+        return {}
+    last_start, last_raw, last_row = last_valid
+    if (
+        transcript._is_tool_response_row(last_row)
+        or transcript._row_dispatches_tool(last_row)
+        or transcript._record_user_text(last_row, sessions)
+        or transcript._is_reactive_wakeup_row(last_row)
+        or any(
+            transcript._row_interrupted(obj) or _has_error_field("isError", obj.get("isError"))
+            for obj in transcript._message_records(last_row)
+        )
+    ):
+        return {}
+    resp_text = _extract_clean_model_reply_text(last_row)
+    if resp_text is None or not _ends_with_dangling_colon_outside_code(resp_text):
+        return {}
+
+    turn_txt, _has_thought, has_tool_call, interrupted = transcript.inspect_last_assistant_turn(
+        target, sid, _path_verified=True
+    )
+    if has_tool_call or interrupted or not _ends_with_dangling_colon_outside_code(turn_txt):
+        return {}
+
+    pr_dict = last_row["plannerResponse"] if isinstance(last_row.get("plannerResponse"), dict) else {}
+    row_step = last_row.get("step_index", last_row.get("stepIndex", pr_dict.get("step_index", pr_dict.get("stepIndex"))))
+    exec_num = payload.get("executionNum", payload.get("stepCount"))
+    line_sha = hashlib.sha256(last_raw.strip()).hexdigest()
+    step_sig = hashlib.sha256(
+        json.dumps([row_step, exec_num, last_start, line_sha], ensure_ascii=False, default=str).encode("utf-8", errors="replace")
+    ).hexdigest()
+    row_sig = hashlib.sha256(
+        json.dumps([row_step, last_start, line_sha], ensure_ascii=False, default=str).encode("utf-8", errors="replace")
+    ).hexdigest()
+
+    skey = transcript.safe_session_key(sid, str(target))
+    if os.name == "nt" and skey != skey.lower():
+        skey = "~" + hashlib.sha256(skey.encode()).hexdigest()
+    guard_dir = state_dir / "agy_colon_guard"
+    lock_path = guard_dir / f".{skey}.lock"
+    meta_path = guard_dir / f"{skey}.json"
+    try:
+        with core.advisory_file_lock(lock_path, timeout_sec=0.2, dir_mode=0o700):
+            clean_meta = core.strip_win_extended_drive(meta_path).expanduser().absolute()
+            if not core.is_safe_local_path(clean_meta):
+                return {}
+            if os.path.lexists(core.win_fs_path(clean_meta)):
+                try:
+                    prev = json.loads(core.read_bounded_bytes(clean_meta, 8192).decode("utf-8-sig"))
+                except (OSError, ValueError, RecursionError):
+                    return {}
+                if not isinstance(prev, dict):
+                    return {}
+                if (
+                    prev.get("prior_turn_id") == prior_turn_id
+                    or prev.get("step_sig") == step_sig
+                    or prev.get("row_sig") == row_sig
+                ):
+                    return {}
+            record = {
+                "session_id": sid,
+                "step_index": row_step,
+                "execution_num": exec_num,
+                "line_offset": last_start,
+                "last_line_sha256": line_sha,
+                "step_sig": step_sig,
+                "row_sig": row_sig,
+                "prior_turn_id": prior_turn_id,
+                "wall": time.time(),
+            }
+            core.atomic_write_json(clean_meta, record, reject_hardlink=True, dir_mode=0o700)
+            return {"decision": "continue", "reason": _AGY_DANGLING_COLON_REASON}
+    except (TimeoutError, OSError, ValueError):
+        return {}
+
+
 def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) -> dict[str, Any]:
     if event == "PostCompact":
         return {}
@@ -535,6 +925,9 @@ def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) 
     if event == "PostToolUse":
         return recovery.handle_post_tool_use(payload, client=client, state_dir=state_dir, plugin_root=plugin_root)
     if event == "Stop":
+        cont = _maybe_continue_agy_dangling_colon(client, payload, state_dir=state_dir)
+        if cont:
+            return cont
         _trigger_history_stop(client, payload, state_dir=state_dir)
         return {}
     return {}

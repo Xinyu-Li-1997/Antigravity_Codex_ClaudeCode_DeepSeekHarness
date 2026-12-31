@@ -87,7 +87,7 @@ Antigravity、Codex、Claude Code 与 OpenCode 四端均部署 `readonly-reader`
 
 派发本端或跨端子代理时，统一按目标模型有效净窗口不超过 `40%` 且文件原始 UTF-8 字节不超过 `240 KiB`（`--audit` 独立审查模式不超过 `120 KiB`）划分短生命周期任务，由主会话直传明确的文件路径与行号线索，不直接传入目录、通配符或长篇原始会话日志：代码修改、编译回归与超 `2` 轮调试分片委派单层可写子代理执行；常规只读核对使用 `readonly-auditor`，无先验独立只读审查统一使用 `readonly-clean`（DSH 使用内置只读子代理）。
 
-本端子代理分工与跨端无头调度统一遵循对称的单层防嵌套派生约束：其一，Antigravity、Codex、Claude Code 与 OpenCode 部署的四张 `readonly-*` 静态只读角色卡均已在卡片规格中物理移除子代理派生工具，从工具层阻断只读角色继续派生；其二，OpenCode 通过 `opencode.json` 中的 `experimental.subagent_depth = 1` 在宿主配置层阻断子代理再次分片；其三，Antigravity 派发本端可写分片时，须先调用 `define_subagent`（设置 `EnableWriteTools=true`、`EnableSubagentTools=false`）创建剥离派生工具的单层可写角色后再委派执行，严禁直接调用默认继承子代理派生权限的内置 `self` 角色；其四，其余客户端的本端可写子代理统一受全局规则第 3 条单层执行边界约束，仅在受托白名单内完成文件读写与本地命令验证，严禁在分片内部再派生嵌套子代理自审，所有无先验独立只读审查均回到顶层主会话统一调度，与跨客户端 `peer_agent.py` 的单层调用深度限制保持一致。各端规划模式产物归档边界见[会话归属、附件与回执](private-history.md#会话归属附件与回执)。
+本端子代理分工与跨端无头调度统一遵循对称的单层防嵌套派生约束：其一，Antigravity、Claude Code 与 OpenCode 部署的四张 `readonly-*` 静态只读角色卡均已在卡片规格中移除子代理派生工具，Codex 只读角色卡受全局单层规则约束并在无头调用时由 `--no-subagents`、`--disable multi_agent_v2` 与 `--disable multi_agent` 强制禁用多代理派生；其二，OpenCode 在宿主未另行自定义该键时通过 `opencode.json` 默认补入 `experimental.subagent_depth = 1` 限制子代理深度；其三，Antigravity 派发本端可写分片时，须先调用 `define_subagent`（设置 `EnableWriteTools=true`、`EnableSubagentTools=false`）创建剥离派生工具的单层可写角色后再委派执行，严禁直接调用默认继承子代理派生权限的内置 `self` 角色；其四，其余客户端的本端可写子代理统一受全局规则第 3 条单层执行边界约束，仅在受托白名单内完成文件读写与本地命令验证，严禁在分片内部再派生嵌套子代理自审，所有无先验独立只读审查均回到顶层主会话统一调度，与跨客户端 `peer_agent.py` 的单层调用深度限制保持一致。各端规划模式产物归档边界见[会话归属、附件与回执](private-history.md#会话归属附件与回执)。
 
 ## 三、跨客户端选型预演与受控调度
 

@@ -245,7 +245,19 @@ def _is_gui_wrapper_path(path: Path, *, is_windows: bool | None = None) -> bool:
         return False
 
 
-def _candidate_binaries(canon: str) -> list[str]:
+def _nt_dir_keys(raw_dir: str | Path) -> set[str]:
+    s = str(raw_dir).strip().strip('"').strip()
+    if not s:
+        return set()
+    keys = {os.path.normcase(os.path.abspath(s).rstrip("\\/"))}
+    try:
+        keys.add(os.path.normcase(str(Path(s).resolve()).rstrip("\\/")))
+    except OSError:
+        pass
+    return keys
+
+
+def _candidate_binaries(canon: str, *, search_path: str | None = None) -> list[str]:
     names_map = {
         "agy": ["agy"] if os.name == "nt" else ["agy", "antigravity"],
         "codex": ["codex"], "claude": ["claude"], "dsh": ["dsh"], "opencode": ["opencode-cli", "opencode"],
@@ -317,28 +329,55 @@ def _candidate_binaries(canon: str) -> list[str]:
             preferred_first.extend([home / ".opencode/bin/opencode", home / ".local/bin/opencode", home / ".bun/bin/opencode", home / ".npm-global/bin/opencode"])
             extra.extend([Path("/usr/local/bin/opencode"), Path("/usr/bin/opencode")])
 
+    cwd_keys = _nt_dir_keys(Path.cwd()) if os.name == "nt" else set()
+    if search_path is not None:
+        eff_path = search_path
+    else:
+        raw_env_path = os.environ.get("PATH", "")
+        if os.name == "nt":
+            safe_dirs: list[str] = []
+            for entry in raw_env_path.split(os.pathsep):
+                cleaned = entry.strip().strip('"').strip()
+                if not cleaned or cleaned.replace("\\", "/").rstrip("/") == ".":
+                    continue
+                if _nt_dir_keys(cleaned) & cwd_keys:
+                    continue
+                safe_dirs.append(cleaned)
+            eff_path = os.pathsep.join(safe_dirs)
+        else:
+            eff_path = raw_env_path
+    eff_dirs = [d for d in (eff_path.split(os.pathsep) if eff_path else []) if d.strip()]
+    allow_cwd = os.name != "nt" or any((_nt_dir_keys(d) & cwd_keys) for d in eff_dirs)
+
+    def _is_unwanted_cwd_hit(cand_str: str) -> bool:
+        if os.name != "nt" or allow_cwd:
+            return False
+        return bool(_nt_dir_keys(Path(cand_str).parent) & cwd_keys)
+
     for cand in preferred_first:
         add(cand)
     for name in names_map[canon]:
-        hit = shutil.which(name)
-        if hit and _is_gui_wrapper_path(Path(hit)):
-            for directory in os.environ.get("PATH", "").split(os.pathsep):
+        hit = shutil.which(name, path=eff_path)
+        if hit and (_is_gui_wrapper_path(Path(hit)) or _is_unwanted_cwd_hit(hit)):
+            for directory in eff_path.split(os.pathsep):
                 if directory:
-                    candidate = shutil.which(os.path.join(directory, name))
-                    if candidate and not _is_gui_wrapper_path(Path(candidate)):
+                    candidate = shutil.which(name, path=directory)
+                    if candidate and _is_unwanted_cwd_hit(candidate):
+                        candidate = shutil.which(os.path.join(directory, name), path=directory)
+                    if candidate and not _is_gui_wrapper_path(Path(candidate)) and not _is_unwanted_cwd_hit(candidate):
                         add(candidate)
                         break
-        else:
+        elif hit:
             add(hit)
     for cand in extra:
         add(cand)
     return found
 
 
-def resolve_client_binary(canon: str) -> dict[str, Any]:
+def resolve_client_binary(canon: str, *, search_path: str | None = None) -> dict[str, Any]:
     """定位目标客户端可执行文件并按语义版本择优（同版本保持候选顺序优先）。"""
     c = canonical_target(canon)
-    candidates = _candidate_binaries(c)
+    candidates = _candidate_binaries(c) if search_path is None else _candidate_binaries(c, search_path=search_path)
     if not candidates:
         return {"client": c, "installed": False, "path": None, "version": "", "candidates": [], "installations": []}
     best_idx = 0
@@ -480,8 +519,11 @@ def _probe_windows_cmdkey_targets() -> tuple[bool, bool]:
     if os.name != "nt":
         return False, False
     try:
+        cmdkey_exe = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "cmdkey.exe"
+        if not cmdkey_exe.is_file():
+            return False, False
         proc = subprocess.run(
-            ["cmdkey", "/list"],
+            [str(cmdkey_exe), "/list"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=3,
@@ -498,7 +540,7 @@ def probe_agy_auth_dual_state_readonly(
     cc_snapshot: dict[str, Any] | None = None,
     check_win_cred: bool | None = None,
 ) -> dict[str, Any]:
-    """纯只读识别 Antigravity 账号 OAuth 基线与临时 API 覆盖双态（绝不读取任何密钥内容）。"""
+    """纯只读识别 Antigravity 账号 OAuth 基线与临时 API 覆盖双态（绝不输出或持久化任何密钥原文）。"""
     user_home = home or Path.home()
     gem = user_home / ".gemini"
     xdg_cfg = (
@@ -608,7 +650,7 @@ def probe_auth_readiness(canon: str, *, cc_snapshot: dict[str, Any] | None = Non
         has_codex_key = bool(str(os.environ.get("CODEX_API_KEY") or "").strip())
         has_openai_key = bool(str(os.environ.get("OPENAI_API_KEY") or "").strip())
         ready = bool(has_codex_key or has_auth_json)
-        hint = "auth.json / CODEX_API_KEY" if ready else (
+        hint = "auth.json 或 CODEX_API_KEY" if ready else (
             "检测到 OPENAI_API_KEY 但缺少 auth.json 或 CODEX_API_KEY（无头 codex exec 需后者）"
             if has_openai_key else "未见 ~/.codex/auth.json 或 CODEX_API_KEY"
         )
@@ -798,7 +840,7 @@ def resolve_effective_net_window(
     probe_live_cli: bool = False, binary_path: str = "", probe_timeout: float = 2.0,
     opencode_auth: dict[str, Any] | None = None, cc_snapshot: dict[str, Any] | None = None,
 ) -> int:
-    """解析目标客户端与模型在当前环境下的有效净上下文窗口 Token 数（供双约束分片预算计算）。"""
+    """解析目标客户端与模型在当前环境下的有效净上下文窗口 Token 数（供窗口比例与原始字节数分片预算计算）。"""
     c = canonical_target(client)
     prof = profile
     if prof is None:
@@ -992,13 +1034,13 @@ def _build_client_catalog(
     binary_info: dict[str, Any] | None = None,
     probe_live_cli: bool = False,
 ) -> dict[str, Any]:
-    """构建单客户端完整模型目录与动态子集对账结果（零静默抹除 CLI 现役模型）。"""
+    """构建单客户端完整模型目录与动态子集核对结果（零静默抹除 CLI 现役模型）。"""
     home = Path.home()
     models: dict[str, dict[str, Any]] = {}
     cache_client_ver = ""
 
     if canon == "codex":
-        # 每次构建目录只读一次模型缓存和用户配置，保持所有模型的窗口口径一致。
+        # 每次构建目录只读一次模型缓存和用户配置，保持所有模型的窗口计算基准一致。
         cache_client_ver, cached_models = _codex_models_cache(None)
         codex_cfg = read_codex_config_readonly()
         codex_default = _default_net_window(profile, canon)
@@ -1317,13 +1359,13 @@ def _build_client_catalog(
         dsh_home = Path(os.environ.get("DSH_HOME") or (home / ".dsh"))
         prof = probe_dsh_profile_readonly(dsh_home)
         if prof["model"]:
-            register(prof["model"], "client_config", active=True)
+            register(prof["model"], "client_config", active=True, configured_effort=prof.get("effort") or "")
         cfg = dsh_home / "config.json"
         if core.is_safe_local_path(cfg) and core.win_fs_path(cfg).is_file():
             try:
                 data = json.loads(core.read_bounded_bytes(cfg, 512 * 1024).decode("utf-8-sig"))
                 if isinstance(data, dict) and isinstance(data.get("model"), str):
-                    register(data["model"], "client_config", active=True)
+                    register(data["model"], "client_config", active=not bool(prof["model"]))
             except (OSError, ValueError, RecursionError):
                 pass
 
@@ -1469,9 +1511,13 @@ def _load_models_for_client(
 
 
 def discover_fleet(
-    profile_path: Path | None = None, *, cc_snapshot: dict[str, Any] | None = None, probe_live_cli: bool = True,
+    profile_path: Path | None = None,
+    *,
+    cc_snapshot: dict[str, Any] | None = None,
+    probe_live_cli: bool = True,
+    search_path: str | None = None,
 ) -> dict[str, Any]:
-    """统一探测五客户端可执行程序、版本、动态模型目录、子集对账状态及凭据就绪态。"""
+    """统一探测五客户端可执行程序、版本、动态模型目录、子集核对状态及凭据就绪态。"""
     ppath = profile_path or default_profile_path()
     profile = core.load_profile_with_local(ppath) if core.win_fs_path(ppath).is_file() else {}
     cc_snap = cc_snapshot if cc_snapshot is not None else read_ccswitch_readonly()
@@ -1479,7 +1525,7 @@ def discover_fleet(
     eff_probe_live = bool(probe_live_cli and not skip_env)
     clients: dict[str, Any] = {}
     for canon in CLIENTS:
-        bin_info = resolve_client_binary(canon)
+        bin_info = resolve_client_binary(canon) if search_path is None else resolve_client_binary(canon, search_path=search_path)
         auth_info = probe_auth_readiness(canon, cc_snapshot=cc_snap)
         cat = _build_client_catalog(
             canon, profile, cc_snapshot=cc_snap, agy_auth=auth_info if canon == "agy" else None,

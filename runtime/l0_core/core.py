@@ -98,7 +98,7 @@ def is_safe_path_string(raw_path: str | Path) -> bool:
 
 
 def strip_win_extended_drive(path: Path) -> Path:
-    """剥离合法的 Windows 本地盘符扩展前缀，拒绝驱动器相对路径、UNC 与上级跳转。"""
+    r"""仅剥离 Windows 标准盘符绝对路径上的 \\?\ 扩展前缀；其余路径（含 \??\、驱动器相对路径、UNC 与 ..）原样返回并交由 is_safe_local_path 拦截。"""
     if os.name != "nt":
         return path
     raw = str(path)
@@ -2026,6 +2026,33 @@ def audit_project_anchors_lite(anchors_path: Path | str, repo_root: Path | str |
                     break
             if bad_seg:
                 violations.append({"code": "ANCHOR_SEC2_UNSAFE_LINK_PATH", "line": lk_ln, "target": raw_target})
+                continue
+            rel_segs = [s for s in re.split(r"[\\/]+", decoded_rel) if s]
+            walk_cur = resolved_anc.parent
+            walk_err: dict[str, Any] | None = None
+            for seg_idx, seg in enumerate(rel_segs):
+                if seg == ".":
+                    continue
+                if seg == "..":
+                    walk_cur = walk_cur.parent
+                    if not walk_cur.is_relative_to(root_bound):
+                        walk_err = {"code": "ANCHOR_SEC2_LINK_ESCAPES_ROOT", "line": lk_ln, "target": raw_target, "repo_root": str(root_bound)}
+                        break
+                    continue
+                walk_cur = walk_cur / seg
+                if is_reparse_or_link(walk_cur):
+                    walk_err = {"code": "ANCHOR_SEC2_UNSAFE_LINK_TARGET", "line": lk_ln, "target": raw_target}
+                    break
+                if seg_idx < len(rel_segs) - 1:
+                    try:
+                        is_dir = win_fs_path(walk_cur).is_dir()
+                    except OSError:
+                        is_dir = False
+                    if not is_dir:
+                        walk_err = {"code": "ANCHOR_SEC2_BROKEN_LINK", "line": lk_ln, "target": raw_target}
+                        break
+            if walk_err is not None:
+                violations.append(walk_err)
                 continue
             cand_raw = resolved_anc.parent / decoded_rel
             try:

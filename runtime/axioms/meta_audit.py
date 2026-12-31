@@ -44,7 +44,7 @@ ALLOWED_LEAN_AXIOMS: tuple[str, ...] = ("propext", "Classical.choice", "Quot.sou
 _LEAN_VERSION_EXTRACT_RE = re.compile(
     r"^Lean\s*\(\s*version\s+([0-9]+(?:\.[0-9]+)+(?:-[A-Za-z0-9._-]+)?)(?=[,\s)])"
 )
-_TARGET_IDENT_RE = re.compile(r"^[A-Za-z_\u0391-\u03c9][A-Za-z0-9_'\u0391-\u03c9]*$")
+_TARGET_IDENT_RE = re.compile(r"^[A-Za-z_\u0391-\u03c9][A-Za-z0-9_'\u0391-\u03c9]*\Z")
 _CHALLENGE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 CLAIM_STATUS_LATTICE: tuple[tuple[str, str, str], ...] = (
@@ -99,16 +99,62 @@ def default_kernel_lean_path(skill_root: Path | None = None) -> Path:
     return REPO_ROOT / "template" / "skills" / "cae-axioms" / "lean" / "KernelMetaAudit.lean"
 
 
+def _filtered_lean_search_path() -> tuple[str, list[str], Path | None]:
+    raw_path = os.environ.get("PATH", "")
+    sep = ";" if (os.name == "nt" and ";" in raw_path) else os.pathsep
+    cwd_resolved: Path | None = None
+    if os.name == "nt":
+        with contextlib.suppress(OSError):
+            cwd_resolved = core.strip_win_extended_drive(Path.cwd().resolve())
+    clean_dirs: list[str] = []
+    for item in raw_path.split(sep):
+        cleaned = item.strip().strip('"').strip() if os.name == "nt" else item
+        if not cleaned:
+            continue
+        norm_item = os.path.normpath(cleaned.replace("\\", "/") if os.name == "nt" else cleaned)
+        if norm_item == ".":
+            continue
+        if os.name == "nt" and cwd_resolved is not None:
+            try:
+                resolved_dir = core.strip_win_extended_drive(Path(cleaned).expanduser().resolve())
+            except OSError:
+                resolved_dir = None
+            if resolved_dir == cwd_resolved:
+                continue
+        clean_dirs.append(cleaned)
+    join_sep = ";" if os.name == "nt" else os.pathsep
+    return join_sep.join(clean_dirs), clean_dirs, cwd_resolved
+
+
+def _which_without_cwd(cmd: str, eff_path: str, clean_dirs: list[str], cwd_resolved: Path | None) -> str | None:
+    hit = shutil.which(cmd, path=eff_path)
+    if hit and os.name == "nt" and cwd_resolved is not None:
+        try:
+            hit_parent = core.strip_win_extended_drive(Path(hit).expanduser().resolve()).parent
+        except OSError:
+            hit_parent = None
+        if hit_parent == cwd_resolved:
+            for d in clean_dirs:
+                alt = shutil.which(os.path.join(d, cmd))
+                if alt:
+                    return alt
+            return None
+    return hit
+
+
 def find_lean_executable(explicit: str = "") -> str | None:
     """优先定位本机固定版本 Lean 4.36.0 可执行文件，避免触发 elan 自动联网下载。"""
+    eff_path, clean_dirs, cwd_resolved = _filtered_lean_search_path()
     if explicit:
+        if not any(ch in explicit for ch in ("/", "\\", ":")):
+            return _which_without_cwd(explicit, eff_path, clean_dirs, cwd_resolved)
         p = Path(explicit).expanduser()
-        return str(p) if p.is_file() else shutil.which(explicit)
+        return str(p) if p.is_file() else _which_without_cwd(explicit, eff_path, clean_dirs, cwd_resolved)
     exe_name = "lean.exe" if os.name == "nt" else "lean"
     pinned = Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.36.0" / "bin" / exe_name
     if pinned.is_file():
         return str(pinned)
-    on_path = shutil.which("lean")
+    on_path = _which_without_cwd("lean", eff_path, clean_dirs, cwd_resolved)
     if on_path:
         return on_path
     fallback = Path.home() / ".elan" / "bin" / exe_name
@@ -434,7 +480,19 @@ def resolve_axiom_locks_dir(*, create: bool = False, project_root: Path | None =
     if project_root is not None and locks_dir.resolve().is_relative_to(project_root.resolve()):
         raise ValueError("公理锁目录必须位于课题根目录之外")
     if create:
-        core.win_fs_path(locks_dir).mkdir(parents=True, exist_ok=True)
+        fs_locks = core.win_fs_path(locks_dir)
+        if state_root != locks_dir and not core.win_fs_path(state_root).exists():
+            core.win_fs_path(state_root.parent).mkdir(parents=True, exist_ok=True)
+            core.win_fs_path(state_root).mkdir(mode=0o700, exist_ok=True)
+            if os.name != "nt" and not core.is_reparse_or_link(state_root):
+                with contextlib.suppress(OSError):
+                    os.chmod(state_root, 0o700)
+        else:
+            core.win_fs_path(locks_dir.parent).mkdir(parents=True, exist_ok=True)
+        fs_locks.mkdir(mode=0o700, exist_ok=True)
+        if os.name != "nt" and not core.is_reparse_or_link(locks_dir):
+            with contextlib.suppress(OSError):
+                os.chmod(locks_dir, 0o700)
     return locks_dir
 
 

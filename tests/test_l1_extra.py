@@ -780,6 +780,51 @@ class TestL1ExtraRegressions(unittest.TestCase):
             words = session_store._query_codex_sqlite_words(transcript, sid, codex_home)
             self.assertEqual([item["content"] for item in words], ["继续", "继续"])
 
+    def test_zz_agy_stop_dangling_colon_single_shot_and_code_mask_guards(self) -> None:
+        from runtime.l3_meta import render
+        exp_cont = {"decision": "continue", "reason": "上一轮回复以悬空冒号结尾且未发起工具调用；若拟调用 ask_question 或其他工具，请零前置正文立即调用，否则请补全正文收尾。"}
+        with tempfile.TemporaryDirectory(prefix="l1-extra-colon-") as tmp:
+            root = Path(tmp).resolve()
+            ws, hist_dir, st_dir, logs_dir = root / "ws", root / "hist", root / "st", root / "logs"
+            [d.mkdir(parents=True) for d in (ws, hist_dir, logs_dir)]
+            (hist_dir / "config.json").write_text('{"enabled": true}\n', encoding="utf-8")
+            fake_cli, tp_lite, tp_full = root / "cae_history.py", logs_dir / "transcript.jsonl", logs_dir / "transcript_full.jsonl"
+            fake_cli.write_text("# stub\n", encoding="utf-8")
+            env = {"UGUARD_PEER_DEPTH": "0", "CAE_HARNESS_DEPTH": "0", "UGUARD_HISTORY_STATE_DIR": str(hist_dir), "GEMINI_HOME": str(root / "gm")}
+            def _run(raw: bytes, cli: str = "antigravity") -> dict[str, object]:
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw), isatty=lambda: False)), mock.patch.object(sys, "stdout", buf):
+                    self.assertEqual(uguard_hook.main(["--client", cli, "--event", "Stop", "--state-dir", str(st_dir)]), 0)
+                return json.loads(buf.getvalue())
+            def _pay(sid: str = "s-col", tp: Path = tp_full, **kw: object) -> bytes:
+                merged = {"sessionId": sid, "workspacePaths": [str(ws)], "transcriptPath": str(tp), "terminationReason": "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL", **kw}
+                return json.dumps({k: v for k, v in merged.items() if v is not None}, ensure_ascii=False).encode("utf-8")
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(uguard_hook, "_find_history_cli", return_value=fake_cli), mock.patch.object(uguard_hook, "_spawn_detached_on_stop", return_value=SimpleNamespace(pid=0)) as sp, mock.patch.object(uguard_hook.time, "time", side_effect=range(1000, 1400, 5)):
+                tp_lite.write_text(json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "初问"}) + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "response": "精简无冒号。"}) + "\n", encoding="utf-8")
+                rows: list[dict[str, object]] = [{"type": "USER_INPUT", "step_index": 1, "content": "初问"}, {"type": "PLANNER_RESPONSE", "step_index": 2, "plannerResponse": {"response": "请选择边界条件:"}}]
+                tp_full.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+                r1, r2 = (_run(_pay(tp=tp_lite, stepCount=2)), sp.call_count), (_run(_pay(tp=tp_lite, stepCount=2)), sp.call_count)
+                rows.append({"type": "PLANNER_RESPONSE", "step_index": 3, "response": "同轮未调工具又冒号："})
+                tp_full.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+                r3 = (_run(_pay(stepCount=3)), sp.call_count)
+                rows.extend([{"type": "TOOL_RESPONSE", "step_index": 4, "content": "ok"}, {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "step_index": 5, "response": "工具返回后请确认：\n"}])
+                tp_full.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+                r4, r5 = (_run(_pay(terminationReason="", stopInfo={"termination_reason": "no_tool_call"}, executionNum=5)), sp.call_count), (_run(_pay(terminationReason="NO_TOOL_CALL", executionNum=5)), sp.call_count)
+                rows.extend([{"type": "USER_INPUT", "step_index": 6, "content": "继续"}, {"type": "MODEL_RESPONSE", "step_index": 7, "response": "已核对 `k:1` 参数，请确认："}])
+                tp_full.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+                r6 = (_run(_pay(executionNum=7)), sp.call_count)
+                self.assertEqual((r1, r2, r3, r4, r5, r6), ((exp_cont, 0), ({}, 1), ({}, 2), (exp_cont, 2), ({}, 3), (exp_cont, 3)))
+                tp_neg, huge = root / "neg.jsonl", "x" * (uguard_hook._MAX_HOOK_STDIN_BYTES + 64)
+                tp_neg.write_text(json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "测"}) + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "response": "负向悬空:"}) + "\n", encoding="utf-8")
+                neg_outs = [_run(_pay("s-c1", tp_neg), "codex"), _run(_pay("s-c2", tp_neg), "claude"), *(_run(_pay(f"s-tr-{i}", tp_neg, **ov)) for i, ov in enumerate(({"terminationReason": None}, {"terminationReason": ""}, {"terminationReason": "DONE"}, {"terminationReason": "END_TURN"}, {"terminationReason": "USER_CANCELED"}, {"terminalStepType": "INJECTED_RESPONSE"}, {"continuationActive": True}, {"stopInfo": {"continuationActive": True}}, {"error": "boom"}, {"stopInfo": {"isError": True}}, {"transcriptPath": ""}, {"finalModelOutput": huge, "error": "tail_err"}, {"finalModelOutput": huge, "stopInfo": {"is_error": True}}, {"finalModelOutput": huge, "terminationReason": None, "stopInfo": {"termination_reason": "DONE"}})))]
+                for idx, bad_row in enumerate(({"type": "PLANNER_RESPONSE", "step_index": 2, "response": "带工具：", "tool_calls": [{"name": "ask_question"}]}, {"type": "PLANNER_RESPONSE", "step_index": 2, "response": "围栏内\n```python\nif x:\n```"}, {"type": "PLANNER_RESPONSE", "step_index": 2, "response": "波浪内\n~~~\na：\n~~~"}, {"type": "PLANNER_RESPONSE", "step_index": 2, "response": "行内 `key:`"}, {"type": "PLANNER_RESPONSE", "step_index": 2, "response": "示例如下：\n```json\n{}\n``` "}, {"type": "PLANNER_RESPONSE", "step_index": 2, "response": "行内结尾：`{}` "})):
+                    tp_b = root / f"b_{idx}.jsonl"
+                    tp_b.write_text(json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "测"}) + "\n" + json.dumps(bad_row, ensure_ascii=False) + "\n", encoding="utf-8")
+                    neg_outs.append(_run(_pay(f"s-b-{idx}", tp_b)))
+                self.assertEqual(neg_outs, [{}] * len(neg_outs))
+        rules_agy = render.render_client_rules((REPO_ROOT / "template/rules/global_rules.tmpl").read_text(encoding="utf-8"), "antigravity")
+        self.assertIn("调 `ask_question` 须零前置正文且禁冒号引出，背景写入 `question`", rules_agy)
+
 
 if __name__ == "__main__":
     unittest.main()

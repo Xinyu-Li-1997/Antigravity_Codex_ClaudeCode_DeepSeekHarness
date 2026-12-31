@@ -67,7 +67,7 @@
 | `Claim.delta_nec` | `∀ (c : Ctx), Gamma c → phi c → Claim.delta c` | 在 `Gamma` 下由目标命题反推补充前提 |
 | `Claim.delta_t1_i` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ Δ_{-i}(c) ∧ ¬ phi c`（$m=1$ 时无 $\Delta_{-1}$） | 删去第 $i$ 个补充子句后目标不成立（逐项极小性 $T_1$） |
 | `Claim.delta_t2` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ Claim.delta c` | 补充前提与原前提联合非退化可满足（联合相容性 $T_2$） |
-| `Claim.delta_t3` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ phi c ∧ ¬ Claim.delta c` | 补充前提在 `Gamma` 下严格强于目标命题（严格充分性 $T_3$） |
+| `Claim.delta_t3` | `∃ (c : Ctx), ND(c) ∧ Gamma c ∧ phi c ∧ ¬ Claim.delta c` | 目标命题在 `Gamma` 下不能反推补充前提（配合 `cond_proof` 确立严格充分性 $T_3$） |
 
 ## 四、命题诊断状态（`claim_status`）与补充前提评估状态（`delta_status`）（`I7`, `I10`, `I11`）
 

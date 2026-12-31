@@ -1124,7 +1124,7 @@ def _iter_managed_scope_files(
         if lrel in shared_skip or lrel in found_files:
             continue
         norm_lrel = lrel.replace("\\", "/").lstrip("/")
-        if os.path.normcase(norm_lrel).startswith(("hooks/state/", "hooks/logs/")):
+        if os.path.normcase(norm_lrel).replace("\\", "/").startswith(("hooks/state/", "hooks/logs/")):
             continue
         lparts = norm_lrel.split("/")
         if len(lparts) >= 2 and lparts[0] == "skills" and not (
@@ -1621,7 +1621,7 @@ def apply_plan(
         ):
             cand_s = str(cand)
             if core._WIN_DRIVE_ABS_RE.match(cand_s) or cand_s.startswith(("\\\\?\\", "\\??\\")):
-                raise ValueError(f"拒绝在 POSIX 文件系统落盘 Windows 盘符或扩展设备路径: {cand}")
+                raise ValueError(f"拒绝在 POSIX 文件系统写入 Windows 盘符或扩展设备路径: {cand}")
     changes = _changes(plan)
     journal = undo if undo is not None else ChangeSet()
     backup_dir = None

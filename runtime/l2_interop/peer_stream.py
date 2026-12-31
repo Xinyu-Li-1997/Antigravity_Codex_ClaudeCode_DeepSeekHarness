@@ -1797,7 +1797,10 @@ def _extract_error_detail_from_obj(obj: dict[str, Any], *, allow_retry: bool = F
     resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else None
     resp_failed = bool(
         resp_obj is not None
-        and (kind == "response.failed" or str(resp_obj.get("status") or "").strip().lower() == "failed")
+        and (
+            kind in ("response.failed", "response.incomplete")
+            or str(resp_obj.get("status") or "").strip().lower() in ("failed", "incomplete")
+        )
     )
     part_obj = obj.get("part") if isinstance(obj.get("part"), dict) else None
     res_nest = obj.get("result") if (ev == "result" or kind in ("result", "session.result")) and isinstance(obj.get("result"), dict) else None

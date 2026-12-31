@@ -166,7 +166,7 @@ _VERIFY_CMD_TIMEOUT_SEC = 120.0
 
 
 class _SignalInterrupt(BaseException):
-    """捕获外层温和终止信号（SIGTERM / SIGBREAK），确保走完 finally 会话清理与终态回执写入。"""
+    """捕获外层温和终止信号（SIGTERM 或 SIGBREAK），确保走完 finally 会话清理与终态回执写入。"""
 
     def __init__(self, signum: int) -> None:
         super().__init__(f"terminated by signal {signum}")
@@ -750,7 +750,7 @@ def run_peer(
         model_info["model_args_injected"] = not headed_no_model_inject
         if headed_no_model_inject:
             model_info["interactive_model_note"] = (
-                f"{canon} 前台交互模式不注入无头 --model/--effort 参数，沿用客户端界面当前配置"
+                f"{canon} 前台交互模式不转发命令行提示词、`--model` 与 `--effort` 参数，沿用客户端界面当前配置"
             )
     cmd = build_command(
         canon,
@@ -2159,10 +2159,15 @@ class _PromptTooLarge(ValueError):
 def _read_peer_prompt(args: argparse.Namespace, headless: bool) -> str:
     limit = _slice_byte_limit(args.audit)
     if args.prompt_file is not None:
-        path = _expand_workdir(Path(args.cwd)) / args.prompt_file
-        if not core.is_safe_local_path(path):
+        base_cwd = core.strip_win_extended_drive(_expand_workdir(Path(args.cwd)).absolute())
+        try:
+            pf_exp = Path(args.prompt_file).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"无法解析输入文件路径中的用户主目录: {args.prompt_file}") from exc
+        path = core.strip_win_extended_drive((pf_exp if pf_exp.is_absolute() else (base_cwd / pf_exp)).absolute())
+        if not core.is_safe_local_path(base_cwd) or not core.is_safe_local_path(path):
             raise ValueError(f"输入文件路径不安全: {path}")
-        target = core.win_fs_path(path.absolute())
+        target = core.win_fs_path(path)
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         # 无 O_NOFOLLOW 时，用不跟随软链的路径身份核对打开的句柄。
         anchor = None if nofollow else target.lstat()

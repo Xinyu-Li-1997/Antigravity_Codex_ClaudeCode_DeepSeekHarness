@@ -952,6 +952,9 @@ def _check_docs_links_and_svgs(repo: Path) -> dict[str, Any]:
                 path_part, frag = raw, ""
             decoded_path = unquote(path_part)
             target = (md.parent / decoded_path).resolve() if decoded_path else md.resolve()
+            if not target.is_relative_to(repo_resolved):
+                issues.append(f"链接越出仓库根目录 [{rel}] -> {raw}")
+                continue
             if not target.exists():
                 issues.append(f"断裂链接 [{rel}] -> {raw}")
                 continue
@@ -1733,7 +1736,7 @@ def _check_readonly_cards_contracts(
             for cfd_term in CLEAN_CARD_FORBIDDEN_CFD_TERMS:
                 if re.search(rf"(?<![A-Za-z]){re.escape(cfd_term)}(?![A-Za-z])", ctxt):
                     issues.append(
-                        f"{client}/{card} 净室盲审卡须保持领域无关，禁止硬编码特定离散算子术语 '{cfd_term}'"
+                        f"{client}/{card} 无先验独立只读审查卡须保持领域无关，禁止硬编码特定离散算子术语 '{cfd_term}'"
                     )
 
         if client == "antigravity":
@@ -1982,7 +1985,7 @@ def _check_readonly_cards_contracts(
             if "permission" not in top_keys_seen:
                 issues.append(f"OpenCode 卡片缺少 permission 权限对象声明 ({card})")
             if legacy_oc_array:
-                issues.append(f"OpenCode 卡片禁止使用旧版 action/resource/effect 数组结构 ({card})")
+                issues.append(f"OpenCode 卡片禁止使用旧版 `action/resource/effect` 数组结构 ({card})")
             if bad_oc_syntax:
                 issues.append(f"OpenCode 卡片 frontmatter 或 permission 缩进结构非法 ({card})")
             if dup_top_keys:

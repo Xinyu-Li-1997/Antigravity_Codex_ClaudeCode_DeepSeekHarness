@@ -648,9 +648,11 @@ def _read_declared_answer_file(raw_ans: Any) -> str:
 
 
 def _load_receipt_content(receipt_file: Path) -> str:
-    target = core.strip_win_extended_drive(receipt_file.expanduser().resolve())
-    raw_text = core.read_bounded_bytes(target, 8 * 1024 * 1024).decode("utf-8-sig", errors="replace")
-    if target.suffix.lower() == ".json":
+    raw_target = core.strip_win_extended_drive(Path(receipt_file).expanduser())
+    if not core.is_safe_local_path(raw_target):
+        raise ValueError(f"unsafe_receipt_file: {receipt_file}")
+    raw_text = core.read_bounded_bytes(raw_target, 8 * 1024 * 1024).decode("utf-8-sig", errors="replace")
+    if raw_target.suffix.lower() == ".json":
         try:
             obj = json.loads(raw_text)
         except json.JSONDecodeError:
@@ -683,7 +685,13 @@ def verify_r6(
     require_citations: bool = False,
 ) -> dict[str, Any]:
     """核对原文件引用行号及范围，可选检查提示词中的诱导语句和本机用户路径。"""
-    root_path = core.strip_win_extended_drive(Path(repo_root).expanduser().resolve())
+    raw_root = core.strip_win_extended_drive(Path(repo_root).expanduser())
+    if not core.is_safe_local_path(raw_root):
+        return {"ok": False, "reason": "invalid_repo_root", "citations": []}
+    try:
+        root_path = core.strip_win_extended_drive(raw_root.resolve())
+    except (OSError, RuntimeError):
+        return {"ok": False, "reason": "invalid_repo_root", "citations": []}
     if not core.is_safe_local_path(root_path) or not core.win_fs_path(root_path).is_dir():
         return {"ok": False, "reason": "invalid_repo_root", "citations": []}
 
@@ -855,7 +863,7 @@ def main(argv: list[str] | None = None) -> int:
             cleanroom_prompt=args.cleanroom_prompt,
             require_citations=args.require_citations,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "reason": "io_or_parse_error", "error": str(exc)}, ensure_ascii=False))
         return 2
     print(json.dumps(res, ensure_ascii=False, indent=2))

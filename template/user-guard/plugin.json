@@ -13,6 +13,6 @@
   "suggestedPrompts": [
     "运行 peer_agent.py --card 在本机选择协作客户端和模型",
     "检查本机 cae-history 私人历史归档状态与定时补扫任务",
-    "按 cae-numerical 与 cae-writing 规范核对验证判据并运行 cae_axioms.py verify 核验形式前提"
+    "按 cae-numerical 与 cae-writing 规范核对验证判据并运行 cae_axioms.py audit-claim 核验课题形式前提"
   ]
 }

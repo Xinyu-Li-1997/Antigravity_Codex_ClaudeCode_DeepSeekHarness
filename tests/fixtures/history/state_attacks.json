@@ -135,7 +135,7 @@
   "state_machine_scenarios": [
     {
       "id": "excluded_zero_content_retention",
-      "description": "命中 exclude 路径的会话包含机密正文 TOP_SECRET_EXCLUDED_DIALOGUE_9981，处理后 pending/ 零残留文件，任何落盘文件（含 state/excluded_seen.json）均严禁出现该机密子串，且 local_capture_ok 为 true。",
+      "description": "命中 exclude 路径的会话包含机密正文 TOP_SECRET_EXCLUDED_DIALOGUE_9981，处理后 pending/ 零残留文件，任何写入磁盘的文件（含 state/excluded_seen.json）均严禁出现该机密子串，且 local_capture_ok 为 true。",
       "config": {
         "exclude_globs": [
           "**/classified_wing/**",

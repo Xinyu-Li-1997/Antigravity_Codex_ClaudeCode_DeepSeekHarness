@@ -503,7 +503,7 @@ def read_ccswitch_readonly(
     db_path: Path | None = None,
     max_bytes: int = _MAX_CCSWITCH_DB_BYTES,
 ) -> dict[str, Any]:
-    """纯只读识别 Claude settings.json 与 CC Switch 多端卡片及冲突诊断（绝不写入或读取密钥）。"""
+    """纯只读解析 CC Switch 配置状态（仅在内存检查凭据字段是否非空，绝不写入、输出或持久化密钥原文）。"""
     c_home = claude_home or Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
     db = db_path or (Path.home() / ".cc-switch" / "cc-switch.db")
     info: dict[str, Any] = {

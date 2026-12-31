@@ -282,6 +282,14 @@ def _cursor_snapshot(act: dict[str, Any]) -> dict[str, Any]:
         "ctime_ns": int(act.get("ctime_ns", 0)),
         "boundary_digest": str(act.get("boundary_digest") or ""),
         "chain_digest": str(act.get("chain_digest") or ""),
+        **(
+            {
+                "partial_line_offset": int(act.get("partial_line_offset", -1)),
+                "partial_line_digest": str(act.get("partial_line_digest") or ""),
+            }
+            if act.get("partial_line_digest")
+            else {}
+        ),
         **({"seen_trimmed": True} if act.get("seen_trimmed") else {}),
     }
 
@@ -773,9 +781,11 @@ def load_recorded_user_words(
         return _fail()
     if p_kind in ("committed", "orphan"):
         rechecked_committed: bytes | None = None
+        lock_acquired = False
         try:
             with phase_anchor_lock(state_dir, session_id, timeout_sec=0.0):
                 with core.advisory_file_lock(_user_words_lock_file(state_dir, session_id), timeout_sec=0.0, dir_mode=0o700):
+                    lock_acquired = True
                     re_kind, re_bytes = _inspect_pending_user_words(state_dir, session_id, path)
                     if re_kind == "committed":
                         rechecked_committed = re_bytes
@@ -790,7 +800,7 @@ def load_recorded_user_words(
             return _fail()
         if rechecked_committed is not None:
             return _parse_user_word_lines(rechecked_committed.split(b"\n"))
-        if p_kind == "committed":
+        if not lock_acquired and p_kind == "committed":
             return _parse_user_word_lines(p_bytes.split(b"\n"))
     try:
         raw_bytes = _read_verified_regular_bytes(path, use_path_open=True)

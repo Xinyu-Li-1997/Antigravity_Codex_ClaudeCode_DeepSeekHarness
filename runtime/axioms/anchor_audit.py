@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import datetime
+import os
 import re
+import stat
 import sys
 import unicodedata
 from pathlib import Path
@@ -31,6 +33,7 @@ except ModuleNotFoundError as _exc:
     import core  # type: ignore[no-redef]
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_ORIG_PATH_EXISTS = Path.exists
 _HTTP_URI_RE = re.compile(r"https?://[^\s<>()\"'`，。；：！？、）》】]+", re.I)
 _ANCHOR_MATH_EXTREMUM_GUARD_RE = re.compile(
     r"极(?:小极大|大极小)(?:值(?:原理|定理|点|问题)?|原理|定理|点|问题|准则|对偶|不等式)?|"
@@ -1024,6 +1027,10 @@ def audit_project_anchors(
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """核验课题层活档案 (.cae/project_anchors.md) 的路径边界、元数据、四节结构、上下位隔离与单源指针。"""
+    try:
+        anchors_path = core.strip_win_extended_drive(Path(anchors_path).expanduser())
+    except (OSError, RuntimeError):
+        anchors_path = Path(anchors_path)
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
@@ -1067,13 +1074,33 @@ def audit_project_anchors(
 
     logical_abs = anchors_path.absolute()
     if repo_root is not None:
-        root_bound = repo_root.resolve()
+        try:
+            raw_repo = core.strip_win_extended_drive(Path(repo_root).expanduser())
+        except (OSError, RuntimeError):
+            raw_repo = Path(repo_root)
+        if not core.is_safe_local_path(raw_repo):
+            return {
+                "ok": False,
+                "file": str(anchors_path),
+                "repo_root": str(raw_repo),
+                "metadata": {},
+                "sections": [],
+                "checked_links": [],
+                "violation_count": 1,
+                "violations": [{
+                    "code": "ANCHOR_FILE_OUTSIDE_REPO_ROOT",
+                    "path": str(anchors_path),
+                    "repo_root": str(raw_repo),
+                }],
+                "warnings": [],
+            }
+        root_bound = core.strip_win_extended_drive(raw_repo.resolve())
     elif logical_abs.parent == logical_abs.parent.parent / ".cae":
-        root_bound = logical_abs.parent.parent.resolve()
+        root_bound = core.strip_win_extended_drive(logical_abs.parent.parent.resolve())
     else:
-        root_bound = logical_abs.parent.resolve()
+        root_bound = core.strip_win_extended_drive(logical_abs.parent.resolve())
 
-    resolved_anchors = anchors_path.resolve()
+    resolved_anchors = core.strip_win_extended_drive(anchors_path.resolve())
     if not resolved_anchors.is_relative_to(root_bound):
         return {
             "ok": False,
@@ -1465,9 +1492,38 @@ def audit_project_anchors(
             return
 
         has_trailing_dir_or_dot = re.split(r"[/\\]", decoded_rel)[-1] in ("", ".", "..")
-        candidate = anchors_path.parent / decoded_rel
+        raw_segs = re.split(r"[/\\]+", decoded_rel)
+        for seg in raw_segs:
+            if not seg or seg in (".", ".."):
+                continue
+            stem = seg.rstrip(". ").split(".", 1)[0].rstrip(". ").upper()
+            if ":" in seg or seg.endswith((".", " ")) or stem in core._WIN_RESERVED_DEVICE_NAMES:
+                violations.append({"code": "ANCHOR_SEC2_UNSAFE_LINK_PATH", "line": lineno, "target": raw_target})
+                return
+
+        cur_step = resolved_anchors.parent
+        for seg in raw_segs:
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                cur_step = cur_step.parent
+            else:
+                cur_step = cur_step / seg
+            if cur_step.is_relative_to(root_bound) and core.is_reparse_or_link(cur_step):
+                violations.append({"code": "ANCHOR_SEC2_UNSAFE_LINK_TARGET", "line": lineno, "target": raw_target})
+                return
+
+        if not cur_step.is_relative_to(root_bound):
+            violations.append({
+                "code": "ANCHOR_SEC2_LINK_ESCAPES_ROOT",
+                "line": lineno,
+                "target": raw_target,
+                "repo_root": str(root_bound),
+            })
+            return
+
         try:
-            resolved_target = candidate.resolve()
+            resolved_target = core.strip_win_extended_drive(core.win_fs_path(cur_step).resolve())
         except OSError:
             violations.append({"code": "ANCHOR_SEC2_BROKEN_LINK", "line": lineno, "target": raw_target})
             return
@@ -1485,7 +1541,30 @@ def audit_project_anchors(
             checked_links.append(raw_target)
         if not resolved_target.exists():
             violations.append({"code": "ANCHOR_SEC2_BROKEN_LINK", "line": lineno, "target": raw_target})
-        elif has_trailing_dir_or_dot or not resolved_target.is_file():
+            return
+        fs_target = core.win_fs_path(resolved_target)
+        try:
+            st_tgt: os.stat_result | None = fs_target.lstat()
+        except FileNotFoundError:
+            if Path.exists is _ORIG_PATH_EXISTS:
+                violations.append({"code": "ANCHOR_SEC2_BROKEN_LINK", "line": lineno, "target": raw_target})
+                return
+            st_tgt = None
+        except OSError:
+            violations.append({"code": "ANCHOR_SEC2_UNSAFE_LINK_TARGET", "line": lineno, "target": raw_target})
+            return
+        if st_tgt is not None and (stat.S_ISLNK(st_tgt.st_mode) or core.is_reparse_or_link(resolved_target)):
+            violations.append({"code": "ANCHOR_SEC2_UNSAFE_LINK_TARGET", "line": lineno, "target": raw_target})
+        elif (
+            has_trailing_dir_or_dot
+            or not resolved_target.is_file()
+            or (
+                st_tgt is not None
+                and not core._valid_regular_nlink(
+                    st_tgt, allow_zero_nlink=core._is_cloud_sync_path(resolved_target)
+                )
+            )
+        ):
             violations.append({"code": "ANCHOR_SEC2_LINK_NOT_FILE", "line": lineno, "target": raw_target})
         elif count_as_pointer:
             valid_file_links.append(raw_target)

@@ -83,7 +83,7 @@
 
 - `STRICT_SUFFICIENT`：通过 `T0`、`cond_proof`、全部合取子句逐项不可删减反例 `delta_t1_1..m`、联合相容正例 `delta_t2` 以及严格性反例 `delta_t3`（证明在 `Gamma` 下 `Claim.delta` 严格强于 `phi`）；
 - `EQUIVALENT_MOD_GAMMA`：通过 `T0`、`cond_proof`、全部 `delta_t1_1..m`、`delta_t2` 以及前提下必要性证明 `delta_nec`（证明在 `Gamma` 下 `Claim.delta` 与 `phi` 互推等价）；
-- `UNWITNESSED`：通过 `T0` 与 `cond_proof`，但未齐备极小性（`delta_t1_1..m`）、联合相容（`delta_t2`）以及严格性（`delta_t3`）或必要性（`delta_nec`）见证，尚未由模型见证排除语义内联改写，必须在回执 `echoed_definitions.delta_expanded` 中人工核查展开式；
+- `UNWITNESSED`：通过 `T0` 与 `cond_proof`，但 `delta_t1_1..m`、`delta_t2` 及 `delta_t3` 或 `delta_nec` 分类模型或必要性见证尚未齐备，须在回执 `echoed_definitions.delta_expanded` 中人工核查展开式是否内联目标命题；
 - `REJECTED`：`T0` 语法预检未通过（引用 `Gamma` 或目标符号、含未获允许的常量、超过检查或展开上限或定义恒假），或缺少有效的条件推导 `cond_proof`。
 
 ## 六、自检、课题基准文件检查与流程图导出

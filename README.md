@@ -17,7 +17,7 @@
 
 <a id="sec-nav"></a>
 
-**快速导览**：[环境与安装](#一环境准备与安装) · [渐进五步流程](#sec-quickstart) · [五端速查表](#五客户端完整用法速查表) · [核心机制总表](#全仓核心机制对照总览表) · [多代理与跨端调度](#sec-collab) · [历史归档与书签更新](#sec-history) · [两级元更新](#sec-evolve) · [形式、计算与写作规范](#三形式化前提溯源构造性计算验证与技术写作规范) · [目录与自检](#仓库目录结构速览) · [English Overview](#2-english-overview)
+**快速导览**：[环境与安装](#一环境准备与安装) · [渐进五步流程](#sec-quickstart) · [五端速查表](#五客户端完整用法速查表) · [核心机制总表](#全仓核心机制对照总览表) · [多代理与跨端调度](#sec-collab) · [历史归档与书签更新](#sec-history) · [两级元更新](#sec-evolve) · [形式、计算与写作规范](#三形式化前提溯源构造性计算验证与技术写作规范) · [目录与自检](#仓库目录结构速览) · [演进原理](docs/design-rationale.md) · [English Overview](#2-english-overview)
 
 | 功能职责层 | 技术基础与分发组件 | 通用适用范围 | 运行期加载方式 |
 | --- | --- | --- | --- |
@@ -92,7 +92,7 @@ elan toolchain install leanprover/lean4:v4.36.0
    - **轻量书签结构与相对链接**：启用 `.cae/project_anchors.md` 时可参照[日常使用指南第一章](docs/workflow-guide.md#一课题初始化与四节基准文件)模板编写。
      头部仅设 `active_batch_id` 与含秒及显式时区的 ISO-8601 时间戳 `last_reorganized_at`；正文按 `一、研究命题与前提假设`、`二、当前数据批次与基准文件索引`、`三、工作表示、实现约定与适用边界`、`四、已否决方案与待抽提反例` 四节非空组织，向下兼容整组旧版四节标题与历史仓内回执目录的只读读取，但禁止新旧标题混用。
    - **批次词元匹配与零截断注入预算**：纯理论或纯规范文稿可将 `active_batch_id` 设为 `N/A` 并豁免正文批次核对；其余课题中 `active_batch_id` 须在第二节可见正文中作为独立词元出现，第二节仅用相对书签所在目录的纯相对路径链接指向老库既有文档，如 `../README.md`。
-     恢复切片总预算含包装标题为 `2,048` 字符与 `2,048` UTF-8 字节，去首尾空白后规范化全文 `<= 2,020` UTF-8 字节且 `<= 2,048` 字符时零截断完整注入，超出时优先保留标题与第一节并依次裁剪后三节。
+     恢复切片总预算含包装标题为 `2,048` 字符与 `2,048` UTF-8 字节，去首尾空白后规范化全文 `<= 2,020` UTF-8 字节且 `<= 2,048` 字符时零截断完整注入，超出时先保留各节标题，再按第 2、3、4、1 节顺序分配正文余量并截断超限尾部。
    - **双模式静态书签校验**：完整模式运行 `cae_axioms.py audit-anchors --file .cae/project_anchors.md` 核验全文相对链接，并对规范化超 `2,048` 字符或原始超 `8,192 B` 发出告警。
      精简模式运行 `skills/cae-history/scripts/core.py audit-anchors --file .cae/project_anchors.md`，对原始超 `2,020 B` 提示恢复截断，对第二节中除 `http://`、`https://`、`mailto:` 与 `#` 页内片段外的非相对协议链接报 `ANCHOR_SEC2_NON_RELATIVE_LINK`，对越出工作区根目录的相对路径报 `ANCHOR_SEC2_LINK_ESCAPES_ROOT`，无链接文本不强制要求补链。底层解析边界见[架构与钩子参考](docs/architecture-and-hooks.md#会话恢复回执去重与外部状态清理协议)。
    - **私人历史库与私有模型偏好初始化**：首次启用历史归档运行一次 `cae_history.py init`，省略 `--device` 时默认取 `local`；个人模型偏好与上下文窗口覆盖写入未纳入版本跟踪的 `fleet_profile.local.json`。
@@ -367,7 +367,7 @@ if ($LASTEXITCODE -ne 0 -or ($headCommit -ne $bundleMain)) { throw "合并后 HE
 
 ## 三、形式化前提溯源、构造性计算验证与技术写作规范
 
-本仓库可执行代码严格限定在跨端配置分发、会话恢复、引用行号核验、静态流程图导出与形式证明项隔离重放；具体业务课题的定量计算实验均在课题自身代码库中直接调用原问题定义完成。
+本仓库可执行代码仅承担五端配置分发与环境核查、会话恢复与脱敏历史归档、跨端无头调度与引用行号核验、静态流程图导出及形式证明项隔离重放；具体业务课题的定量计算实验均在课题自身代码库中直接调用原问题定义完成。
 
 <a id="sec-axioms"></a>
 
@@ -528,7 +528,7 @@ python3.14 -B -X utf8 $ax audit-anchors --file .cae/project_anchors.md --repo-ro
 | `CHARTER.md`、`AGENTS.md`、`VERSION` | 仓库八项基本规范总纲、维护说明与唯一语义版本号基准，配套 `asset-licenses.json` 非源码受管资产许可清单 |
 | `template/` | 五客户端渲染源模板：全局规则模板 `rules/global_rules.tmpl`、`4` 张只读角色规格 `_shared/agents_spec.json`、Antigravity 插件清单 `user-guard/` 及 `5` 项受管技能 `skills/{cae-interop,cae-history,cae-axioms,cae-numerical,cae-writing}/` |
 | `runtime/` | 六个单向无环 Python 3.14+ 标准库子包：`l0_core/` 路径安全、咨询锁、原子写、只读 SQLite 快照与书签解析；`l1_continuity/` 恢复钩子；`history/` 脱敏归档与 FTS5；`l2_interop/` 探测、选型、预算、受控调度与行号核验；`axioms/` Lean 4.36.0 隔离重放与五文件锁（禁与运行期互导）；`l3_meta/` 20 组合渲染、部署、上游诊断与总纲核验 |
-| `docs/` | 日常使用指南、形式化前提核验说明、私人历史库指南、架构与钩子参考、维护者自检清单、知识产权自查表，以及 `docs/assets/` 下两张确定性静态 SVG 流程图 |
+| `docs/` | 日常使用指南、形式化前提核验说明、私人历史库指南、架构与钩子参考、架构定位与防失真机制演进原理、维护者自检清单、知识产权自查表，以及 `docs/assets/` 下两张确定性静态 SVG 流程图 |
 | `tests/` | 各子包单元与集成测试套件、边界夹具 `fixtures/`、双树测试等价性检查器 `check_test_equivalence.py` 与核心安全不变量变异检查器 `run_mutation_gate.py` |
 | `.timestamps/` | 历次正式发布版本的 RFC 3161 权威时间戳存证文件与离线核验说明 |
 
@@ -556,7 +556,7 @@ python3.14 -B -X utf8 tests/run_mutation_gate.py --assert-zero-survivors
 
 ## 四、文档导航
 
-[日常使用指南](docs/workflow-guide.md) · [形式化核验说明](docs/axiom-machine-guide.md) · [私人历史库指南](docs/private-history.md) · [架构与钩子参考](docs/architecture-and-hooks.md) · [维护者自检清单](docs/author-inquiry-checklist.md) · [知识产权自查表](docs/research-ip-checklist.md) · [CHARTER.md](CHARTER.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG.md](CHANGELOG.md) · [CITATION.cff](CITATION.cff) · [VERSION](VERSION)
+[日常使用指南](docs/workflow-guide.md) · [形式化核验说明](docs/axiom-machine-guide.md) · [私人历史库指南](docs/private-history.md) · [架构与钩子参考](docs/architecture-and-hooks.md) · [演进原理](docs/design-rationale.md) · [维护者自检清单](docs/author-inquiry-checklist.md) · [知识产权自查表](docs/research-ip-checklist.md) · [CHARTER.md](CHARTER.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG.md](CHANGELOG.md) · [CITATION.cff](CITATION.cff) · [VERSION](VERSION)
 
 ## 五、资助致谢、English Overview 与开源许可
 
@@ -568,7 +568,7 @@ python3.14 -B -X utf8 tests/run_mutation_gate.py --assert-zero-survivors
 
 This repository provides a cross-platform development configuration, session-compaction recovery runtime, zero-domain formal premise auditor, and constructive verification specification suite for **Antigravity, Codex, Claude Code, DeepSeek Harness (DSH), and OpenCode** on Windows, WSL 2, and Linux. All five clients coordinate through native `/plan` workflows, on-demand managed skills, and isolated `readonly-*` roles without custom slash commands; DSH uses its built-in read-only subagent.
 
-The `cae-*` skill prefix is retained solely from early project history and imposes no domain restriction. Capabilities decouple by **functional responsibility** into three independent layers, orthogonal to the three **runtime-trigger** tiers described below:
+The `cae-*` skill prefix is retained solely from early project history and imposes no domain restriction. Architectural positioning, the seven endogenous distortion mechanisms of autoregressive models with deterministic counter-checks, and long-term evolution boundaries are detailed in [design-rationale.md](docs/design-rationale.md). Capabilities decouple by **functional responsibility** into three independent layers, orthogonal to the three **runtime-trigger** tiers described below:
 
 | Functional Layer | Technical Foundation & Assets | General Scope | Runtime Loading |
 | --- | --- | --- | --- |
@@ -621,7 +621,8 @@ The `cae-*` skill prefix is retained solely from early project history and impos
     They also require full-lifecycle wall-clock time, peak memory, multi-query break-even threshold $N^*$, fixed-seed worst-case distributions, and full-lifecycle holdout isolation.
   - **Level 2 conditional checks** trigger only when the problem introduces the corresponding mathematical structure:
     first, three-layer separation of squared-slack feasible roots, homogeneously scaled $\frac{|g_i(\hat{u})|}{s_i} \le \varepsilon_{\mathrm{act}}$ near-active LICQ, and first-order KKT stationarity—where Euclidean row equilibration catches near-rank deficiency across independently scaled rows,
-    such as a two-by-two Jacobian with row 1 equal to $(1, 0)$ at scale $1$ and row 2 equal to $(10^9, 10)$ at scale $10^9$ forming an angle of $\approx 10^{-8}$ radians and yielding singular-value ratio $\approx 5 \times 10^{-9} < \tau_{\mathrm{licq}} = 10^{-8}$—together with strict local minima confirmed via critical-cone second-order sufficient conditions versus global optimality confirmed via zero or tolerance-bounded primal-dual gaps;
+    such as a two-by-two Jacobian with row 1 equal to $(1, 0)$ at scale $1$ and row 2 equal to $(10^9, 10)$ at scale $10^9$ forming an angle of $\approx 10^{-8}$ radians and yielding singular-value ratio $\approx 5 \times 10^{-9} < \tau_{\mathrm{licq}} = 10^{-8}$—
+    together with strict local minima confirmed via critical-cone second-order sufficient conditions versus exact global optimality confirmed via convex-program proof, direct feasible-set analytical inequality, or an independently computable dual lower bound with zero duality gap, while numerical optimization verification reports the primal-dual gap within declared tolerances;
     second, exact $\mathbb{Q}$ verification of $LDL^{\mathsf{T}}$ with zero-pivot row-and-column vanishing, SBP identities, and rational quadrature polynomial moments over the declared total-degree or tensor-product polynomial space;
     third, directed arclength continuation guarding against parallel-branch jumps via positive unit-tangent inner products, predictor-corrector distance caps, and branch neighborhood localization, separating folds from three-trigger bifurcation bisection, confirming distinct real branches either by solving algebraic bifurcation equations directly or via tangent- and null-space perturbation, and **independently verifying unscaled original-equation residuals at every output path point**;
     fourth, asymptotic discretization convergence across at least `3` grids with refinement ratios bounded away from $1$, strictly decreasing errors, and consistent order across at least two intervals—checking internal substeps and quadrature nodes for bound preservation and $h \ll \ell_\nu$ on dissipative layers—while separating the pointwise derivative inverse bound $C$ from the two-point inverse-stability lower-bound coefficient $C^{-1} - LR > (2C)^{-1}$ on a closed ball of strict radius $R < (2CL)^{-1}$.

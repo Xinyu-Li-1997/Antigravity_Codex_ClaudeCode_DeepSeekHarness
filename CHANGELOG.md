@@ -2,7 +2,7 @@
 
 版本号以仓库顶层 `VERSION` 文件为唯一基准（与 `template/user-guard/plugin.json`、`CITATION.cff` 保持一致）。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
 
-## [8.1.0] - 2026-12-29
+## [8.1.0] - 2026-12-31
 
 ### 安全加固与形式化前提核验
 
@@ -21,7 +21,7 @@
 ### 客户端协议、模型与会话恢复
 
 - 升级五端模型发现与窗口核算：Antigravity 兼容 `1.6.4` 与 `2.0` 终态事件及 Swarm 看板附件脱敏归档并经 `agy models` 枚举型号；Codex `0.180.0` 结合 `codex debug models` 实时探测、本机缓存与配置表核算有效净窗口（禁用技能的无头调用忽略用户窗口配置）并记录单步实测输入峰值；`catalog.py` 按客户端支持范围过滤模型表，支持 Claude Code `[1m]` 后缀及 OpenCode 按供应商作用域匹配 `opencode.json` 模型 `limit` 窗口约束，并隔离保留字简称；`evolve.py` 与 `evolve_help.py` 分离核查顶层 `--help` 与无头子命令帮助声明区（识别 `Removed options:` 节与实机下线陈旧型号、保留 OpenCode `<provider>/<model>` 前缀并完整合并跨侧五端配置告警），同步更新 `template/skills/cae-interop/fleet_profile.json`（Schema v2）。
-- 强化 L1 会话恢复与历史采集分界：Codex 与 Claude Code 新增 `PostToolUse` 记录多题提问答复；`SessionStart` 支持载荷传入正整数自定义字符预算，具名会话按后三节优先配额单次注入课题基准文件，并在存在待恢复实质来源而无法装入实质内容块，或存在置顶告警回执来源但置顶告警块零条装入时取消注入并保留待恢复检查点。L1 以稳定键集合对近期候选回执去重，支持预算不足时尚未展示的回执告警项在后续普通未压缩轮次保持待报资格与完整恢复键表重建，并在状态不可持久化或转录读取失败时抑制未登记输出（恢复协议见[架构参考](docs/architecture-and-hooks.md#会话恢复回执去重与外部状态清理协议)，增量归档与 `since` 分页见[私人历史库指南](docs/private-history.md)）。
+- 强化 L1 会话恢复与历史采集分界：Codex 与 Claude Code 新增 `PostToolUse` 记录多题提问答复；Antigravity 规则增补 `ask_question` 零前置正文约束，配合 `Stop` 钩子在显式 `NO_TOOL_CALL` 且末条无工具模型输出于代码外以悬空冒号结尾时按会话步号与轮次锁执行单次 `continue` 补发并暂缓当次 `on-stop` 归档；`SessionStart` 支持载荷传入正整数自定义字符预算，具名会话按后三节优先配额单次注入课题基准文件，并在存在待恢复实质来源而无法装入实质内容块，或存在置顶告警回执来源但置顶告警块零条装入时取消注入并保留待恢复检查点。L1 以稳定键集合对近期候选回执去重，支持预算不足时尚未展示的回执告警项在后续普通未压缩轮次保持待报资格与完整恢复键表重建，并在状态不可持久化或转录读取失败时抑制未登记输出（恢复协议见[架构参考](docs/architecture-and-hooks.md#会话恢复回执去重与外部状态清理协议)，增量归档与 `since` 分页见[私人历史库指南](docs/private-history.md)）。
 - `peer_overlays.py` 严格区分五端无头常驻隔离参数与禁用技能追加参数（覆盖 Antigravity `--no-server`、Codex 防派生与宿主 `windows.sandbox` 白名单传递、Claude Code `--safe-mode`、DSH `0.4.0+` 插件禁用覆盖及 OpenCode 外部配置屏蔽与只读切换），并在只读角色规格与跨端审查提示词中明确 `VERDICT: APPROVE`、`VERDICT: REJECT`、`VERDICT: NEEDS_EVIDENCE` 三态裁决触发边界及主会话多轮分级收敛规程；只读调用在流中检出有损压缩且无优先错误时将通过结论降为 `needs_evidence` 并返回退出码 `5`（参数表见[日常使用指南](docs/workflow-guide.md#三跨客户端选型预演与受控调度)）；常驻全局规则（20 组合均 `<= 2,160` UTF-8 字节）与使用指南同步明确五端本端可写分片单层防嵌套派生规范（Antigravity 可写分片经 `define_subagent` 设置 `EnableWriteTools=true`、`EnableSubagentTools=false` 禁直调 `self`，配合 OpenCode `experimental.subagent_depth = 1` 及全局规则子代理禁再派生约束维持单层隔离）。
 
 ### 测试与数值验证规范
@@ -29,7 +29,7 @@
 - 受管源码单文件上限为 `120 KiB`（`CHANGELOG.md` 除外），资产许可清单逐项核对排除文件的 SHA-256 摘要。由 `tests/run_mutation_gate.py` 统一校验业务测试（`<= 11,000` 行）与测试工具（`<= 2,800` 行）总行数维护余量（静态夹具单列）及核心安全不变量单点语义变异零幸存（具体限额见[首页](README.md#全仓核心机制对照总览表)）。
 - `tests/check_test_equivalence.py` 新增独立双树比较下的断言指纹、子用例状态隔离与单模块行数断言边界翻转校验（命令行参数与自检分工见[首页核心机制对照表](README.md#全仓核心机制对照总览表)第 `(c)` 项）。L2 和 L3 测试按子用例隔离临时目录和环境变量。
 - 修正离散误差估计与专项验证判据：结合分支定位、匹配残差阶与两点一致逆 Lipschitz 下界（或受限半径球内导数一致 Lipschitz 推导）连接相容阶与真解逼近阶，补充逐点导数逆有界而非单射的二维反例，并细化失败步独立拒绝计数、满足 LICQ 时的松弛负乘子下降方向、有理节点与代数无理节点求积区分及广义特征对零分母绝对残差回退（见[数值验证基准](template/skills/cae-numerical/references/verification-baseline.md)）；写作规范支持纯理论无实验文稿将 `active_batch_id` 记为 `N/A` 及审稿纯澄清未改项据实说明。
-- 整理 `README.md`（含 `English Overview`）、`docs/workflow-guide.md` 与 `docs/architecture-and-hooks.md` 文档职责分工：补充三层跨领域按需解耦说明、两档部署选择、核心机制对照表、不改写既有仓库文档的五步共存流程，以及[两级元更新规程与校准提示词模板](docs/workflow-guide.md#上游客户端升级与配置仓库两级元更新规程及提示词模板)。
+- 整理 `README.md`（含 `English Overview`）、`docs/workflow-guide.md` 与 `docs/architecture-and-hooks.md` 文档职责分工，新增[架构定位与防失真机制演进原理](docs/design-rationale.md)阐述三层按需解耦、七类概率模型失真机理与确定性阻断矩阵、两级元更新及演进定界，并补充两档部署选择、核心机制对照表、不改写既有仓库文档的五步共存流程以及[两级元更新规程与校准提示词模板](docs/workflow-guide.md#上游客户端升级与配置仓库两级元更新规程及提示词模板)。
 
 ## [8.0.1] - 2026-12-26
 

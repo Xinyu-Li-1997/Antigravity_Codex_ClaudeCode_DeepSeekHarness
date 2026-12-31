@@ -911,7 +911,7 @@ def _audit_claude_agent_config(
     base_url = str(tuning.get("base_url") or "").strip()
     claude_model = str(tuning.get("model") or cc_info.get("effective_model") or cc_info.get("active_model") or "").strip()
     has_1m_tag = _has_1m_suffix(claude_model)
-    default_ctx = catalog.resolve_effective_net_window("claude", claude_model, profile=profile)
+    default_ctx = catalog.resolve_effective_net_window("claude", claude_model, profile=profile, cc_snapshot=cc_info)
     claude_max_ctx = _parse_token_count(tuning.get("max_context_tokens")) or default_ctx
     claude_rec_compact = claude_max_ctx * 3 // 4
     claude_compact = _parse_token_count(tuning.get("auto_compact_window"))
@@ -1214,8 +1214,8 @@ def _audit_dsh_agent_config(
                 "client": "dsh",
                 "code": "dsh_dual_side_auth_mode_mismatch",
                 "detail": (
-                    f"Windows 与 WSL 双侧 DSH 自动认证解析模式不一致（Windows: {local_dsh_auth_mode} / {local_dsh_auth_source or '-'}，"
-                    f"WSL: {wsl_dsh_auth_mode} / {wsl_dsh_auth_source or '-'}）；在 WSL 侧调用无头 DSH 时可能命中不同凭据通道。"
+                    f"Windows 与 WSL 双侧 DSH 自动认证解析模式不一致（Windows: {local_dsh_auth_mode}，来源 {local_dsh_auth_source or '-'}；"
+                    f"WSL: {wsl_dsh_auth_mode}，来源 {wsl_dsh_auth_source or '-'}）；在 WSL 侧调用无头 DSH 时可能命中不同凭据通道。"
                 ),
                 "recommended": {"local_auth_mode": local_dsh_auth_mode, "wsl_auth_mode": wsl_dsh_auth_mode},
             })
@@ -1529,7 +1529,7 @@ def _discover_fleet_with_targets(
     *,
     probe_live_cli: bool,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """将自定义客户端目标目录透传至模型与凭据探测，全程不修改全局环境变量。"""
+    """将自定义客户端目标目录原样传递至模型与凭据探测，全程不修改全局环境变量。"""
     default_targets = deploy.ClientTargets.resolve()
     norm_t = {
         c: core.strip_win_extended_drive(getattr(targets, c)).absolute()

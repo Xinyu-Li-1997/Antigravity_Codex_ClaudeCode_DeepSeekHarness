@@ -865,7 +865,9 @@ def _begin_scheduled_sync(
             "status": "partial",
             "local_capture_ok": False,
             "local_index_ok": False,
-            "cloud_sync_status": store.compute_cloud_sync_status(cfg, online=online, pending_cnt=pending),
+            "cloud_sync_status": store.compute_cloud_sync_status(
+                cfg, online=online, pending_cnt=pending, cloud_issues=pending_issues
+            ),
             "pending": pending,
             "observations": {},
             "dry_run": False,
@@ -1444,6 +1446,9 @@ def _enable(state, args, prev, side):
     dev_label = sanitize.label(args.device)
     if len(dev_label) > 28:
         raise ValueError('long_device_label')
+    probe_dev = f"{dev_label}-{'0' * 16}"
+    if sanitize.redact(probe_dev) != probe_dev:
+        raise ValueError("invalid_label")
     if prev and ((prev.get('alias') or prev['device'].rpartition('-')[0]) != dev_label or prev['side'] != side):
         raise ValueError("different_device")
     projects = prev['projects'].copy() if prev else {}
